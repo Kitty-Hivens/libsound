@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class PullPumpTest {
 
@@ -70,11 +71,135 @@ class PullPumpTest {
 
         PullPump(sink, source).use { pump ->
             pump.start()
-            val deadline = System.nanoTime() + 5_000_000_000L
-            while (!pump.isEnded && System.nanoTime() < deadline) Thread.sleep(10)
+            awaitEnd(pump)
+            pump.failure shouldBe null
+        }
+        sink.close()
+    }
+
+    @Test
+    fun `a paused pump resumes on the thread it already has`() {
+        val sink = openSink()
+        val pumpThread = AtomicReference<Thread>()
+        val reads = AtomicInteger(0)
+        val source = PcmSource { _, _, length ->
+            pumpThread.compareAndSet(null, Thread.currentThread())
+            reads.incrementAndGet()
+            length
+        }
+
+        PullPump(sink, source).use { pump ->
+            pump.start()
+            awaitTrue { reads.get() > 0 }
+            pump.pause()
+            awaitState(pumpThread.get(), Thread.State.TIMED_WAITING)
+            val before = reads.get()
+            pump.start()
+            awaitTrue { reads.get() > before }
+            pump.isEnded shouldBe false
+        }
+        sink.close()
+    }
+
+    @Test
+    fun `an interrupt while paused ends the pump, and start after it is harmless`() {
+        val sink = openSink()
+        val pumpThread = AtomicReference<Thread>()
+        val source = PcmSource { _, _, length ->
+            pumpThread.compareAndSet(null, Thread.currentThread())
+            length
+        }
+
+        PullPump(sink, source).use { pump ->
+            pump.start()
+            awaitTrue { pumpThread.get() != null }
+            pump.pause()
+            // Parked in the idle sleep, which is where the interrupt used to kill
+            // the thread and leave the pump claiming to be alive.
+            awaitState(pumpThread.get(), Thread.State.TIMED_WAITING)
+            pumpThread.get().interrupt()
+
+            awaitEnd(pump)
+            (pump.failure is InterruptedException) shouldBe true
+            pump.start()
             pump.isEnded shouldBe true
         }
         sink.close()
+    }
+
+    @Test
+    fun `an interrupt during a parked write ends the pump`() {
+        // The default fake holds 100 ms and nothing consumes it, so the write
+        // parks on the device the way a full ring parks a real one.
+        val sink = FakeAudioSink().also { it.open(format) }
+        val pumpThread = AtomicReference<Thread>()
+        val source = PcmSource { _, _, length ->
+            pumpThread.compareAndSet(null, Thread.currentThread())
+            length
+        }
+
+        PullPump(sink, source).use { pump ->
+            pump.start()
+            awaitTrue { pumpThread.get() != null }
+            awaitState(pumpThread.get(), Thread.State.WAITING)
+            pumpThread.get().interrupt()
+
+            awaitEnd(pump)
+            (pump.failure is InterruptedException) shouldBe true
+            pump.start()
+        }
+        sink.close()
+    }
+
+    @Test
+    fun `a write that fails ends the pump with its cause`() {
+        val sink = FakeAudioSink().also { it.open(format) }
+        val pumpThread = AtomicReference<Thread>()
+        val source = PcmSource { _, _, length ->
+            pumpThread.compareAndSet(null, Thread.currentThread())
+            length
+        }
+
+        PullPump(sink, source).use { pump ->
+            pump.start()
+            awaitTrue { pumpThread.get() != null }
+            awaitState(pumpThread.get(), Thread.State.WAITING)
+            // A watchdog freeing a dead device: the write in flight throws.
+            sink.close()
+
+            awaitEnd(pump)
+            (pump.failure is AudioException) shouldBe true
+            pump.start()
+            pump.isEnded shouldBe true
+        }
+    }
+
+    @Test
+    fun `a source that throws ends the pump with what it threw`() {
+        val sink = openSink()
+        val boom = IllegalStateException("decoder gave up")
+        val source = PcmSource { _, _, _ -> throw boom }
+
+        PullPump(sink, source).use { pump ->
+            pump.start()
+            awaitEnd(pump)
+            pump.failure shouldBe boom
+        }
+        sink.close()
+    }
+
+    private fun awaitEnd(pump: PullPump) {
+        awaitTrue { pump.isEnded }
+    }
+
+    private fun awaitState(thread: Thread, state: Thread.State) {
+        awaitTrue { thread.state == state }
+    }
+
+    private fun awaitTrue(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!condition() && System.nanoTime() < deadline) Thread.sleep(1)
+        condition() shouldBe true
     }
 
     @Test
