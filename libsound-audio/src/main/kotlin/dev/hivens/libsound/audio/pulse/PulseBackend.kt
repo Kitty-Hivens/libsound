@@ -15,6 +15,7 @@ import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.StreamId
+import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -190,8 +191,10 @@ internal class PulseBackend private constructor(
     private lateinit var subscribeStub: MemorySegment
     private lateinit var moduleInfoStub: MemorySegment
 
-    override fun createSink(config: SinkConfig): AudioSink =
-        channels.register(PulseSink(pulse, config, SINK_CAPABILITIES))
+    override fun createSink(config: SinkConfig): AudioSink {
+        BufferRequests.note(config)
+        return channels.register(PulseSink(pulse, config, SINK_CAPABILITIES))
+    }
 
     override fun devices(): List<AudioDevice> {
         if (channels.isClosed) return emptyList()
@@ -218,6 +221,7 @@ internal class PulseBackend private constructor(
         // trip and there is no sense making one against a connection that has
         // gone. register is what makes the answer binding.
         if (channels.isClosed) throw AudioException("backend is closed")
+        BufferRequests.note(config)
         val monitor = config.captureStream?.let { stream ->
             monitorTargetFor(stream)
                 ?: throw AudioException("no playback stream $stream to record")

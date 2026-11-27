@@ -34,6 +34,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   New fields on two data classes, so the generated constructors and `copy`
   signatures move with them. A caller using named arguments, which is every
   example in the guide, sees no difference.
+- `BufferLimits`, the range a caller's own buffer depth is held to, and
+  `effectiveBufferNanos` on `SinkConfig` and `SourceConfig`, which is the number
+  a backend actually uses.
+
+### Fixed
+- `bufferNanos` took any value, and each backend made its own sense of one
+  outside a sensible range. A zero or a negative came out as one frame on the
+  libpulse and JavaSound paths, as a ring of 4096 frames on the native one and
+  as a full device slice on CoreAudio, so one config asked four backends for
+  four different buffers. A large enough number overflowed the byte count of
+  the native ring and failed the open outright.
+
+  Every backend now takes the same rule from `BufferLimits`. A depth below
+  1 ms is raised to it and one above 2 s is lowered to it, and zero or less is
+  treated as no depth at all, so the latency profile applies as if nothing had
+  been given. The number is corrected rather than refused, because throwing
+  where a published config used to answer would break a caller for a value the
+  server would have adjusted anyway. The correction is logged as a warning, once
+  for each number, so a player that opens a sink per track does not repeat it.
+  `bufferNanos` itself still reads back what was written.
 
 ## [0.2.0] - 2026-09-15
 
