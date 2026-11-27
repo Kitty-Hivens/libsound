@@ -89,6 +89,9 @@ class DBusSymbols private constructor(
             Triple("dbus_message_get_path", ADDR, listOf(ADDR)),
             Triple("dbus_message_get_sender", ADDR, listOf(ADDR)),
             Triple("dbus_message_get_no_reply", I32, listOf(ADDR)),
+            // What lets the loop match a reply to the round trip that is waiting
+            // for it, so no thread has to block inside libdbus to get one.
+            Triple("dbus_message_get_reply_serial", I32, listOf(ADDR)),
 
             // Iterators -- the whole of the marshalling surface.
             Triple("dbus_message_iter_init", I32, listOf(ADDR, ADDR)),
@@ -111,6 +114,9 @@ class DBusSymbols private constructor(
             Triple("dbus_error_init", null, listOf(ADDR)),
             Triple("dbus_error_is_set", I32, listOf(ADDR)),
             Triple("dbus_error_free", null, listOf(ADDR)),
+            // An error reply read into the same struct a blocking call fills, so
+            // a refusal reads the same whichever way the reply arrived.
+            Triple("dbus_set_error_from_message", I32, listOf(ADDR, ADDR)),
         )
 
         /**

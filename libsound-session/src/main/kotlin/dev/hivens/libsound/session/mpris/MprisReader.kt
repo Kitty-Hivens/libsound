@@ -90,6 +90,19 @@ internal class MprisReader private constructor(
     private val owners = ConcurrentHashMap<String, String>()
 
     /**
+     * Changes that arrived from a player while its first read was still out,
+     * by the unique name of the owner being read, and guarded by [known].
+     *
+     * Keyed by owner rather than by name because a name can change hands while
+     * a slow read is in flight, and the changes of the owner that left must not
+     * land on the one that arrived. Applied in order on top of what the read
+     * returns, which is correct whichever side of the read each change was on:
+     * one from before it is already in the answer and applies as itself, and
+     * one from after is newer than the answer.
+     */
+    private val appearing = HashMap<String, MutableList<(ForeignPlayer) -> ForeignPlayer>>()
+
+    /**
      * Events reach consumers here, never on the bus thread.
      *
      * The rule both audio backends needed: the natural response to "a player
@@ -98,6 +111,20 @@ internal class MprisReader private constructor(
      */
     private val dispatch = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "libsound-mpris-events").apply { isDaemon = true }
+    }
+
+    /**
+     * Where a player that has just appeared is read, apart from [dispatch].
+     *
+     * The read is two round trips to an application that has only just claimed
+     * its name, and nothing obliges it to answer. On the event thread a player
+     * that took the request and never replied held every other player's events
+     * for the whole reply timeout. Here it holds only its own appearance. A
+     * thread per read rather than one for all, so that two such players arriving
+     * together do not queue behind each other either.
+     */
+    private val appearances = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "libsound-mpris-appear").apply { isDaemon = true }
     }
 
     override val capabilities: Capabilities = Capabilities.of(Capability.SESSION_READ)
@@ -194,10 +221,13 @@ internal class MprisReader private constructor(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         listeners.clear()
-        // Waited for, not merely signalled. The dispatch thread reads a player
-        // it has just seen appear, and that read goes through downcall handles
-        // bound to the arena bus.close() is about to free.
+        // Waited for, not merely signalled. An appearance read goes through
+        // downcall handles bound to the arena bus.close() is about to free.
+        // Interrupted rather than left to finish, since one may be waiting on a
+        // player that is never going to answer.
+        appearances.shutdownNow()
         dispatch.shutdown()
+        runCatching { appearances.awaitTermination(2, TimeUnit.SECONDS) }
         runCatching { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
         bus.close()
     }
@@ -248,26 +278,73 @@ internal class MprisReader private constructor(
                 synchronized(known) {
                     known.remove(name)
                     merges.remove(name)
+                    oldOwner?.let { appearing.remove(it) }
+                    // Queued under the lock, which is what orders it against an
+                    // appearance finishing on another thread: whichever takes
+                    // the lock first is also first in the event queue.
+                    emit(PlayerEvent.Gone(name))
                 }
-                emit(PlayerEvent.Gone(name))
                 return
             }
-            if (oldOwner.isNullOrEmpty()) {
-                // A fresh player. Reading it here would block the bus thread on
-                // a round trip to somebody who has only just arrived, so the
-                // read happens on the dispatch thread with everything else.
-                runCatching {
-                    dispatch.execute {
-                        read(name)?.let { player ->
-                            synchronized(known) {
-                                known[name] = player
-                                merges[name] = (merges[name] ?: 0L) + 1
-                            }
-                            emit(PlayerEvent.Appeared(player))
-                        }
-                    }
-                }.onFailure { log.debug("player appearance dropped, the reader is closing") }
+            if (oldOwner.isNullOrEmpty()) appear(name, newOwner)
+        }
+    }
+
+    /**
+     * Read a player that has just claimed its name, and announce it.
+     *
+     * Not on the bus thread, which would block it on a round trip to somebody
+     * who has only just arrived, and not on [dispatch], where a player that
+     * never answers would hold every other player's events behind it. Changes
+     * it sends while the read is out are kept in [appearing] and laid over the
+     * answer, rather than dropped for want of a row to merge into.
+     */
+    private fun appear(name: String, owner: String) {
+        synchronized(known) { appearing[owner] = mutableListOf() }
+        runCatching {
+            appearances.execute {
+                val read = runCatching { read(name) }
+                    .onFailure { log.debug("reading {} failed: {}", name, it.message) }
+                    .getOrNull()
+                synchronized(known) {
+                    // Gone, or claimed by somebody else, while it was being read.
+                    val queued = appearing.remove(owner) ?: return@synchronized
+                    if (read == null || closed.get()) return@synchronized
+                    // players() may have listed it while this was out, and then
+                    // its row is the base. The queue still goes over it: every
+                    // change since the appearance is in there, in order, so the
+                    // last word on each property is the newest one either way.
+                    val player = queued.fold(known[name] ?: read) { row, change -> change(row) }
+                    known[name] = player
+                    merges[name] = (merges[name] ?: 0L) + 1
+                    emit(PlayerEvent.Appeared(player))
+                }
             }
+        }.onFailure {
+            synchronized(known) { appearing.remove(owner) }
+            log.debug("player appearance dropped, the reader is closing")
+        }
+    }
+
+    /**
+     * Merge [change] into the row of the player that [sender] owns, or keep it
+     * for the read that is still out for that player. Answers the merged row,
+     * or null when there is nothing to announce yet. On [dispatch].
+     */
+    private fun update(sender: String, change: (ForeignPlayer) -> ForeignPlayer): ForeignPlayer? {
+        synchronized(known) {
+            appearing[sender]?.let { queued ->
+                queued.add(change)
+                return null
+            }
+        }
+        val id = knownIdForOwner(sender) ?: return null
+        return synchronized(known) {
+            val previous = known[id] ?: return@synchronized null
+            val updated = change(previous)
+            known[id] = updated
+            merges[id] = (merges[id] ?: 0L) + 1
+            updated
         }
     }
 
@@ -279,14 +356,8 @@ internal class MprisReader private constructor(
         // one is a handler blocking the connection the answer has to come back
         // on, which the connection's own documentation says not to do.
         onDispatch {
-            val id = knownIdForOwner(sender) ?: return@onDispatch
-            val merged = synchronized(known) {
-                val previous = known[id] ?: return@synchronized null
-                val updated = merge(previous, change.iface, change.changed, change.invalidated)
-                known[id] = updated
-                merges[id] = (merges[id] ?: 0L) + 1
-                updated
-            } ?: return@onDispatch
+            val merged = update(sender) { merge(it, change.iface, change.changed, change.invalidated) }
+                ?: return@onDispatch
             deliver(PlayerEvent.Changed(merged))
         }
     }
@@ -326,14 +397,7 @@ internal class MprisReader private constructor(
             symbols.readInt64(call, iter)
         } ?: return
         onDispatch {
-            val id = knownIdForOwner(sender) ?: return@onDispatch
-            val merged = synchronized(known) {
-                val previous = known[id] ?: return@synchronized null
-                val updated = previous.copy(positionMicros = position)
-                known[id] = updated
-                merges[id] = (merges[id] ?: 0L) + 1
-                updated
-            } ?: return@onDispatch
+            val merged = update(sender) { it.copy(positionMicros = position) } ?: return@onDispatch
             deliver(PlayerEvent.Changed(merged))
         }
     }

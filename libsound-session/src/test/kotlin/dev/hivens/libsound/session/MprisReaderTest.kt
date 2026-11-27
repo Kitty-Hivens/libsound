@@ -10,6 +10,8 @@ import dev.hivens.libsound.SessionConfig
 import dev.hivens.libsound.SessionReader
 import dev.hivens.libsound.SessionState
 import dev.hivens.libsound.TrackMetadata
+import dev.hivens.libsound.dbus.DBusAbi
+import dev.hivens.libsound.dbus.DBusConnection
 import dev.hivens.libsound.session.mpris.Mpris
 import dev.hivens.libsound.session.mpris.MprisReader
 import dev.hivens.libsound.session.mpris.MprisSession
@@ -309,6 +311,35 @@ class MprisReaderTest {
         awaitCommand { it is SessionCommand.SetPosition && it.positionMicros == 30_000_000L }
         val seek = commands.filterIsInstance<SessionCommand.SetPosition>().first()
         seek.trackId shouldBe "/music/Bus Stop.mp3"
+    }
+
+    @Test
+    fun `a player that never answers does not hold up another player's events`() {
+        session!!.publish(SessionState(playback = PlaybackState.PLAYING, canPlay = true))
+        awaitPlayer()
+
+        val changed = CountDownLatch(1)
+        reader!!.onChange { if (it is PlayerEvent.Changed && it.player.id == busName) changed.countDown() }
+
+        // Claims a player's name and drops every call on the floor, so the
+        // reader's first read of it waits out the whole reply timeout.
+        val silent = checkNotNull(DBusConnection.openOrNull("test-silent-player"))
+        try {
+            silent.start()
+            silent.requestName("${Mpris.BUS_NAME_PREFIX}libsoundSilent${ProcessHandle.current().pid()}") shouldBe
+                DBusAbi.REQUEST_NAME_REPLY_PRIMARY_OWNER
+            // Long enough for the reader to have seen it arrive and started reading.
+            Thread.sleep(300)
+
+            val started = System.nanoTime()
+            session!!.publish(SessionState(playback = PlaybackState.PAUSED, canPlay = true))
+            changed.await(10, TimeUnit.SECONDS) shouldBe true
+            // Behind the silent read this took the full five seconds.
+            val deliveredIn = (System.nanoTime() - started) / 1_000_000
+            (deliveredIn < 2_000) shouldBe true
+        } finally {
+            silent.close()
+        }
     }
 
     @Test
