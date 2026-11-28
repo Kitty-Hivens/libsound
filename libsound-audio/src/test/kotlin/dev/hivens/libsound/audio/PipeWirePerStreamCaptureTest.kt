@@ -104,15 +104,20 @@ class PipeWirePerStreamCaptureTest {
             val loudId = idOf(mixer, loudName)
             val silentId = idOf(mixer, silentName)
 
-            // Both streams are on the same sink, so a capture that reached
-            // the sink rather than the stream would carry the tone.
-            withClue("aimed at a silent application and heard the loud one beside it") {
-                (loudestFrom(silentId) < SILENCE_THRESHOLD) shouldBe true
-            }
-            // And the other way, which is what a capture that ignored the
-            // target fails: it lands on the default input and hears nothing.
+            // The loud one first, read until the tone arrives rather than for
+            // one fixed window: the recording starts as soon as the mixer lists
+            // the stream, and nothing holds it until the player has pushed
+            // audio through the null sink. A capture that ignored the target
+            // lands on the default input and never hears it.
             withClue("aimed at the loud application and heard nothing") {
-                (loudestFrom(loudId) > SILENCE_THRESHOLD) shouldBe true
+                (loudestFrom(loudId, untilHeard = true) > SILENCE_THRESHOLD) shouldBe true
+            }
+            // Then the silent one, now that the tone is known to be flowing.
+            // Both streams are on the same sink, so a capture that reached the
+            // sink rather than the stream would carry it. Asked first, this
+            // half passed on silence that only meant nothing had played yet.
+            withClue("aimed at a silent application and heard the loud one beside it") {
+                (loudestFrom(silentId, untilHeard = false) < SILENCE_THRESHOLD) shouldBe true
             }
         } finally {
             players.forEach { it.stop() }
@@ -145,17 +150,33 @@ class PipeWirePerStreamCaptureTest {
         mixer.streams().firstOrNull { it.applicationName == name }?.id
     }
 
-    private fun loudestFrom(id: StreamId): Int =
+    /**
+     * The loudest sample recorded from [id], read a tenth of a second at a time.
+     *
+     * [untilHeard] reads until one is loud or [HEAR_TIMEOUT_NANOS] passes, which
+     * is the question for a stream that should carry sound. Otherwise it reads a
+     * fixed half second, which is the question for one that should not: there,
+     * stopping early would be stopping before the answer.
+     */
+    private fun loudestFrom(id: StreamId, untilHeard: Boolean): Int =
         checkNotNull(backend).createSource(
             SourceConfig(applicationName = "$appName reader", captureStream = id),
         ).use { source ->
             source.open(format)
-            val heard = ByteArray(format.sampleRate / 2 * format.bytesPerFrame)
-            source.read(heard, 0, heard.size)
-            (heard.indices step 2).maxOf { at ->
-                abs(((heard[at + 1].toInt() shl 8) or (heard[at].toInt() and 0xFF)).toShort().toInt())
+            val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+            val deadline = System.nanoTime() + if (untilHeard) HEAR_TIMEOUT_NANOS else SILENT_WINDOW_NANOS
+            var loudest = 0
+            while (System.nanoTime() < deadline) {
+                source.read(tenth, 0, tenth.size)
+                loudest = maxOf(loudest, peakOf(tenth))
+                if (untilHeard && loudest > SILENCE_THRESHOLD) break
             }
+            loudest
         }
+
+    private fun peakOf(pcm: ByteArray): Int = (pcm.indices step 2).maxOf { at ->
+        abs(((pcm[at + 1].toInt() shl 8) or (pcm[at].toInt() and 0xFF)).toShort().toInt())
+    }
 
     /** An application on the graph, playing [pcm] round and round until stopped. */
     private fun play(backend: AudioBackend, device: DeviceId, name: String, pcm: ByteArray): Player {
@@ -218,5 +239,11 @@ class PipeWirePerStreamCaptureTest {
         const val SILENCE_THRESHOLD = 1_000
 
         const val APPEAR_TIMEOUT_NANOS = 10_000_000_000L
+
+        /** How long a recording may stay silent before the tone counts as missing. */
+        const val HEAR_TIMEOUT_NANOS = 10_000_000_000L
+
+        /** How long a silent target is listened to, once the tone beside it is known to be playing. */
+        const val SILENT_WINDOW_NANOS = 500_000_000L
     }
 }
