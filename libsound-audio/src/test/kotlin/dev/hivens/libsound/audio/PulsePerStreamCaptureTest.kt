@@ -2,6 +2,7 @@ package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.AudioBackend
 import dev.hivens.libsound.AudioFormat
+import dev.hivens.libsound.AudioSource
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
@@ -104,16 +105,32 @@ class PulsePerStreamCaptureTest {
             SourceConfig(applicationName = "$appName reader", captureStream = id),
         ).use { source ->
             source.open(format)
-            // Half a second of the target's own output. Silence would prove
-            // nothing, so what is asserted is that real audio arrived: only the
-            // stream being recorded is producing any.
-            val heard = ByteArray(format.sampleRate / 2 * format.bytesPerFrame)
-            source.read(heard, 0, heard.size)
-            val loudest = (heard.indices step 2).maxOf { at ->
-                abs(((heard[at + 1].toInt() shl 8) or (heard[at].toInt() and 0xFF)).toShort().toInt())
-            }
-            (loudest > SILENCE_THRESHOLD) shouldBe true
+            // The target's own output, until it carries sound. Silence would
+            // prove nothing, so what is asserted is that real audio arrived:
+            // only the stream being recorded is producing any.
+            //
+            // Read until heard rather than for one fixed window. The recording
+            // starts as soon as the mixer lists the stream, and nothing holds it
+            // until the player has pushed audio through the null sink, so on a
+            // slow runner the first half second is legitimately silence.
+            (loudestUntilHeard(source) > SILENCE_THRESHOLD) shouldBe true
         }
+    }
+
+    /** The loudest sample read, a tenth of a second at a time, until one is loud or time runs out. */
+    private fun loudestUntilHeard(source: AudioSource): Int {
+        val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+        val deadline = System.nanoTime() + HEAR_TIMEOUT_NANOS
+        var loudest = 0
+        while (loudest <= SILENCE_THRESHOLD && System.nanoTime() < deadline) {
+            source.read(tenth, 0, tenth.size)
+            loudest = maxOf(loudest, peakOf(tenth))
+        }
+        return loudest
+    }
+
+    private fun peakOf(pcm: ByteArray): Int = (pcm.indices step 2).maxOf { at ->
+        abs(((pcm[at + 1].toInt() shl 8) or (pcm[at].toInt() and 0xFF)).toShort().toInt())
     }
 
     @Test
@@ -148,5 +165,8 @@ class PulsePerStreamCaptureTest {
     private companion object {
         /** Well above the noise a null sink's monitor carries, which is none. */
         const val SILENCE_THRESHOLD = 1_000
+
+        /** How long a recording may stay silent before the tone counts as missing. */
+        const val HEAR_TIMEOUT_NANOS = 10_000_000_000L
     }
 }
