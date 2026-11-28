@@ -82,17 +82,21 @@ class PullPumpTest {
         val sink = openSink()
         val pumpThread = AtomicReference<Thread>()
         val reads = AtomicInteger(0)
+        val pumpRef = AtomicReference<PullPump>()
         val source = PcmSource { _, _, length ->
             pumpThread.compareAndSet(null, Thread.currentThread())
-            reads.incrementAndGet()
+            // Paused from inside the first read, so the loop writes this one
+            // chunk into a sink with room and then sleeps. Paused from the test
+            // thread instead, the loop could fill the sink first and park in the
+            // write, which is a different wait from the one being tested.
+            if (reads.incrementAndGet() == 1) pumpRef.get().pause()
             length
         }
 
         PullPump(sink, source).use { pump ->
+            pumpRef.set(pump)
             pump.start()
-            awaitTrue { reads.get() > 0 }
-            pump.pause()
-            awaitState(pumpThread.get(), Thread.State.TIMED_WAITING)
+            awaitState(pumpThread, Thread.State.TIMED_WAITING)
             val before = reads.get()
             pump.start()
             awaitTrue { reads.get() > before }
@@ -105,18 +109,20 @@ class PullPumpTest {
     fun `an interrupt while paused ends the pump, and start after it is harmless`() {
         val sink = openSink()
         val pumpThread = AtomicReference<Thread>()
+        val pumpRef = AtomicReference<PullPump>()
         val source = PcmSource { _, _, length ->
-            pumpThread.compareAndSet(null, Thread.currentThread())
+            // Paused from inside the first read, for the reason the test above
+            // gives: the loop then sleeps rather than parking in a full sink.
+            if (pumpThread.compareAndSet(null, Thread.currentThread())) pumpRef.get().pause()
             length
         }
 
         PullPump(sink, source).use { pump ->
+            pumpRef.set(pump)
             pump.start()
-            awaitTrue { pumpThread.get() != null }
-            pump.pause()
             // Parked in the idle sleep, which is where the interrupt used to kill
             // the thread and leave the pump claiming to be alive.
-            awaitState(pumpThread.get(), Thread.State.TIMED_WAITING)
+            awaitState(pumpThread, Thread.State.TIMED_WAITING)
             pumpThread.get().interrupt()
 
             awaitEnd(pump)
@@ -194,6 +200,11 @@ class PullPumpTest {
 
     private fun awaitState(thread: Thread, state: Thread.State) {
         awaitTrue { thread.state == state }
+    }
+
+    /** The same, for a thread that may not have been seen yet. */
+    private fun awaitState(thread: AtomicReference<Thread>, state: Thread.State) {
+        awaitTrue { thread.get()?.state == state }
     }
 
     private fun awaitTrue(condition: () -> Boolean) {
