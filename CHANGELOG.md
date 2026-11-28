@@ -41,6 +41,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   loop could not get past: an interrupt of its thread, or what the sink's write
   or the source's read threw.
 
+### Changed
+- The native backend takes in the graph's account of each cycle without
+  building anything per node. The profiler sends one event per graph cycle,
+  hundreds a second at a short quantum, and each was put through the general
+  decoder, which turned every node in it into a list of boxed fields to read two
+  numbers out of: 9400 bytes of garbage per event on a graph of 64 nodes, on the
+  heap a sink's process callback shares. A walk aimed at the follower blocks now
+  reads the node and its missed count in place, and the count is written into a
+  counter found through an index keyed by the primitive id. A map keyed by a
+  boxed id was the first attempt and still cost sixteen bytes per node per
+  cycle on JDK 22, which boxes every id past 127 for each lookup. A test holds
+  the whole path, the walk and the write, under a byte per node.
+
 ### Fixed
 - **A `PullPump` whose thread was interrupted could not be started again.** The
   idle sleep and the blocking write both raise on an interrupt and nothing
@@ -59,8 +72,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
   A pump whose source reported end of stream lets its thread go. It used to
   keep polling for a `start` it was going to refuse until somebody closed it.
-
-### Fixed
 - **One MPRIS player that did not answer froze the reader for everyone.** The
   bus connection made each round trip with `send_with_reply_and_block` on its
   only thread, so a player that took a request and never replied held the whole
@@ -80,19 +91,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   A player that has just appeared is read on a thread of its own. Changes it
   sends while that read is out are kept and laid over the answer in order,
   where they used to wait behind the read in the event queue.
-
-### Changed
-- The native backend takes in the graph's account of each cycle without
-  building anything per node. The profiler sends one event per graph cycle,
-  hundreds a second at a short quantum, and each was put through the general
-  decoder, which turned every node in it into a list of boxed fields to read two
-  numbers out of: 9400 bytes of garbage per event on a graph of 64 nodes, on the
-  heap a sink's process callback shares. A walk aimed at the follower blocks now
-  reads the node and its missed count in place, and the count is written into a
-  counter found through an index keyed by the primitive id. A map keyed by a
-  boxed id was the first attempt and still cost sixteen bytes per node per
-  cycle on JDK 22, which boxes every id past 127 for each lookup. A test holds
-  the whole path, the walk and the write, under a byte per node.
 
 ## [0.2.0] - 2026-09-15
 
