@@ -11,6 +11,7 @@ import dev.hivens.libsound.StreamEvent
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.pulse.PulseBackend
+import dev.hivens.libsound.audio.pulse.PulseMixer
 import io.kotest.assertions.withClue
 import io.kotest.matchers.floats.shouldBeGreaterThan
 import io.kotest.matchers.shouldBe
@@ -210,6 +211,52 @@ class PulseMixerTest {
     }
 
     @Test
+    fun `an event costs at most one round trip, and the last change is told`() {
+        // Another client changing our stream, which is what pactl stands in for:
+        // twenty volume changes, each its own subscription event. Answered one
+        // by one, every event listed both facilities to find one stream, two
+        // round trips each before a device name. Read for that stream, an event
+        // costs one at most, and a batch of them costs one per stream it names.
+        //
+        // Set against the events the mixer actually took rather than against
+        // the changes made: a server is free to fold changes that arrive close
+        // together into one event, and pipewire-pulse does, so a bound on the
+        // changes would let the old cost through whenever it folded enough.
+        val counted = checkNotNull(PulseMixer.openOrNull("libsound mixer burst test") as? PulseMixer)
+        try {
+            val stream = checkNotNull(counted.streams().firstOrNull { it.applicationName == appName })
+            val index = stream.id.value.substringAfter(':')
+            val volumes = CopyOnWriteArrayList<Float>()
+            counted.onStreamsChanged { event ->
+                if (event is StreamEvent.Changed && event.stream.id == stream.id) volumes += event.stream.volume
+            }
+            val before = counted.roundTripsSoFar()
+            val eventsBefore = counted.eventsSoFar()
+            // Five to a hundred percent. pactl speaks the server's cubic scale and
+            // the mixer reports linear, so only the top of the run is a value both
+            // agree on exactly, and the one before it is far enough away not to
+            // be mistaken for it.
+            for (percent in (1..BURST).map { it * 5 }) {
+                ProcessBuilder("pactl", "set-sink-input-volume", index, "$percent%")
+                    .redirectErrorStream(true).start().waitFor(5, TimeUnit.SECONDS)
+            }
+            val last = 1f
+            val deadline = System.nanoTime() + 10_000_000_000L
+            while (volumes.none { abs(it - last) < 0.02f } && System.nanoTime() < deadline) Thread.sleep(20)
+
+            withClue("the last change of the burst should reach the subscriber, saw $volumes") {
+                volumes.any { abs(it - last) < 0.02f } shouldBe true
+            }
+            val spent = counted.roundTripsSoFar() - before
+            val events = counted.eventsSoFar() - eventsBefore
+            (events > 0) shouldBe true
+            withClue("$spent round trips for $events events") { (spent <= events) shouldBe true }
+        } finally {
+            counted.close()
+        }
+    }
+
+    @Test
     fun `concurrent enumeration does not shred the answer`() {
         // The mixer contends with itself by construction: its own subscription
         // dispatcher enumerates on every stream event, so a consumer listing
@@ -356,5 +403,9 @@ class PulseMixerTest {
         mixer!!.streams().all {
             it.direction == StreamDirection.PLAYBACK || it.direction == StreamDirection.CAPTURE
         } shouldBe true
+    }
+
+    private companion object {
+        const val BURST = 20
     }
 }

@@ -35,6 +35,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   signatures move with them. A caller using named arguments, which is every
   example in the guide, sees no difference.
 
+### Changed
+- The libpulse mixer answers a stream event by reading that one stream, and
+  answers a burst of them once. Every event used to list every stream on the
+  machine in both directions to find the one it was about, two round trips each
+  on a single-threaded dispatcher, so somebody else dragging a slider cost a
+  full enumeration per pointer frame. Measured on twenty separate changes: 40
+  round trips before, 20 now. Events that pile up while one batch is answered
+  are reduced together, so a stream changed many times is read once: a burst the
+  server delivered as two events cost 4 round trips before and 1 now. A test
+  holds the mixer to at most one round trip per event it takes. Setters that
+  record the value they replace read the one stream as well, rather than the
+  whole list.
+
 ## [0.2.0] - 2026-09-15
 
 ### Fixed

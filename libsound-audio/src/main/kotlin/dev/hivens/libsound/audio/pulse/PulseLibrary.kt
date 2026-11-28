@@ -112,6 +112,9 @@ internal class PulseLibrary private constructor(
             Triple("pa_context_get_source_info_list", ADDR, listOf(ADDR, ADDR, ADDR)),
             Triple("pa_context_get_source_info_by_index", ADDR, listOf(ADDR, I32, ADDR, ADDR)),
             Triple("pa_context_get_source_output_info_list", ADDR, listOf(ADDR, ADDR, ADDR)),
+            // One stream by index, for the mixer's events: a change to one
+            // stream is answered by reading that stream rather than the list.
+            Triple("pa_context_get_source_output_info", ADDR, listOf(ADDR, I32, ADDR, ADDR)),
             Triple("pa_context_set_source_output_volume", ADDR, listOf(ADDR, I32, ADDR, ADDR, ADDR)),
             Triple("pa_context_set_source_output_mute", ADDR, listOf(ADDR, I32, I32, ADDR, ADDR)),
             Triple("pa_context_move_source_output_by_name", ADDR, listOf(ADDR, I32, ADDR, ADDR, ADDR)),
