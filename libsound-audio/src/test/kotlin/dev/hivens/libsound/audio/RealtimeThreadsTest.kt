@@ -39,7 +39,7 @@ class RealtimeThreadsTest {
 
         val probe = Thread({
             refusal.set(RealtimeThreads.promoteCurrentThread())
-            policy.set(schedulingOf(name))
+            policy.set(schedulingOfThisThread())
         }, name)
         probe.isDaemon = true
         probe.start()
@@ -98,18 +98,18 @@ class RealtimeThreadsTest {
     private class Scheduling(val policy: Int, val priority: Int)
 
     /**
-     * The scheduler's own view of a thread, found by the name it was given.
+     * The scheduler's own view of the calling thread.
      *
-     * `/proc/self/task/<tid>/comm` is how a thread is identified here, because
-     * the JVM has no tid to offer and binding gettid a second time in a test
-     * would be testing this file against itself.
+     * `/proc/thread-self` is the kernel's name for whichever thread opens it,
+     * so the probe reads its own entry and nothing has to identify it. It used
+     * to be found by its name in `/proc/self/task/<tid>/comm`, which depends on
+     * how the JDK shortens a name past fifteen characters: cut at fifteen by
+     * JDK 25, and by JDK 27 kept as the first seven and the last six around a
+     * `..`, which matched nothing. The JVM has no tid to offer, and binding
+     * gettid a second time in a test would be testing this file against itself.
      */
-    private fun schedulingOf(threadName: String): Scheduling? {
-        val tasks = File("/proc/self/task").listFiles() ?: return null
-        val task = tasks.firstOrNull { dir ->
-            runCatching { File(dir, "comm").readText().trim() }.getOrNull() == threadName.take(COMM_MAX)
-        } ?: return null
-        val stat = runCatching { File(task, "stat").readText() }.getOrNull() ?: return null
+    private fun schedulingOfThisThread(): Scheduling? {
+        val stat = runCatching { File("/proc/thread-self/stat").readText() }.getOrNull() ?: return null
         // The command name is in parentheses and may contain spaces, so the
         // fields are counted from the last closing bracket rather than split
         // from the start.
@@ -122,9 +122,6 @@ class RealtimeThreadsTest {
     private companion object {
         const val SCHED_FIFO = 1
         const val SCHED_RR = 2
-
-        /** The kernel truncates a thread name to fifteen characters plus a NUL. */
-        const val COMM_MAX = 15
 
         /**
          * `rt_priority` is field 40 of `/proc/[pid]/stat` and `policy` is field
