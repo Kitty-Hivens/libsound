@@ -31,12 +31,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   reopening has nothing here to update yet, which is a gap rather than a
   decision.
 
-  New fields on two data classes, so the generated constructors and `copy`
-  signatures move with them. A caller using named arguments, which is every
-  example in the guide, sees no difference.
+  New fields on two data classes, placed after `iconName`, so the generated
+  constructors, `copy` and the `componentN` functions after it all change. A
+  caller using named arguments, which is every example in the guide, needs no
+  change to its source but does need recompiling: code built against 0.2.0 that
+  constructs or copies either config fails with `NoSuchMethodError` against
+  this release. That is why this is 0.3.0 and not a patch.
 - `BufferLimits`, the range a caller's own buffer depth is held to, and
   `effectiveBufferNanos` on `SinkConfig` and `SourceConfig`, which is the number
   a backend actually uses.
+- `-Dlibsound.mixer=pulse|pipewire|wasapi`, which opens that mixer and no
+  other, the way `-Dlibsound.backend` pins a backend. The native PipeWire
+  mixer's capabilities are a subset of the libpulse one's, and the libpulse one
+  opens wherever `pipewire-pulse` is installed, so the ordinary selection could
+  never reach the native mixer on a desktop. A pinned mixer that is not
+  available answers null rather than falling back, a pin wins over a set of
+  needs with the disagreement logged, and a name that is not one of the three
+  throws `IllegalArgumentException`.
 - `PullPump.failure`, which says why a pump stopped when the source did not end
   the stream. `isEnded` alone answered the same for a track that finished and a
   pump whose thread had died, so a player moving to the next track on it moved
@@ -52,18 +63,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   queries per session. A slider drag made one such call per movement. A setter
   now goes through the reference the mixer already holds to keep the session's
   events coming, reads the value it replaces off the same interface it writes
-  through, and walks only for an id no walk has listed yet. That reference is
-  given up under the same lock a setter holds, so a session cannot be released
-  in the middle of a write. The descriptors of the calls a walk and a setter
-  make are built once rather than at every call.
+  through, and walks only for an id it holds no reference to, which is one no
+  walk has listed yet or one whose events could not be registered. That
+  reference is given up under the same lock a setter holds, so a session cannot
+  be released in the middle of a write. The descriptors of the calls a setter
+  makes, and of `QueryInterface` and `Release` everywhere, are built once
+  rather than at every call.
 - `SessionReader.players()` on MPRIS serves the players it already follows and
   asks each one only for its player interface, which is where the properties
   the specification leaves out of change signals live: the position above all.
   It used to read both interfaces of every player and ask the bus who owned
   each name, three round trips a player for state the reader already held. The
-  root interface is now read once, when a player is first seen, and the owner
-  comes from the sender the bus stamps on each reply. With three players a
-  listing is four round trips where it was ten.
+  root interface is now read once, when a player is first seen, along with the
+  owner of its name, and every change the player sends while that first read is
+  out is laid over the answer. Once every player is known, a listing of three is
+  four round trips where it was ten. A player seen for the first time still
+  costs three, once.
 
   Every player is asked at once, so a listing waits for the slowest reply
   rather than the sum of them, and players that take a call and never answer
@@ -90,11 +105,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   1363 bytes a call on JDK 22 even with the JDK keeping the native stub. The
   PipeWire proxy methods now go through a handle linked once per shape that
   takes the address as its first argument, and allocate nothing. The WASAPI
-  sink binds the five calls its write loop and position read make when the
-  stream opens, so a write is no longer three links per chunk. Every other COM
-  call binds out of a cache kept by shape and address, at 360 bytes against
-  1363, and the mixer links the three kernel32 functions it runs for every
-  session once instead of on every walk.
+  sink binds the five calls its write loop and its position and latency reads
+  make when the stream opens, so a write is no longer three links per chunk.
+  Every other COM call in `libsound-audio` binds out of a cache kept by shape
+  and address, at 360 bytes against 1363, and the mixer links the three
+  kernel32 functions it runs for every session once instead of on every walk.
 - The native backend takes in the graph's account of each cycle without
   building anything per node. The profiler sends one event per graph cycle,
   hundreds a second at a short quantum, and each was put through the general
@@ -106,6 +121,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   boxed id was the first attempt and still cost sixteen bytes per node per
   cycle on JDK 22, which boxes every id past 127 for each lookup. A test holds
   the whole path, the walk and the write, under a byte per node.
+- The D-Bus loop waits on the bus rather than on a clock. It used to block in
+  `dbus_connection_read_write` for a fixed 100 ms, and nothing queued from Java
+  could cut that short, so a published signal waited up to one interval before
+  it left: measured at 54 ms on average and up to 99. A read of three other
+  players took 956 ms, one interval per round trip. The loop now waits on the
+  connection's descriptor beside an eventfd of its own that a queued message
+  writes to, and the same measurements are 1.0 ms for a signal and 13 to 20 ms
+  for the three players. Idle wakeups fall from ten a second to one. Where the
+  wait cannot be built, a transport with no descriptor or a libc without
+  eventfd, the timed wait stays.
+- Kotlin 2.4.21 and slf4j 2.0.20, which `libsound-audio`, `libsound-session`
+  and `libsound-dbus` expose as an `api` dependency.
 
 ### Fixed
 - **The Windows mixer let go of a disconnected session from inside the audio
@@ -124,8 +151,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
   Every backend now takes the same rule from `BufferLimits`. A depth below
   1 ms is raised to it and one above 2 s is lowered to it, and zero or less is
-  treated as no depth at all, so the latency profile applies as if nothing had
-  been given. The number is corrected rather than refused, because throwing
+  treated as no depth at all, so the backend does what it does when nothing is
+  given: the latency profile on libpulse and PipeWire, the backend's own
+  default on the others. The number is corrected rather than refused, because throwing
   where a published config used to answer would break a caller for a value the
   server would have adjusted anyway. The correction is logged as a warning, once
   for each number, so a player that opens a sink per track does not repeat it.
@@ -171,7 +199,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   never less than what was read plus what was dropped. The native source and
   `FakeAudioSource` count that way now. The JavaSound fallback sees neither its
   losses nor their length, which keeps the relation true and is written down as
-  one more thing the fallback cannot tell.
+  one more thing the fallback cannot tell. A source of a consumer's own that runs
+  against `AudioSourceContract` from the test fixtures is held to it as well.
 - **One MPRIS player that did not answer froze the reader for everyone.** The
   bus connection made each round trip with `send_with_reply_and_block` on its
   only thread, so a player that took a request and never replied held the whole
@@ -191,6 +220,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   A player that has just appeared is read on a thread of its own. Changes it
   sends while that read is out are kept and laid over the answer in order,
   where they used to wait behind the read in the event queue.
+- **A reply to a libpulse request that had timed out answered the next one.**
+  A wait that gives up cancels nothing, and the server's reply then arrives
+  while another request is waiting. The mixer guarded one walk against this and
+  left five other places open, and the backend guarded none: a device list read
+  as complete with half of it missing, a meter that did not open, a setter
+  reporting the previous call's success, or a capture opening another stream's
+  monitor. Every round trip on both now carries a generation, and a callback
+  ignores a reply that is not the current one's.
+- One stream event the libpulse mixer could not read dropped every event after
+  it in the same batch, a `Gone` among them, so a subscriber could keep a dead
+  row. Each event is now read on its own.
+- The Windows mixer checked whether it was closed, and emptied the values it
+  owed back, outside the lock its setters hold. A slider moved while it closed
+  could record the value it was replacing as the original, and leave another
+  application's volume changed for good. Both now happen under the lock, and a
+  setter that cannot read the value it replaces refuses the write rather than
+  make one nothing could put back.
+- State written on one thread and read on the writing one was not published.
+  A volume set through JavaSound, a limiter's release and a biquad's
+  coefficients and history could simply never arrive. Those fields are
+  published now. And in both processing decorators a flush that landed while a buffer was being processed was written over
+  when that buffer ended: the limiter's reduction and the filter's memory of
+  the old position carried into the new one, which is the one thing a flush is
+  for. A flush is now a request the next buffer takes up. `LimiterSink.reduction`
+  is published once a buffer rather than once a frame.
 
 ## [0.2.0] - 2026-09-15
 
