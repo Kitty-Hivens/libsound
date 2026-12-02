@@ -93,6 +93,65 @@ class DBusConnectionTest {
     }
 
     @Test
+    fun `a refusal reaches the caller in the peer's own words`() {
+        val bus = checkNotNull(connection)
+        var refusal: String? = null
+        Arena.ofConfined().use { call ->
+            val message = checkNotNull(
+                bus.newCall(call, "dev.hivens.libsound.test.NoSuchService", "/nope", "dev.hivens.libsound.test.Nope", "Nope"),
+            )
+            bus.call(message, timeoutMillis = 2_000) { refusal = it } shouldBe null
+        }
+        // The bus daemon answers for a name nobody owns, so this is an error
+        // reply matched on the loop rather than a timeout.
+        (refusal?.contains("ServiceUnknown") == true) shouldBe true
+    }
+
+    @Test
+    fun `a peer that never answers holds up nobody else on the connection`() {
+        // A second connection that owns a name and drops every call on the
+        // floor, which is what a wedged application looks like from outside.
+        val silent = checkNotNull(DBusConnection.openOrNull("test-silent"))
+        try {
+            silent.start()
+            val name = "dev.hivens.libsound.test.Silent${ProcessHandle.current().pid()}"
+            silent.requestName(name) shouldBe DBusAbi.REQUEST_NAME_REPLY_PRIMARY_OWNER
+
+            val bus = checkNotNull(connection)
+            var waited = 0L
+            val wedged = Thread {
+                Arena.ofConfined().use { call ->
+                    val message = checkNotNull(bus.newCall(call, name, "/", "dev.hivens.libsound.test.Silent", "Hang"))
+                    val started = System.nanoTime()
+                    bus.call(message, timeoutMillis = SILENT_TIMEOUT_MS) shouldBe null
+                    waited = (System.nanoTime() - started) / 1_000_000
+                }
+            }.apply { start() }
+            // Long enough for the call above to be on the wire.
+            Thread.sleep(300)
+
+            // On a loop that blocked on each round trip this waited for the
+            // silent one to time out first.
+            val started = System.nanoTime()
+            Arena.ofConfined().use { call ->
+                val message = checkNotNull(bus.newCall(call, DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "GetId"))
+                val reply = checkNotNull(bus.call(message)) { "the bus always answers GetId" }
+                runCatching { unref(reply) }
+            }
+            val answeredIn = (System.nanoTime() - started) / 1_000_000
+            (answeredIn < 1_000) shouldBe true
+
+            wedged.join(SILENT_TIMEOUT_MS + 5_000L)
+            // Failed by the loop at the deadline the caller asked for, rather than
+            // by the caller's backstop two seconds after it.
+            (waited >= SILENT_TIMEOUT_MS - 50) shouldBe true
+            (waited < SILENT_TIMEOUT_MS + 1_000) shouldBe true
+        } finally {
+            silent.close()
+        }
+    }
+
+    @Test
     fun `close is idempotent and leaves nothing running`() {
         val bus = checkNotNull(connection)
         bus.close()
@@ -141,5 +200,6 @@ class DBusConnectionTest {
         const val DBUS_SERVICE = "org.freedesktop.DBus"
         const val DBUS_PATH = "/org/freedesktop/DBus"
         const val DBUS_INTERFACE = "org.freedesktop.DBus"
+        const val SILENT_TIMEOUT_MS = 2_000
     }
 }

@@ -34,6 +34,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   New fields on two data classes, so the generated constructors and `copy`
   signatures move with them. A caller using named arguments, which is every
   example in the guide, sees no difference.
+- `BufferLimits`, the range a caller's own buffer depth is held to, and
+  `effectiveBufferNanos` on `SinkConfig` and `SourceConfig`, which is the number
+  a backend actually uses.
+- `PullPump.failure`, which says why a pump stopped when the source did not end
+  the stream. `isEnded` alone answered the same for a track that finished and a
+  pump whose thread had died, so a player moving to the next track on it moved
+  on from a failure as well. Null after a clean end, and otherwise whatever the
+  loop could not get past: an interrupt of its thread, or what the sink's write
+  or the source's read threw.
 
 ### Changed
 - A function found at runtime is no longer linked on every call. A method on a
@@ -59,6 +68,84 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   boxed id was the first attempt and still cost sixteen bytes per node per
   cycle on JDK 22, which boxes every id past 127 for each lookup. A test holds
   the whole path, the walk and the write, under a byte per node.
+
+### Fixed
+- `bufferNanos` took any value, and each backend made its own sense of one
+  outside a sensible range. A zero or a negative came out as one frame on the
+  libpulse and JavaSound paths, as a ring of 4096 frames on the native one and
+  as a full device slice on CoreAudio, so one config asked four backends for
+  four different buffers. A large enough number overflowed the byte count of
+  the native ring and failed the open outright.
+
+  Every backend now takes the same rule from `BufferLimits`. A depth below
+  1 ms is raised to it and one above 2 s is lowered to it, and zero or less is
+  treated as no depth at all, so the latency profile applies as if nothing had
+  been given. The number is corrected rather than refused, because throwing
+  where a published config used to answer would break a caller for a value the
+  server would have adjusted anyway. The correction is logged as a warning, once
+  for each number, so a player that opens a sink per track does not repeat it.
+  `bufferNanos` itself still reads back what was written.
+- **Recording one application on pipewire-pulse refused a stream that had only
+  just appeared.** pipewire-pulse lists a playback stream as soon as its node is
+  on the graph, and the session manager links it to a sink a moment later. In
+  between, the stream reports no sink, and `createSource` with that id in
+  `captureStream` threw as though the stream were not there. An id taken from
+  `VolumeMixer.streams()` and used straight away landed in that gap often
+  enough to fail a CI run. The Pulse backend now waits up to two seconds for
+  such a stream to reach a sink, polling outside the lock other round trips
+  take, and refuses it after that. A stream the server does not have is still
+  refused at once.
+- **A `PullPump` whose thread was interrupted could not be started again.** The
+  idle sleep and the blocking write both raise on an interrupt and nothing
+  caught it, so the thread ended while `isEnded` still answered false, and the
+  next `start` called `Thread.start` on a thread that had already run, which
+  throws. A write that failed for any other reason left the pump in the same
+  state. The loop now leaves cleanly on an interrupt, with the flag restored,
+  and any exit that is not a close ends the pump and records its cause in
+  `failure`. `start` refuses an ended pump as it always said it would. The
+  thread is started once in the pump's life, so no exit can reach a second
+  `Thread.start`.
+
+  The interrupt is checked on every period as well as wherever a wait notices
+  it, because libpulse parks a write in native code that no interrupt reaches,
+  and a pump feeding that backend would otherwise go on playing through it.
+
+  A pump whose source reported end of stream lets its thread go. It used to
+  keep polling for a `start` it was going to refuse until somebody closed it.
+- `AudioSource.framePosition` meant two things on the two Linux capture paths.
+  The libpulse source answered from the server's clock, which counts audio a
+  slow reader lost like any other. The native PipeWire source counted only the
+  frames its ring had room for, so its timeline got shorter by every overrun:
+  measured after a two second stall, it reported 4096 frames against 99328
+  dropped. A recorder laying that audio beside video put everything after the
+  gap early by the length of it.
+
+  The contract now says which one is meant. The position is the device's clock
+  and counts what an overrun dropped, so `framePosition() - overrunFrames()` is
+  what reached the stream, and the contract suite asserts that the position is
+  never less than what was read plus what was dropped. The native source and
+  `FakeAudioSource` count that way now. The JavaSound fallback sees neither its
+  losses nor their length, which keeps the relation true and is written down as
+  one more thing the fallback cannot tell.
+- **One MPRIS player that did not answer froze the reader for everyone.** The
+  bus connection made each round trip with `send_with_reply_and_block` on its
+  only thread, so a player that took a request and never replied held the whole
+  connection for the five second timeout. No signal from any other player was
+  read in that time, and every `players()` and `control()` a consumer made
+  queued behind it. The reader also read each newly appeared player on the
+  thread that delivers events, so the same player held every other player's
+  events there as well.
+
+  The connection now sends a call and goes back to the bus. Each reply is
+  matched to the round trip waiting for it by its reply serial as the loop pops
+  it, and the loop keeps each call's deadline itself. A peer that never answers
+  costs the one caller that asked it. A refusal still reaches the caller in the
+  peer's own words, and a call that runs out fails with the same `NoReply` name
+  libdbus gives one.
+
+  A player that has just appeared is read on a thread of its own. Changes it
+  sends while that read is out are kept and laid over the answer in order,
+  where they used to wait behind the read in the event queue.
 
 ## [0.2.0] - 2026-09-15
 

@@ -575,7 +575,7 @@ internal class WasapiSink(
         // IAudioClient3 with the engine period it reports, and that is
         // experimental-tier work that follows the Linux one rather than being
         // guessed at alongside it.
-        val bufferNanos = config.bufferNanos ?: DEFAULT_BUFFER_NANOS
+        val bufferNanos = config.effectiveBufferNanos ?: DEFAULT_BUFFER_NANOS
         val duration = bufferNanos / WasapiAbi.NANOS_PER_REFTIME
 
         val flags = WasapiAbi.STREAMFLAGS_AUTOCONVERTPCM or

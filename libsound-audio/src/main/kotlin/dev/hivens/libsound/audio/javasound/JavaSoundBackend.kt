@@ -5,11 +5,13 @@ import dev.hivens.libsound.AudioDevice
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
 import dev.hivens.libsound.AudioSource
+import dev.hivens.libsound.BufferLimits
 import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.SampleId
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
+import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem
@@ -54,6 +56,10 @@ internal class JavaSoundBackend private constructor(
 
     private val channels = OpenChannels()
 
+    /** The backend's own depth, held to the same rule a config's is. */
+    private val ownBufferNanos: Long? = bufferNanos?.let(BufferLimits::hold)
+        .also { BufferRequests.note(bufferNanos, it) }
+
     override fun createSink(config: SinkConfig): AudioSink {
         // config carries an application name, an icon and a role. None of them
         // can be attached to a JavaSound line, so they are dropped here rather
@@ -65,9 +71,10 @@ internal class JavaSoundBackend private constructor(
         // it was meant to avoid. Capability.LOW_LATENCY is absent to say so.
         // An explicit bufferNanos is still taken exactly: a caller naming a
         // number has said it knows what it is asking for.
+        BufferRequests.note(config)
         return channels.register(
             JavaSoundSink(
-                bufferNanos = config.bufferNanos ?: bufferNanos ?: JavaSoundSink.DEFAULT_BUFFER_NANOS,
+                bufferNanos = config.effectiveBufferNanos ?: ownBufferNanos ?: JavaSoundSink.DEFAULT_BUFFER_NANOS,
             ),
         )
     }
@@ -87,9 +94,10 @@ internal class JavaSoundBackend private constructor(
      * because the floor here is measured rather than chosen.
      */
     override fun createSource(config: SourceConfig): AudioSource {
+        BufferRequests.note(config)
         return channels.register(
             JavaSoundSource(
-                bufferNanos = config.bufferNanos ?: bufferNanos ?: JavaSoundSource.DEFAULT_BUFFER_NANOS,
+                bufferNanos = config.effectiveBufferNanos ?: ownBufferNanos ?: JavaSoundSource.DEFAULT_BUFFER_NANOS,
             ),
         )
     }

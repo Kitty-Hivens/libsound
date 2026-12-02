@@ -99,7 +99,10 @@ internal class PipeWireSource(
     @Volatile
     private var volumeValue = 1f
 
-    /** Frames the callback has taken off the graph since [open]. */
+    /**
+     * Frames the graph has handed this stream since [open], whether the ring had
+     * room for them or not, which is the device clock the contract asks for.
+     */
     private val framesCaptured = AtomicLong(0)
 
     /** Frames the graph produced and the ring had no room for. */
@@ -406,15 +409,19 @@ internal class PipeWireSource(
         // ordinary condition on a shared machine and a counted one rather than
         // a silent loss.
         val accepted = ring.write(scratch, 0, wanted)
-        framesCaptured.addAndGet((accepted / bytesPerFrame).toLong())
         // Two ways to lose frames and both are counted. The ring being full is
         // the ordinary one. The period being longer than the scratch is not,
         // and it went uncounted until now: a graph running a quantum past
         // MAX_FRAMES_PER_PERIOD produced a recording with holes in it and an
         // overrun count of zero, which is the one thing the contract says this
         // must never do.
-        val lost = (available - accepted).coerceAtLeast(0)
-        if (lost > 0) overruns.addAndGet((lost / bytesPerFrame).toLong())
+        val lostFrames = ((available - accepted).coerceAtLeast(0) / bytesPerFrame).toLong()
+        if (lostFrames > 0) overruns.addAndGet(lostFrames)
+        // Both halves go on the position, because it is the device's clock
+        // rather than the reader's. Counting only what fit made the timeline of
+        // a take shorter by every overrun, while libpulse, reading the server's
+        // own clock, counted them.
+        framesCaptured.addAndGet((accepted / bytesPerFrame).toLong() + lostFrames)
     }
 
     fun onStateChanged(

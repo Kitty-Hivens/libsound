@@ -46,6 +46,20 @@ package dev.hivens.libsound
  * As on the output side: report what the device says rather than inventing a
  * number that looks tidier.
  *
+ * ### framePosition() is the device's clock, overruns included
+ *
+ * It counts every frame the device captured since [open], whether or not a
+ * reader collected it. A reader that falls behind loses audio, and
+ * [overrunFrames] says how much, but the take does not get shorter for it. A
+ * recorder laying audio beside video needs the position on the same clock as
+ * the picture, and one that skipped every dropped frame would put everything
+ * recorded after an overrun early by the length of the gap.
+ *
+ * So `framePosition() - overrunFrames()` is what reached the stream, and the
+ * position is never less than what has been read plus what was dropped. A
+ * backend that cannot see what it dropped counts neither, which keeps the
+ * relation true and is why a zero there is not a promise.
+ *
  * ### close() unblocks a read in flight
  *
  * A read parked against a device that has gone, an unplugged interface, cannot
@@ -116,7 +130,10 @@ public interface AudioSource : AutoCloseable {
     /** Discard captured-but-unread audio. Valid while stopped. */
     public fun flush()
 
-    /** Sample frames the device has captured since [open]. Frozen while stopped. */
+    /**
+     * Sample frames the device has captured since [open], including any it
+     * dropped because a reader fell behind. Frozen while stopped.
+     */
     public fun framePosition(): Long
 
     /**

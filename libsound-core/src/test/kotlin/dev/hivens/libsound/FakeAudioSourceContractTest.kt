@@ -86,6 +86,9 @@ class FakeAudioSourceTest {
             source.produce(250)
             source.bufferedFrames() shouldBe 100L
             source.overrunFrames() shouldBe 150L
+            // Captured all the same: the position is the device's clock, and
+            // what reached the stream is the difference between the two.
+            source.framePosition() shouldBe 250L
         }
     }
 

@@ -14,6 +14,8 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
@@ -153,6 +155,103 @@ class PulsePerStreamCaptureTest {
         }.isFailure shouldBe true
     }
 
+    @Test
+    fun `a stream listed before it reaches a sink is waited for, not refused`() {
+        // pipewire-pulse lists a stream as soon as its node is on the graph and
+        // links it a moment later, and an id taken from the mixer in between used
+        // to be refused as a stream that was not there. The gap is held open here
+        // by a player that asks not to be linked, and closed by hand half a
+        // second after the capture has started asking.
+        val mixer = checkNotNull(mixer)
+        requireUnroutedPlayers()
+        val quiet = checkNotNull(mixer.createVirtualSink("libsound_unrouted_${ProcessHandle.current().pid()}")) {
+            "the server refused a null sink to play into"
+        }
+        val name = "$appName unrouted"
+        val node = "libsound-unrouted-${ProcessHandle.current().pid()}"
+        val player = unroutedPlayer(node, name)
+        try {
+            val id = eventually("the unrouted stream in the mixer") {
+                mixer.streams().firstOrNull { it.applicationName == name }?.id
+            }
+            val linker = Thread({
+                Thread.sleep(LINK_DELAY_MILLIS)
+                link(node, quiet.value)
+            }, "libsound-capture-linker")
+            linker.isDaemon = true
+            linker.start()
+            recordAndExpectSound(id)
+            linker.join(5_000)
+        } finally {
+            player.destroyForcibly()
+        }
+    }
+
+    @Test
+    fun `a stream that never reaches a sink is refused once the wait runs out`() {
+        val backend = checkNotNull(backend)
+        val mixer = checkNotNull(mixer)
+        requireUnroutedPlayers()
+        val name = "$appName never routed"
+        val player = unroutedPlayer("libsound-never-routed-${ProcessHandle.current().pid()}", name)
+        try {
+            val id = eventually("the unrouted stream in the mixer") {
+                mixer.streams().firstOrNull { it.applicationName == name }?.id
+            }
+            val started = System.nanoTime()
+            runCatching {
+                backend.createSource(SourceConfig(applicationName = "$appName reader", captureStream = id))
+            }.isFailure shouldBe true
+            // Bounded, which is the half a refusal alone does not show: a wait
+            // with no end would hang a consumer on a stream held off every device.
+            (System.nanoTime() - started < REFUSAL_BOUND_NANOS) shouldBe true
+        } finally {
+            player.destroyForcibly()
+        }
+    }
+
+    /**
+     * Only pipewire-pulse lists a stream before it is linked, and only its own
+     * tools can hold one unlinked, so the two tests above run where both are
+     * true. The PipeWire row names the gate, so there a missing tool fails.
+     */
+    private fun requireUnroutedPlayers() {
+        val pipewire = runCatching { output("pactl", "info").contains("on PipeWire") }.getOrDefault(false)
+        val tools = listOf("pw-play", "pw-link").all { tool ->
+            System.getenv("PATH").orEmpty().split(':').any { dir -> File(dir, tool).canExecute() }
+        }
+        AudioTestGate.require("pipewire", pipewire && tools, "pipewire-pulse with pw-play and pw-link")
+    }
+
+    /** A player the session manager is told to leave alone, playing ten seconds of tone. */
+    private fun unroutedPlayer(node: String, name: String): Process {
+        val pcm = Files.createTempFile("libsound-unrouted", ".raw")
+        val quarter = tone()
+        Files.newOutputStream(pcm).use { out -> repeat(UNROUTED_QUARTERS) { out.write(quarter) } }
+        pcm.toFile().deleteOnExit()
+        return ProcessBuilder(
+            "pw-play", "--raw", "--format", "s16", "--rate", "${format.sampleRate}", "--channels", "${format.channels}",
+            "-P", "{ node.autoconnect = false, node.name = \"$node\", application.name = \"$name\" }",
+            pcm.toString(),
+        ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+    }
+
+    private fun link(node: String, sink: String) {
+        listOf("FL", "FR").forEach { channel ->
+            val exit = ProcessBuilder("pw-link", "$node:output_$channel", "$sink:playback_$channel")
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+                .waitFor()
+            check(exit == 0) { "pw-link refused $node:output_$channel" }
+        }
+    }
+
+    private fun output(vararg command: String): String {
+        val process = ProcessBuilder(*command).redirectErrorStream(true).start()
+        val text = process.inputStream.bufferedReader().readText()
+        process.waitFor()
+        return text
+    }
+
     private fun <T : Any> eventually(what: String, produce: () -> T?): T {
         val deadline = System.nanoTime() + 10_000_000_000L
         while (System.nanoTime() < deadline) {
@@ -168,5 +267,14 @@ class PulsePerStreamCaptureTest {
 
         /** How long a recording may stay silent before the tone counts as missing. */
         const val HEAR_TIMEOUT_NANOS = 10_000_000_000L
+
+        /** Long enough that the capture is certainly asking before the link exists. */
+        const val LINK_DELAY_MILLIS = 500L
+
+        /** The backend waits two seconds for a sink, and this leaves room for the round trips. */
+        const val REFUSAL_BOUND_NANOS = 6_000_000_000L
+
+        /** Forty quarter seconds of tone, so the player outlives the test that needs it. */
+        const val UNROUTED_QUARTERS = 40
     }
 }

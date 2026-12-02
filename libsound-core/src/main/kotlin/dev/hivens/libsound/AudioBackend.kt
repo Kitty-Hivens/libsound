@@ -79,6 +79,10 @@ public data class SinkConfig(
      * response to a volume change. Too small underruns under load, and an
      * underrun freezes a clock exactly like the stall it was meant to avoid.
      * Null takes the profile's number.
+     *
+     * Held to [BufferLimits]: a number outside it is corrected rather than
+     * refused, and the backend logs the correction. What is used is
+     * [effectiveBufferNanos].
      */
     public val bufferNanos: Long? = null,
     /**
@@ -101,8 +105,15 @@ public data class SinkConfig(
         require(applicationName.isNotBlank()) { "applicationName must not be blank" }
     }
 
+    /**
+     * [bufferNanos] held to [BufferLimits], or null where it was not given or
+     * names no depth. A backend that takes a caller's number exactly takes this
+     * one.
+     */
+    public val effectiveBufferNanos: Long? get() = bufferNanos?.let(BufferLimits::hold)
+
     /** The buffer this config actually asks for. */
-    public val targetNanos: Long get() = bufferNanos ?: latency.targetNanos
+    public val targetNanos: Long get() = effectiveBufferNanos ?: latency.targetNanos
 }
 
 /**
@@ -166,7 +177,10 @@ public data class SourceConfig(
     public val captureStream: StreamId? = null,
     /** How short a path to ask for, the same request [SinkConfig.latency] makes. */
     public val latency: LatencyProfile = LatencyProfile.BALANCED,
-    /** Overrides [latency], for a caller that knows the number it wants. */
+    /**
+     * Overrides [latency], for a caller that knows the number it wants. Held to
+     * [BufferLimits] the way [SinkConfig.bufferNanos] is.
+     */
     public val bufferNanos: Long? = null,
     /** As [SinkConfig.realtime], for the thread that drains the microphone. */
     public val realtime: Boolean = false,
@@ -175,8 +189,11 @@ public data class SourceConfig(
         require(applicationName.isNotBlank()) { "applicationName must not be blank" }
     }
 
+    /** As [SinkConfig.effectiveBufferNanos]. */
+    public val effectiveBufferNanos: Long? get() = bufferNanos?.let(BufferLimits::hold)
+
     /** The buffer this config actually asks for. */
-    public val targetNanos: Long get() = bufferNanos ?: latency.targetNanos
+    public val targetNanos: Long get() = effectiveBufferNanos ?: latency.targetNanos
 }
 
 /**

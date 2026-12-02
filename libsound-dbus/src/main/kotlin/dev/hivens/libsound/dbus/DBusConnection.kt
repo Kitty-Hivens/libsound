@@ -50,13 +50,29 @@ import java.util.concurrent.atomic.AtomicBoolean
  * on a shared connection, except both thieves are ours.
  *
  * So [call] hands the round trip to this thread and waits on a future, which is
- * the shape libnotify already uses for the same reason. The cost is that a
- * blocking call stalls the loop for its duration. The alternative is a reply
- * that sometimes never arrives.
+ * the shape libnotify already uses for the same reason.
  *
- * [send] is fire-and-forget from any thread. Neither may be used from a message
- * handler -- handlers run on this thread, and it is the one that would do the
- * work they are waiting for.
+ * ## The loop never waits on a peer
+ *
+ * It used to make that round trip with `send_with_reply_and_block`, which meant
+ * the loop stalled for as long as the peer took. A peer that took the request
+ * and never answered held the whole connection for the full timeout: no signal
+ * was read, and every other caller's round trip queued behind it. For a reader
+ * of other players that is one wedged application freezing every widget that
+ * follows the rest.
+ *
+ * So the loop sends the call, notes its serial, and goes back to the bus. Every
+ * message it pops is checked for a reply serial first, and one that names a
+ * waiting round trip completes it instead of reaching a handler. That is the
+ * same match `dbus_connection_dispatch` makes, which a loop built on
+ * `pop_message` never calls, and it is why the theft above cannot happen here:
+ * the loop is the one taking replies, and it hands each to the caller it
+ * belongs to. Deadlines are the loop's to keep for the same reason. libdbus
+ * keeps none for a call it was only asked to send.
+ *
+ * [send] is fire-and-forget from any thread. A message handler runs on this
+ * thread, so a [call] made from one is the exception and still blocks: queueing
+ * it would have the thread waiting for itself.
  */
 @InternalDBusApi
 class DBusConnection private constructor(
@@ -76,6 +92,43 @@ class DBusConnection private constructor(
     private val tasks = LinkedBlockingQueue<Runnable>()
 
     private val handlers = mutableListOf<(MemorySegment) -> Boolean>()
+
+    /**
+     * Round trips that are on the wire and unanswered, by the serial libdbus
+     * gave the call. Touched only by [ioThread], which sends them, matches their
+     * replies and expires them.
+     */
+    private val pending = HashMap<Int, PendingReply>()
+
+    /** One round trip in flight, waiting for the reply that names its serial. */
+    private class PendingReply(
+        val future: CompletableFuture<MemorySegment?>,
+        val deadlineNanos: Long,
+        val timeoutMillis: Int,
+        val onError: ((String) -> Unit)?,
+    )
+
+    /**
+     * A round trip queued for [ioThread] to send.
+     *
+     * A class rather than a lambda so that [close] can tell it from the other
+     * tasks: run after the loop has stopped, it would put a call on the wire that
+     * nothing is left to match a reply to, and its caller would wait out the
+     * whole timeout. Abandoned, the caller hears at once.
+     */
+    private inner class RoundTrip(
+        private val message: MemorySegment,
+        private val timeoutMillis: Int,
+        private val onError: ((String) -> Unit)?,
+        val future: CompletableFuture<MemorySegment?>,
+    ) : Runnable {
+        override fun run() = sendForReply(message, timeoutMillis, onError, future)
+
+        fun abandon() {
+            release(message)
+            future.complete(null)
+        }
+    }
 
     /**
      * Held across every submission and across the flag flip and the drain in
@@ -165,17 +218,7 @@ class DBusConnection private constructor(
         }
         if (Thread.currentThread() === ioThread) return blockingCall(message, timeoutMillis, onError)
         val future = CompletableFuture<MemorySegment?>()
-        val queued = submit(
-            tasks,
-            Runnable {
-                val reply = runCatching { blockingCall(message, timeoutMillis, onError) }.getOrNull()
-                // The caller may have stopped waiting. A reply nobody takes is
-                // a reply nobody unrefs, and a peer that has wedged hands one
-                // out per call for as long as it stays wedged.
-                if (!future.complete(reply) && reply != null) release(reply)
-            },
-        )
-        if (!queued) {
+        if (!submit(tasks, RoundTrip(message, timeoutMillis, onError, future))) {
             // Closed between the check above and the queue. The message is ours
             // to give back, and the caller hears now rather than after the full
             // timeout on a thread that has already stopped.
@@ -183,12 +226,17 @@ class DBusConnection private constructor(
             return null
         }
         return runCatching {
-            // Past the peer's own timeout, plus slack for the loop to pick the
-            // task up. A caller that waits forever here is a caller the I/O
-            // thread can hang.
-            future.get(timeoutMillis.toLong() + TASK_PICKUP_SLACK_MS, TimeUnit.MILLISECONDS)
+            // The loop expires the call at its own deadline, so this wait is the
+            // backstop for a loop that is itself stuck, not the timeout. A caller
+            // that waits forever here is a caller the I/O thread can hang.
+            future.get(effectiveTimeout(timeoutMillis).toLong() + TASK_PICKUP_SLACK_MS, TimeUnit.MILLISECONDS)
         }.getOrElse {
-            log.warn("round trip did not complete in time: {}", it.message)
+            if (it is InterruptedException) {
+                Thread.currentThread().interrupt()
+                log.debug("round trip abandoned, the caller was interrupted")
+            } else {
+                log.warn("round trip did not complete in time: {}", it.message)
+            }
             // Claim the answer so a late one is released. Losing the race here
             // means it landed while the wait was running out, and then it is
             // sitting in a future nobody will read.
@@ -204,7 +252,120 @@ class DBusConnection private constructor(
     }
 
     /**
-     * The round trip itself, only ever on the I/O thread.
+     * Put a round trip on the wire and leave the reply to the loop. On the I/O
+     * thread only, like every send.
+     *
+     * The message is released here whatever happens: `dbus_connection_send`
+     * keeps a reference of its own for as long as the message is queued.
+     */
+    private fun sendForReply(
+        message: MemorySegment,
+        timeoutMillis: Int,
+        onError: ((String) -> Unit)?,
+        future: CompletableFuture<MemorySegment?>,
+    ) {
+        try {
+            // Given up on before the loop got to it, which only a stuck loop
+            // makes possible. Sending it now would be a call nobody waits for.
+            if (future.isDone) return
+            val serial = Arena.ofConfined().use { call ->
+                val out = call.allocate(ValueLayout.JAVA_INT)
+                val sent = runCatching {
+                    symbols.handle("dbus_connection_send").invokeExact(connection, message, out) as Int
+                }.getOrDefault(0)
+                if (sent == 0) null else out.get(ValueLayout.JAVA_INT, 0)
+            }
+            if (serial == null) {
+                log.debug("round trip could not be queued, out of memory or disconnected")
+                future.complete(null)
+                return
+            }
+            val timeout = effectiveTimeout(timeoutMillis)
+            pending[serial] = PendingReply(
+                future = future,
+                deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.toLong()),
+                timeoutMillis = timeout,
+                onError = onError,
+            )
+            runCatching { symbols.handle("dbus_connection_flush").invokeExact(connection) as Unit }
+        } finally {
+            release(message)
+        }
+    }
+
+    /**
+     * Hand a popped reply to the round trip waiting for it. True when it was
+     * one, in which case the message now belongs to that caller or has been
+     * released, and no handler sees it.
+     *
+     * The caller's error callback runs before the future completes, so whatever
+     * it records is visible to the caller once [call] returns.
+     */
+    private fun completePending(message: MemorySegment): Boolean {
+        if (pending.isEmpty()) return false
+        val type = symbols.handle("dbus_message_get_type").invokeExact(message) as Int
+        if (type != DBusAbi.MESSAGE_TYPE_METHOD_RETURN && type != DBusAbi.MESSAGE_TYPE_ERROR) return false
+        val serial = symbols.handle("dbus_message_get_reply_serial").invokeExact(message) as Int
+        val waiting = pending.remove(serial) ?: return false
+        if (type == DBusAbi.MESSAGE_TYPE_ERROR) {
+            val refusal = errorOf(message)
+            log.debug("round trip answered with an error: {}", refusal)
+            waiting.onError?.let { report -> runCatching { report(refusal) } }
+            waiting.future.complete(null)
+            release(message)
+        } else if (!waiting.future.complete(message)) {
+            // The caller stopped waiting. A reply nobody takes is a reply nobody
+            // unrefs, and a peer that has wedged hands one out per call for as
+            // long as it stays wedged.
+            release(message)
+        }
+        return true
+    }
+
+    /** The name and text of an error reply, the way a blocking call reports them. */
+    private fun errorOf(message: MemorySegment): String = Arena.ofConfined().use { call ->
+        val error = call.allocate(DBusAbi.ERROR_LAYOUT)
+        symbols.handle("dbus_error_init").invokeExact(error) as Unit
+        runCatching { symbols.handle("dbus_set_error_from_message").invokeExact(error, message) as Int }
+        takeError(symbols, error) ?: "an error reply with no name"
+    }
+
+    /**
+     * Fail every round trip whose deadline has passed, the way libdbus fails a
+     * blocking call that ran out, and answer how long until the next one is due.
+     */
+    private fun expireOverdue(now: Long): Long {
+        if (pending.isEmpty()) return Long.MAX_VALUE
+        var nextDue = Long.MAX_VALUE
+        val overdue = pending.entries.iterator()
+        while (overdue.hasNext()) {
+            val (_, waiting) = overdue.next()
+            val left = waiting.deadlineNanos - now
+            if (left > 0) {
+                nextDue = minOf(nextDue, left)
+                continue
+            }
+            overdue.remove()
+            fail(waiting, "$NO_REPLY: no reply within ${waiting.timeoutMillis} ms")
+        }
+        return nextDue
+    }
+
+    /** Fail everything still waiting, because no reply is going to come. */
+    private fun failAllPending(why: String) {
+        val all = pending.values.toList()
+        pending.clear()
+        all.forEach { fail(it, why) }
+    }
+
+    private fun fail(waiting: PendingReply, why: String) {
+        waiting.onError?.let { report -> runCatching { report(why) } }
+        waiting.future.complete(null)
+    }
+
+    /**
+     * The blocking round trip, for the one caller that cannot wait on the loop:
+     * a message handler, which runs on the loop.
      *
      * [onError] gets the peer's own words for a refusal. A caller that has to
      * explain the failure to a user needs them: "org.freedesktop.DBus.Error
@@ -341,12 +502,14 @@ class DBusConnection private constructor(
         val leftovers = synchronized(submission) { drain(outgoing) }
         leftovers.forEach { release(it) }
 
-        // And the round trips nobody will run now. Left alone, each one's caller
+        // And the tasks nobody will run now. Left alone, each one's caller
         // waits out its whole timeout for a thread that has stopped -- seven
-        // seconds of nothing, on a path taken during shutdown.
+        // seconds of nothing, on a path taken during shutdown. A round trip is
+        // abandoned rather than run: sent now, it would wait for a reply no loop
+        // is left to match.
         val orphans = synchronized(submission) { drain(tasks) }
         orphans.forEach { orphan ->
-            runCatching { orphan.run() }
+            runCatching { if (orphan is RoundTrip) orphan.abandon() else orphan.run() }
                 .onFailure { log.debug("queued bus task failed during shutdown: {}", it.message) }
         }
 
@@ -409,13 +572,22 @@ class DBusConnection private constructor(
                     // FALSE means the connection disconnected. With
                     // exit_on_disconnect off it no longer _exit()s us, but
                     // read_write returns immediately from here on -- sleep so a
-                    // dead bus does not pin a core.
+                    // dead bus does not pin a core. Nothing in flight can be
+                    // answered now, so its callers hear that rather than waiting
+                    // out their deadlines.
+                    failAllPending("$DISCONNECTED: the bus connection was lost")
                     Thread.sleep(DEAD_BUS_SLEEP_MS)
                     continue
                 }
                 while (open.get()) {
                     val message = popMessage.invokeExact(connection) as MemorySegment
                     if (message.address() == 0L) break
+                    // A reply goes to the round trip that is waiting for it, and
+                    // then it is that caller's to unref rather than ours.
+                    val claimed = runCatching { completePending(message) }
+                        .onFailure { log.warn("matching a reply threw: {}", it.message) }
+                        .getOrDefault(false)
+                    if (claimed) continue
                     try {
                         dispatch(message)
                     } catch (t: Throwable) {
@@ -424,13 +596,16 @@ class DBusConnection private constructor(
                         runCatching { unref.invokeExact(message) as Unit }
                     }
                 }
+                val nextDueNanos = expireOverdue(System.nanoTime())
                 // Nothing left on this pass, so wait for the bus or for somebody
                 // to queue something. The check is not what closes the race: a
                 // caller that queued between the drain above and here has
                 // already written to the descriptor, so the wait returns at
-                // once. It saves the syscall in the ordinary case.
+                // once. It saves the syscall in the ordinary case. A deadline
+                // due sooner than the heartbeat shortens the wait, so a call that
+                // runs out is failed on time rather than up to a second late.
                 if (waiting != null && open.get() && tasks.isEmpty() && outgoing.isEmpty()) {
-                    waiting.await(HEARTBEAT_MS)
+                    waiting.await(waitMillis(nextDueNanos))
                 }
             } catch (t: Throwable) {
                 log.warn("D-Bus loop iteration threw: {}", t.message)
@@ -442,7 +617,22 @@ class DBusConnection private constructor(
             val leftover = outgoing.poll() ?: break
             runCatching { unref.invokeExact(leftover) as Unit }
         }
+        // And every round trip still on the wire, here rather than in close,
+        // because the table belongs to this thread.
+        failAllPending("$DISCONNECTED: the connection was closed")
     }
+
+    /** The loop's wait, never longer than the heartbeat and never past the next deadline. */
+    private fun waitMillis(nextDueNanos: Long): Int {
+        if (nextDueNanos == Long.MAX_VALUE) return HEARTBEAT_MS
+        // Rounded up, so a wait that ends a fraction early does not spin round
+        // the loop once more for the remainder.
+        val millis = (nextDueNanos + NANOS_PER_MILLI - 1) / NANOS_PER_MILLI
+        return millis.coerceIn(1L, HEARTBEAT_MS.toLong()).toInt()
+    }
+
+    private fun effectiveTimeout(timeoutMillis: Int): Int =
+        if (timeoutMillis > 0) timeoutMillis else DEFAULT_REPLY_TIMEOUT_MS
 
     private fun drainOutgoing(
         sendMessage: java.lang.invoke.MethodHandle,
@@ -510,6 +700,12 @@ class DBusConnection private constructor(
 
         /** Slack over the peer's timeout, for the loop to pick the task up. */
         private const val TASK_PICKUP_SLACK_MS = 2_000L
+
+        private const val NANOS_PER_MILLI = 1_000_000L
+
+        /** The names libdbus itself gives these two failures, so a caller reads one vocabulary. */
+        private const val NO_REPLY = "org.freedesktop.DBus.Error.NoReply"
+        private const val DISCONNECTED = "org.freedesktop.DBus.Error.Disconnected"
 
         /**
          * Read a set DBusError, then free it.

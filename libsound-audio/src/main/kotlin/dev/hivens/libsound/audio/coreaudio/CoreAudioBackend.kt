@@ -12,6 +12,7 @@ import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.SampleId
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
+import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -80,8 +81,10 @@ internal class CoreAudioBackend private constructor(
 
     private lateinit var listenerStub: MemorySegment
 
-    override fun createSink(config: SinkConfig): AudioSink =
-        channels.register(CoreAudioSink(lib, config, SINK_CAPABILITIES, ::objectIdForUid))
+    override fun createSink(config: SinkConfig): AudioSink {
+        BufferRequests.note(config)
+        return channels.register(CoreAudioSink(lib, config, SINK_CAPABILITIES, ::objectIdForUid))
+    }
 
     override fun devices(): List<AudioDevice> {
         if (channels.isClosed) return emptyList()
