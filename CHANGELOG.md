@@ -41,6 +41,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   loop could not get past: an interrupt of its thread, or what the sink's write
   or the source's read threw.
 
+### Changed
+- The native backend takes in the graph's account of each cycle without
+  building anything per node. The profiler sends one event per graph cycle,
+  hundreds a second at a short quantum, and each was put through the general
+  decoder, which turned every node in it into a list of boxed fields to read two
+  numbers out of: 9400 bytes of garbage per event on a graph of 64 nodes, on the
+  heap a sink's process callback shares. A walk aimed at the follower blocks now
+  reads the node and its missed count in place, and the count is written into a
+  counter found through an index keyed by the primitive id. A map keyed by a
+  boxed id was the first attempt and still cost sixteen bytes per node per
+  cycle on JDK 22, which boxes every id past 127 for each lookup. A test holds
+  the whole path, the walk and the write, under a byte per node.
+
 ### Fixed
 - **Recording one application on pipewire-pulse refused a stream that had only
   just appeared.** pipewire-pulse lists a playback stream as soon as its node is
@@ -69,8 +82,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
   A pump whose source reported end of stream lets its thread go. It used to
   keep polling for a `start` it was going to refuse until somebody closed it.
-
-### Fixed
 - `AudioSource.framePosition` meant two things on the two Linux capture paths.
   The libpulse source answered from the server's clock, which counts audio a
   slow reader lost like any other. The native PipeWire source counted only the
@@ -86,19 +97,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `FakeAudioSource` count that way now. The JavaSound fallback sees neither its
   losses nor their length, which keeps the relation true and is written down as
   one more thing the fallback cannot tell.
-
-### Changed
-- The native backend takes in the graph's account of each cycle without
-  building anything per node. The profiler sends one event per graph cycle,
-  hundreds a second at a short quantum, and each was put through the general
-  decoder, which turned every node in it into a list of boxed fields to read two
-  numbers out of: 9400 bytes of garbage per event on a graph of 64 nodes, on the
-  heap a sink's process callback shares. A walk aimed at the follower blocks now
-  reads the node and its missed count in place, and the count is written into a
-  counter found through an index keyed by the primitive id. A map keyed by a
-  boxed id was the first attempt and still cost sixteen bytes per node per
-  cycle on JDK 22, which boxes every id past 127 for each lookup. A test holds
-  the whole path, the walk and the write, under a byte per node.
 
 ## [0.2.0] - 2026-09-15
 
