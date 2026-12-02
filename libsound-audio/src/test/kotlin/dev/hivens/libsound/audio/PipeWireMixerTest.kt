@@ -15,6 +15,7 @@ import dev.hivens.libsound.audio.pipewire.PipeWireMixer
 import io.kotest.assertions.withClue
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -132,6 +133,14 @@ class PipeWireMixerTest {
         // because a backend can list what is playing without listing what is
         // listening, and because that second list is the one a person reads to
         // find out what has their microphone open.
+        //
+        // The recording is of the graph's default input, so it runs only where
+        // a run named pipewire-capture, the rule the native source contract
+        // keeps: on a developer's machine that input is a microphone.
+        Assumptions.assumeTrue(
+            AudioTestGate.isRequired("pipewire-capture"),
+            "records the graph's default input; name pipewire-capture to run it",
+        )
         val mixer = checkNotNull(mixer)
         val source = checkNotNull(backend).createSource(SourceConfig(applicationName = "$appName recorder"))
         source.use {

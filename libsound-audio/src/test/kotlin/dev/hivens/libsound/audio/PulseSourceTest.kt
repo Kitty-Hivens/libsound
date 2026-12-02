@@ -39,20 +39,8 @@ private object CaptureFixture {
         AudioTestGate.require("pulse", backend != null, "no PulseAudio or PipeWire server reachable")
     }
 
-    /**
-     * A sink's monitor where the machine has one, and the default input
-     * otherwise.
-     *
-     * The code path is the same either way: one `pa_stream_connect_record`
-     * against a named source. What differs is whose audio it is, and a suite
-     * that opened a developer's microphone every time it ran would be recording
-     * a room nobody agreed to have recorded. LIBSOUND_CAPTURE_DEVICE names a
-     * source to use instead, for a run that means to exercise a real input.
-     */
-    fun device(): DeviceId? {
-        System.getenv("LIBSOUND_CAPTURE_DEVICE")?.takeIf { it.isNotBlank() }?.let { return DeviceId(it) }
-        return backend?.captureDevices()?.firstOrNull { it.isMonitor }?.id
-    }
+    /** A sink's monitor where the machine has one, and the default input otherwise. */
+    fun device(): DeviceId? = backend?.let(::captureDeviceWithoutAMicrophone)
 
     fun config(latency: LatencyProfile = LatencyProfile.BALANCED): SourceConfig = SourceConfig(
         applicationName = CAPTURE_APP_NAME,
