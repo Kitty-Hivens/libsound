@@ -580,6 +580,10 @@ internal class WasapiMixer private constructor(
      * A disconnected session is not a destroyed one -- a device change leaves
      * the object alive -- so a registration left behind outlives the arena that
      * holds its vtable, and the audio service then calls through freed memory.
+     *
+     * Never from inside a session callback: the documentation for
+     * `IAudioSessionEvents` forbids both unregistering and releasing a final
+     * reference there.
      */
     private fun unwatch(id: String) {
         val watch = watched.remove(id) ?: return
@@ -675,7 +679,17 @@ internal class WasapiMixer private constructor(
 
     fun onSessionDisconnected(self: MemorySegment, unusedReason: Int): Int {
         val id = idOf(self) ?: return WasapiAbi.S_OK
-        unwatch(id)
+        // On our own thread, never here. This is the audio service's callback,
+        // and its documentation says a client must not unregister or release
+        // the final reference to a WASAPI object from inside one. Queued ahead
+        // of the event below on the same single thread, so a listener told the
+        // session is gone finds it already let go.
+        runCatching {
+            dispatch.execute {
+                com.ensureComOnThisThread()
+                unwatch(id)
+            }
+        }.onFailure { log.debug("session {} is left for close to let go, the dispatcher is shut down", id) }
         fire { StreamEvent.Gone(StreamId(id)) }
         return WasapiAbi.S_OK
     }

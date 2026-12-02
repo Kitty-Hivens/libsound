@@ -97,6 +97,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the whole path, the walk and the write, under a byte per node.
 
 ### Fixed
+- **The Windows mixer let go of a disconnected session from inside the audio
+  service's own callback.** `OnSessionDisconnected` unregistered the session's
+  notification and released the session there, on the service's thread, which
+  the documentation for `IAudioSessionEvents` names as two things a client must
+  never do in a callback. Both now happen on the mixer's own event thread, ahead
+  of the `Gone` event, the way everything else the callbacks trigger already
+  did.
 - `bufferNanos` took any value, and each backend made its own sense of one
   outside a sensible range. A zero or a negative came out as one frame on the
   libpulse and JavaSound paths, as a ring of 4096 frames on the native one and
