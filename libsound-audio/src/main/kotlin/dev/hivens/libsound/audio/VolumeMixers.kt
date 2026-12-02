@@ -49,6 +49,15 @@ import org.slf4j.LoggerFactory
  * `pipewire-pulse` had a backend that played and no mixer at all, which is also
  * where reading a device's volume without being able to set it stopped being an
  * honest capability. That machine now gets one.
+ *
+ * ## Naming one
+ *
+ * `-Dlibsound.mixer=pulse`, `pipewire` or `wasapi` opens that mixer and no
+ * other, the way `-Dlibsound.backend` pins a backend. It is the only way to
+ * reach the native rung on a desktop that carries `pipewire-pulse`. A pinned
+ * mixer that is not available answers null rather than falling back, a pin
+ * wins over a set of needs with the disagreement logged, and a name that is
+ * not one of the three throws.
  */
 public object VolumeMixers {
 
@@ -63,6 +72,8 @@ public object VolumeMixers {
      *
      * [applicationName] names this process's own connection to the server, so
      * a user looking at what is attached sees something they recognise.
+     *
+     * @throws IllegalArgumentException where `libsound.mixer` names no mixer.
      */
     public fun open(applicationName: String): VolumeMixer? = open(applicationName, emptySet())
 
@@ -81,7 +92,11 @@ public object VolumeMixers {
      * A rung that opens and turns out to be short is closed again before the
      * next is tried, because an open mixer is a connection the server is
      * holding. Naming something no mixer on this platform offers answers null
-     * rather than handing back one that was already told it would not do.
+     * rather than handing back one that was already told it would not do,
+     * unless `libsound.mixer` pins one: then that mixer is returned whatever it
+     * lacks, and the log says what.
+     *
+     * @throws IllegalArgumentException where `libsound.mixer` names no mixer.
      */
     public fun open(applicationName: String, needs: Set<Capability>): VolumeMixer? {
         val osName = System.getProperty("os.name", "").lowercase()
