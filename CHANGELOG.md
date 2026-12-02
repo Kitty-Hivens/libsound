@@ -82,6 +82,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
   A pump whose source reported end of stream lets its thread go. It used to
   keep polling for a `start` it was going to refuse until somebody closed it.
+- `AudioSource.framePosition` meant two things on the two Linux capture paths.
+  The libpulse source answered from the server's clock, which counts audio a
+  slow reader lost like any other. The native PipeWire source counted only the
+  frames its ring had room for, so its timeline got shorter by every overrun:
+  measured after a two second stall, it reported 4096 frames against 99328
+  dropped. A recorder laying that audio beside video put everything after the
+  gap early by the length of it.
+
+  The contract now says which one is meant. The position is the device's clock
+  and counts what an overrun dropped, so `framePosition() - overrunFrames()` is
+  what reached the stream, and the contract suite asserts that the position is
+  never less than what was read plus what was dropped. The native source and
+  `FakeAudioSource` count that way now. The JavaSound fallback sees neither its
+  losses nor their length, which keeps the relation true and is written down as
+  one more thing the fallback cannot tell.
 - **One MPRIS player that did not answer froze the reader for everyone.** The
   bus connection made each round trip with `send_with_reply_and_block` on its
   only thread, so a player that took a request and never replied held the whole

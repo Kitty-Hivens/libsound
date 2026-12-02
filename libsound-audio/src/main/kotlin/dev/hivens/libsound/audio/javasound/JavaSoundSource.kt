@@ -28,7 +28,10 @@ import kotlin.math.max
  * It also cannot count what it dropped. A `TargetDataLine` reports how much is
  * waiting and never how much went past while nobody was reading, so
  * [overrunFrames] answers zero here, which is not the same as nothing having
- * been lost.
+ * been lost. The position has the same blind spot: it is the line's own count,
+ * and the line does not see what it lost either, so a take recorded through a
+ * stall comes out shorter than the time it took. The contract's relation between
+ * the two still holds, because neither number counts the gap.
  */
 internal class JavaSoundSource(
     private val bufferNanos: Long = DEFAULT_BUFFER_NANOS,
