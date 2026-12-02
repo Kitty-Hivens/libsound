@@ -69,8 +69,9 @@ internal class JavaSoundBackend private constructor(
         // floor rather than a preference, and honouring a shorter profile here
         // would buy an underrun, which freezes a clock exactly like the stall
         // it was meant to avoid. Capability.LOW_LATENCY is absent to say so.
-        // An explicit bufferNanos is still taken exactly: a caller naming a
-        // number has said it knows what it is asking for.
+        // An explicit bufferNanos is still taken as given once BufferLimits
+        // has held it to its range: a caller naming a number has said it knows
+        // what it is asking for.
         BufferRequests.note(config)
         return channels.register(
             JavaSoundSink(
@@ -90,7 +91,7 @@ internal class JavaSoundBackend private constructor(
      * none of the four can be attached to a JavaSound line. They are dropped
      * rather than approximated, exactly as on the output side, and the
      * capability set says so. The buffer follows the same rule as the sink's:
-     * an explicit bufferNanos is taken exactly, and a profile is not honoured
+     * an explicit bufferNanos is taken as given within [dev.hivens.libsound.BufferLimits], and a profile is not honoured
      * because the floor here is measured rather than chosen.
      */
     override fun createSource(config: SourceConfig): AudioSource {
