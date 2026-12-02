@@ -329,6 +329,27 @@ public abstract class AudioSourceContract {
     }
 
     @Test
+    public fun `the position keeps counting through an overrun`() {
+        // The device's clock rather than the reader's. A reader that stalls
+        // loses audio, which overrunFrames says, and the take keeps its length:
+        // a position that skipped what was dropped would put everything after
+        // the gap early against a picture recorded beside it.
+        newSource().use { source ->
+            source.open(format)
+            // Longer than any backend holds for a reader that is not there, so
+            // whatever is going to be dropped has been by the time it reads.
+            advance(source, (format.sampleRate * STALL_SECONDS).toLong())
+            val collected = format.sampleRate / 20
+            read(source, collected)
+            val position = source.framePosition()
+            val dropped = source.overrunFrames()
+            withClue("position $position, dropped $dropped, read $collected") {
+                (position >= collected + dropped) shouldBe true
+            }
+        }
+    }
+
+    @Test
     public fun `volume is clamped rather than rejected`() {
         newSource().use { source ->
             source.open(format)
@@ -360,5 +381,8 @@ public abstract class AudioSourceContract {
 
         /** Generous: this waits for a server's timing to catch up, not for a device. */
         const val RESUME_TIMEOUT_NANOS = 8_000_000_000L
+
+        /** Twice the fake's second of buffer, and far past the native ring. */
+        const val STALL_SECONDS = 2
     }
 }

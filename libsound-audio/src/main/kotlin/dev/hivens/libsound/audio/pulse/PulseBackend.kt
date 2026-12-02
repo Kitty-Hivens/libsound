@@ -176,6 +176,10 @@ internal class PulseBackend private constructor(
     @Volatile
     private var sinkInputSinkIndex = PulseAbi.INVALID_INDEX
 
+    /** Whether the server answered with an input at all, which an unrouted one also does. */
+    @Volatile
+    private var sinkInputFound = false
+
     @Volatile
     private var sinkInputLookupComplete = false
 
@@ -240,27 +244,78 @@ internal class PulseBackend private constructor(
     private fun monitorTargetFor(id: StreamId): PulseSource.MonitorTarget? {
         val handle = PulseStreamHandle.parse(id) ?: return null
         if (handle.direction != StreamDirection.PLAYBACK) return null
-        return roundTrip.withLock {
-            val sinkIndex = pulse.locked {
-                sinkInputSinkIndex = PulseAbi.INVALID_INDEX
-                sinkInputLookupComplete = false
-                val op = lib.handle("pa_context_get_sink_input_info")
-                    .invokeExact(pulse.context, handle.index, sinkInputStub, MemorySegment.NULL) as MemorySegment
-                if (op.address() == 0L) return@locked PulseAbi.INVALID_INDEX
-                pulse.releaseOperation(op)
-                if (!awaitFlag { sinkInputLookupComplete }) PulseAbi.INVALID_INDEX else sinkInputSinkIndex
+        val sinkIndex = routedSinkOf(handle.index) ?: return null
+        val monitor = roundTrip.withLock { monitorOf(sinkIndex) } ?: return null
+        return PulseSource.MonitorTarget(monitor, handle.index)
+    }
+
+    /**
+     * The sink a sink input plays to, waited for while the input exists and is
+     * not yet playing anywhere.
+     *
+     * pipewire-pulse lists a stream as soon as its node is on the graph, and the
+     * session manager links it to a sink a moment later. In between the input is
+     * real and its sink is `PA_INVALID_INDEX`. An id taken from
+     * [VolumeMixer.streams][dev.hivens.libsound.VolumeMixer.streams] and handed
+     * straight here lands in that gap often enough to matter, and refusing it
+     * would tell the caller the stream is gone when it is a few milliseconds
+     * from playing.
+     *
+     * Null at once for an input the server does not have, and null after
+     * [ROUTING_TIMEOUT_NANOS] for one that never reaches a sink: a stream held
+     * off every device on purpose is not one to wait on for ever.
+     */
+    private fun routedSinkOf(index: Int): Int? {
+        val deadline = System.nanoTime() + ROUTING_TIMEOUT_NANOS
+        while (true) {
+            val sink = roundTrip.withLock { sinkInputSinkOf(index) } ?: return null
+            if (sink != PulseAbi.INVALID_INDEX) return sink
+            if (System.nanoTime() > deadline) {
+                log.debug("sink input {} is on no sink after {} ms", index, ROUTING_TIMEOUT_NANOS / 1_000_000)
+                return null
             }
-            if (sinkIndex == PulseAbi.INVALID_INDEX) return@withLock null
-            val monitor = pulse.locked {
-                monitorSourceName = null
-                monitorLookupComplete = false
-                val op = lib.handle("pa_context_get_sink_info_by_index")
-                    .invokeExact(pulse.context, sinkIndex, monitorSinkStub, MemorySegment.NULL) as MemorySegment
-                if (op.address() == 0L) return@locked null
-                pulse.releaseOperation(op)
-                if (!awaitFlag { monitorLookupComplete }) null else monitorSourceName
-            } ?: return@withLock null
-            PulseSource.MonitorTarget(monitor, handle.index)
+            // Outside the round-trip lock, so a settings screen reading the
+            // device list is not held up by a capture waiting on the graph.
+            try {
+                Thread.sleep(ROUTING_POLL_MILLIS)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw AudioException("interrupted while sink input $index waited for a sink", interrupted)
+            }
+        }
+    }
+
+    /**
+     * One sink input's sink: its index, `PA_INVALID_INDEX` while it is on none,
+     * or null when the server has no such input. Caller holds [roundTrip].
+     */
+    private fun sinkInputSinkOf(index: Int): Int? {
+        // Asked under the lock because close tears the context down under it,
+        // and the wait in routedSinkOf spans more than one acquisition.
+        if (channels.isClosed) return null
+        return pulse.locked {
+            sinkInputSinkIndex = PulseAbi.INVALID_INDEX
+            sinkInputFound = false
+            sinkInputLookupComplete = false
+            val op = lib.handle("pa_context_get_sink_input_info")
+                .invokeExact(pulse.context, index, sinkInputStub, MemorySegment.NULL) as MemorySegment
+            if (op.address() == 0L) return@locked null
+            pulse.releaseOperation(op)
+            if (!awaitFlag { sinkInputLookupComplete } || !sinkInputFound) null else sinkInputSinkIndex
+        }
+    }
+
+    /** The name of the source that carries what one sink plays. Caller holds [roundTrip]. */
+    private fun monitorOf(sinkIndex: Int): String? {
+        if (channels.isClosed) return null
+        return pulse.locked {
+            monitorSourceName = null
+            monitorLookupComplete = false
+            val op = lib.handle("pa_context_get_sink_info_by_index")
+                .invokeExact(pulse.context, sinkIndex, monitorSinkStub, MemorySegment.NULL) as MemorySegment
+            if (op.address() == 0L) return@locked null
+            pulse.releaseOperation(op)
+            if (!awaitFlag { monitorLookupComplete }) null else monitorSourceName
         }
     }
 
@@ -392,6 +447,7 @@ internal class PulseBackend private constructor(
             if (info.address() == 0L) return@runCatching
             sinkInputSinkIndex = info.reinterpret(PulseAbi.SINK_INPUT_HEAD)
                 .get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_SINK)
+            sinkInputFound = true
         }.onFailure { log.warn("sink input callback threw: {}", it.message) }
     }
 
@@ -802,6 +858,12 @@ internal class PulseBackend private constructor(
         private val log = LoggerFactory.getLogger("libsound.Pulse")
 
         private const val INTROSPECT_TIMEOUT_NANOS = 2_000_000_000L
+
+        /** How long a listed stream may take to reach a sink before a capture of it is refused. */
+        private const val ROUTING_TIMEOUT_NANOS = 2_000_000_000L
+
+        /** One round trip per poll, so a short wait costs a handful of them. */
+        private const val ROUTING_POLL_MILLIS = 20L
 
         /** Silent, inaudible, and long enough that no server rounds it away. */
         private const val SAMPLE_PROBE_FRAMES = 480
