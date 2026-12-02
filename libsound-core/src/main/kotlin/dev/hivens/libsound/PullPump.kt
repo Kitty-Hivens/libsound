@@ -47,9 +47,13 @@ public class PullPump(
 
     private val running = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    private val started = AtomicBoolean(false)
 
     @Volatile
     private var ended = false
+
+    @Volatile
+    private var cause: Throwable? = null
 
     @Volatile
     private var silence = 0L
@@ -57,15 +61,38 @@ public class PullPump(
     /** Frames handed to the device as silence because the source came up short. */
     public val silenceFrames: Long get() = silence
 
-    /** True once the source reported end of stream. */
+    /**
+     * True once the pump has stopped pulling for good on its own account: the
+     * source reported end of stream, or the loop met something it cannot go on
+     * past, which [failure] names. Closing the pump does not set it, because the
+     * caller that closed it already knows.
+     */
     public val isEnded: Boolean get() = ended
+
+    /**
+     * Why the pump stopped, when it was not the source's end of stream.
+     *
+     * Null while it runs and after a clean end, so a player deciding whether to
+     * move to the next track asks this rather than [isEnded] alone. An interrupt
+     * of the pump's thread is here as the [InterruptedException] it raised, and
+     * so is anything [AudioSink.write] or [PcmSource.read] threw. Written before
+     * [isEnded] turns true, so a caller that sees the end sees its cause.
+     */
+    public val failure: Throwable? get() = cause
 
     private val thread = Thread(::run, threadName).apply { isDaemon = true }
 
-    /** Begin pulling. Idempotent, and a pump that has ended or closed does not restart. */
+    /**
+     * Begin pulling. Idempotent, and a pump that has ended or closed does not restart.
+     *
+     * The thread starts once in the pump's life. Resuming after [pause] wakes the
+     * loop that is already there, and a loop that has exited is not brought back,
+     * because whatever ended it is still true.
+     */
     public fun start() {
         if (closed.get() || ended) return
-        if (running.compareAndSet(false, true) && !thread.isAlive) thread.start()
+        running.set(true)
+        if (started.compareAndSet(false, true)) thread.start()
     }
 
     /**
@@ -91,21 +118,44 @@ public class PullPump(
     }
 
     private fun run() {
+        try {
+            pull()
+        } catch (interrupted: InterruptedException) {
+            // A request to stop, honoured as one. The flag goes back on the thread
+            // for anything that reads it on the way out.
+            Thread.currentThread().interrupt()
+            settle(interrupted)
+        } catch (t: Throwable) {
+            settle(t)
+            // Still handed to the thread's uncaught exception handler, where it
+            // went before the pump could name it.
+            throw t
+        }
+    }
+
+    /** Records why the loop exited, unless it exited because the pump was closed. */
+    private fun settle(why: Throwable) {
+        if (closed.get()) return
+        cause = why
+        ended = true
+        running.set(false)
+    }
+
+    private fun pull() {
         while (!closed.get()) {
+            // Checked here as well as wherever a wait happens to notice it, because
+            // libpulse parks a write in native code that no interrupt reaches, and
+            // the pump should stop on the same request whichever backend it feeds.
+            if (Thread.interrupted()) throw InterruptedException("pump thread interrupted")
             if (!running.get()) {
                 Thread.sleep(IDLE_POLL_MILLIS)
                 continue
             }
-            val produced = try {
-                source.read(chunk, 0, chunk.size)
-            } catch (t: Throwable) {
-                ended = true
-                throw t
-            }
+            val produced = source.read(chunk, 0, chunk.size)
             if (produced < 0) {
                 ended = true
                 running.set(false)
-                continue
+                return
             }
             val aligned = produced - produced % format.bytesPerFrame
             if (aligned < chunk.size) {

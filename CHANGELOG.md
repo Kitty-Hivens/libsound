@@ -34,6 +34,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   New fields on two data classes, so the generated constructors and `copy`
   signatures move with them. A caller using named arguments, which is every
   example in the guide, sees no difference.
+- `PullPump.failure`, which says why a pump stopped when the source did not end
+  the stream. `isEnded` alone answered the same for a track that finished and a
+  pump whose thread had died, so a player moving to the next track on it moved
+  on from a failure as well. Null after a clean end, and otherwise whatever the
+  loop could not get past: an interrupt of its thread, or what the sink's write
+  or the source's read threw.
+
+### Fixed
+- **Recording one application on pipewire-pulse refused a stream that had only
+  just appeared.** pipewire-pulse lists a playback stream as soon as its node is
+  on the graph, and the session manager links it to a sink a moment later. In
+  between, the stream reports no sink, and `createSource` with that id in
+  `captureStream` threw as though the stream were not there. An id taken from
+  `VolumeMixer.streams()` and used straight away landed in that gap often
+  enough to fail a CI run. The Pulse backend now waits up to two seconds for
+  such a stream to reach a sink, polling outside the lock other round trips
+  take, and refuses it after that. A stream the server does not have is still
+  refused at once.
+- **A `PullPump` whose thread was interrupted could not be started again.** The
+  idle sleep and the blocking write both raise on an interrupt and nothing
+  caught it, so the thread ended while `isEnded` still answered false, and the
+  next `start` called `Thread.start` on a thread that had already run, which
+  throws. A write that failed for any other reason left the pump in the same
+  state. The loop now leaves cleanly on an interrupt, with the flag restored,
+  and any exit that is not a close ends the pump and records its cause in
+  `failure`. `start` refuses an ended pump as it always said it would. The
+  thread is started once in the pump's life, so no exit can reach a second
+  `Thread.start`.
+
+  The interrupt is checked on every period as well as wherever a wait notices
+  it, because libpulse parks a write in native code that no interrupt reaches,
+  and a pump feeding that backend would otherwise go on playing through it.
+
+  A pump whose source reported end of stream lets its thread go. It used to
+  keep polling for a `start` it was going to refuse until somebody closed it.
 
 ### Fixed
 - `AudioSource.framePosition` meant two things on the two Linux capture paths.
