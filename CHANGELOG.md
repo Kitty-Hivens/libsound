@@ -42,6 +42,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   or the source's read threw.
 
 ### Fixed
+- **Recording one application on pipewire-pulse refused a stream that had only
+  just appeared.** pipewire-pulse lists a playback stream as soon as its node is
+  on the graph, and the session manager links it to a sink a moment later. In
+  between, the stream reports no sink, and `createSource` with that id in
+  `captureStream` threw as though the stream were not there. An id taken from
+  `VolumeMixer.streams()` and used straight away landed in that gap often
+  enough to fail a CI run. The Pulse backend now waits up to two seconds for
+  such a stream to reach a sink, polling outside the lock other round trips
+  take, and refuses it after that. A stream the server does not have is still
+  refused at once.
 - **A `PullPump` whose thread was interrupted could not be started again.** The
   idle sleep and the blocking write both raise on an interrupt and nothing
   caught it, so the thread ended while `isEnded` still answered false, and the
