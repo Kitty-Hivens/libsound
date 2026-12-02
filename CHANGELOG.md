@@ -45,6 +45,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   or the source's read threw.
 
 ### Changed
+- A function found at runtime is no longer linked on every call. A method on a
+  PipeWire proxy and a method on a COM interface are both a pointer read out of
+  a table, and each call linked a downcall handle for that address, which cost
+  1363 bytes a call on JDK 22 even with the JDK keeping the native stub. The
+  PipeWire proxy methods now go through a handle linked once per shape that
+  takes the address as its first argument, and allocate nothing. The WASAPI
+  sink binds the five calls its write loop and position read make when the
+  stream opens, so a write is no longer three links per chunk. Every other COM
+  call binds out of a cache kept by shape and address, at 360 bytes against
+  1363, and the mixer links the three kernel32 functions it runs for every
+  session once instead of on every walk.
+
 - The native backend takes in the graph's account of each cycle without
   building anything per node. The profiler sends one event per graph cycle,
   hundreds a second at a short quantum, and each was put through the general
