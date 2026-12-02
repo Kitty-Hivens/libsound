@@ -114,10 +114,8 @@ internal class WasapiCom private constructor(
     fun queryInterface(iface: MemorySegment, iid: String): MemorySegment? {
         Arena.ofConfined().use { call ->
             val out = call.allocate(ValueLayout.ADDRESS)
-            val hr = method(
-                iface, WasapiAbi.QUERY_INTERFACE,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-            ).invokeExact(iface, guid(call, iid), out) as Int
+            val hr = method(iface, WasapiAbi.QUERY_INTERFACE, QUERY_INTERFACE_SHAPE)
+                .invokeExact(iface, guid(call, iid), out) as Int
             if (hr != WasapiAbi.S_OK) return null
             val result = out.get(ValueLayout.ADDRESS, 0)
             return if (result.address() == 0L) null else result
@@ -128,8 +126,7 @@ internal class WasapiCom private constructor(
     fun release(iface: MemorySegment?) {
         if (iface == null || iface.address() == 0L) return
         runCatching {
-            method(iface, WasapiAbi.RELEASE, FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
-                .invokeExact(iface) as Int
+            method(iface, WasapiAbi.RELEASE, RELEASE_SHAPE).invokeExact(iface) as Int
         }
     }
 
@@ -229,6 +226,14 @@ internal class WasapiCom private constructor(
 
         private val ADDR = ValueLayout.ADDRESS
         private val I32 = ValueLayout.JAVA_INT
+
+        /**
+         * The two IUnknown shapes, built once. Every interface a walk touches
+         * goes through both, and a descriptor built at the call site is most of
+         * what a bound call still allocates: see [Downcalls.bound].
+         */
+        private val QUERY_INTERFACE_SHAPE = FunctionDescriptor.of(I32, ADDR, ADDR, ADDR)
+        private val RELEASE_SHAPE = FunctionDescriptor.of(I32, ADDR)
 
         private val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
             // COM has to be initialised per thread. Multithreaded apartment,

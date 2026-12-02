@@ -3,6 +3,7 @@ package dev.hivens.libsound.audio.smoke
 import dev.hivens.libsound.AudioBackend
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
+import dev.hivens.libsound.AudioStream
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.SinkConfig
@@ -10,6 +11,7 @@ import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.AudioBackends
 import dev.hivens.libsound.audio.VolumeMixers
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.system.exitProcess
@@ -213,9 +215,12 @@ private fun mixer(backend: AudioBackend) {
         check("the mixer lists at least one stream", streams.isNotEmpty())
         check("the mixer sees the stream this process just opened", streams.any { it.isOurs })
         check("no stream is listed twice", streams.map { it.id.value }.let { it.size == it.distinct().size })
-        // Deliberately reads and does not write: a diagnostic that quietly
-        // changed the volume of whatever the tester had playing would be an
-        // unpleasant surprise on a machine that is not ours.
+        streams.firstOrNull { it.isOurs }
+            ?.takeIf { Capability.STREAM_CONTROL in mixer.capabilities }
+            ?.let { mine -> writeOurOwnRow(mixer, mine) }
+        // Everybody else's rows are read and never written: a diagnostic that
+        // quietly changed the volume of whatever the tester had playing would
+        // be an unpleasant surprise on a machine that is not ours.
         ask(
             "5. Compare this list with what the system mixer shows.",
             "   Are the same applications there, under names you recognise?",
@@ -227,6 +232,28 @@ private fun mixer(backend: AudioBackend) {
         runCatching { mixer.close() }
         runCatching { ours.close() }
     }
+}
+
+/**
+ * The write half of the mixer, on the one row this process owns: set, read
+ * back, and put back by restoreAll, which is the path a consumer's slider and
+ * its shutdown take.
+ */
+private fun writeOurOwnRow(mixer: VolumeMixer, mine: AudioStream) {
+    fun now() = mixer.streams().firstOrNull { it.id == mine.id }
+    check("the mixer takes a volume for our own row", mixer.setVolume(mine.id, QUIET_VOLUME))
+    check(
+        "our own row reads back the volume it was given",
+        now()?.volume?.let { abs(it - QUIET_VOLUME) < 0.01f } == true,
+    )
+    check("the mixer takes a mute for our own row", mixer.setMuted(mine.id, !mine.muted))
+    check("our own row reads back the mute it was given", now()?.muted == !mine.muted)
+    mixer.restoreAll()
+    val back = now()
+    check(
+        "restoreAll puts our own row back where it was",
+        back != null && abs(back.volume - mine.volume) < 0.01f && back.muted == mine.muted,
+    )
 }
 
 /** A fade at each end, so the check reports on the backend and not on a click. */

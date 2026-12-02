@@ -113,17 +113,13 @@ internal class WasapiMixer private constructor(
         com.ensureComOnThisThread()
         val clamped = volume.coerceIn(0f, 1f)
         return roundTrip.withLock {
-            rememberVolume(id.value)
             withVolumeOf(id.value) { simpleVolume ->
-                // The event context is our own guid so that our own change comes
-                // back through OnSimpleVolumeChanged marked as ours. Passing null
-                // would make every change look like it came from elsewhere.
-                Arena.ofConfined().use { call ->
-                    com.method(
-                        simpleVolume, WasapiAbi.VOLUME_SET_MASTER,
-                        FunctionDescriptor.of(I32, ADDR, ValueLayout.JAVA_FLOAT, ADDR),
-                    ).invokeExact(simpleVolume, clamped, WasapiCom.guid(call, EVENT_CONTEXT)) as Int == WasapiAbi.S_OK
+                // Read off the same interface the write goes through, so
+                // recording what is about to be replaced costs no second walk.
+                if (!originalVolumes.containsKey(id.value)) {
+                    masterVolumeOf(simpleVolume)?.let { originalVolumes.putIfAbsent(id.value, it) }
                 }
+                writeVolume(simpleVolume, clamped)
             }
         }
     }
@@ -132,16 +128,11 @@ internal class WasapiMixer private constructor(
         if (closed.get()) return false
         com.ensureComOnThisThread()
         return roundTrip.withLock {
-            rememberMute(id.value)
             withVolumeOf(id.value) { simpleVolume ->
-                Arena.ofConfined().use { call ->
-                    com.method(
-                        simpleVolume, WasapiAbi.VOLUME_SET_MUTE,
-                        FunctionDescriptor.of(I32, ADDR, I32, ADDR),
-                    ).invokeExact(
-                        simpleVolume, if (muted) 1 else 0, WasapiCom.guid(call, EVENT_CONTEXT),
-                    ) as Int == WasapiAbi.S_OK
+                if (!originalMutes.containsKey(id.value)) {
+                    muteOf(simpleVolume)?.let { originalMutes.putIfAbsent(id.value, it) }
                 }
+                writeMute(simpleVolume, muted)
             }
         }
     }
@@ -190,34 +181,44 @@ internal class WasapiMixer private constructor(
         mutes.forEach { originalMutes.remove(it.first) }
         roundTrip.withLock {
             volumes.forEach { (id, volume) ->
-                runCatching {
-                    withVolumeOf(id) { simpleVolume ->
-                        Arena.ofConfined().use { call ->
-                            com.method(
-                                simpleVolume, WasapiAbi.VOLUME_SET_MASTER,
-                                FunctionDescriptor.of(I32, ADDR, ValueLayout.JAVA_FLOAT, ADDR),
-                            ).invokeExact(
-                                simpleVolume, volume, WasapiCom.guid(call, EVENT_CONTEXT),
-                            ) as Int == WasapiAbi.S_OK
-                        }
-                    }
-                }.onFailure { log.debug("could not restore volume of {}: {}", id, it.message) }
+                runCatching { withVolumeOf(id) { writeVolume(it, volume) } }
+                    .onFailure { log.debug("could not restore volume of {}: {}", id, it.message) }
             }
             mutes.forEach { (id, muted) ->
-                runCatching {
-                    withVolumeOf(id) { simpleVolume ->
-                        Arena.ofConfined().use { call ->
-                            com.method(
-                                simpleVolume, WasapiAbi.VOLUME_SET_MUTE,
-                                FunctionDescriptor.of(I32, ADDR, I32, ADDR),
-                            ).invokeExact(
-                                simpleVolume, if (muted) 1 else 0, WasapiCom.guid(call, EVENT_CONTEXT),
-                            ) as Int == WasapiAbi.S_OK
-                        }
-                    }
-                }.onFailure { log.debug("could not restore mute of {}: {}", id, it.message) }
+                runCatching { withVolumeOf(id) { writeMute(it, muted) } }
+                    .onFailure { log.debug("could not restore mute of {}: {}", id, it.message) }
             }
         }
+    }
+
+    /**
+     * Set one session's volume. The event context is our own guid so that our
+     * own change comes back through OnSimpleVolumeChanged marked as ours.
+     * Passing null would make every change look like it came from elsewhere.
+     */
+    private fun writeVolume(simpleVolume: MemorySegment, volume: Float): Boolean = Arena.ofConfined().use { call ->
+        com.method(simpleVolume, WasapiAbi.VOLUME_SET_MASTER, SHAPE_FLOAT_CONTEXT)
+            .invokeExact(simpleVolume, volume, WasapiCom.guid(call, EVENT_CONTEXT)) as Int == WasapiAbi.S_OK
+    }
+
+    private fun writeMute(simpleVolume: MemorySegment, muted: Boolean): Boolean = Arena.ofConfined().use { call ->
+        com.method(simpleVolume, WasapiAbi.VOLUME_SET_MUTE, SHAPE_INT_CONTEXT)
+            .invokeExact(simpleVolume, if (muted) 1 else 0, WasapiCom.guid(call, EVENT_CONTEXT)) as Int ==
+            WasapiAbi.S_OK
+    }
+
+    private fun masterVolumeOf(simpleVolume: MemorySegment): Float? = Arena.ofConfined().use { call ->
+        val out = call.allocate(ValueLayout.JAVA_FLOAT)
+        val hr = com.method(simpleVolume, WasapiAbi.VOLUME_GET_MASTER, SHAPE_OUT)
+            .invokeExact(simpleVolume, out) as Int
+        if (hr == WasapiAbi.S_OK) out.get(ValueLayout.JAVA_FLOAT, 0).coerceIn(0f, 1f) else null
+    }
+
+    private fun muteOf(simpleVolume: MemorySegment): Boolean? = Arena.ofConfined().use { call ->
+        val out = call.allocate(I32)
+        val hr = com.method(simpleVolume, WasapiAbi.VOLUME_GET_MUTE, SHAPE_OUT)
+            .invokeExact(simpleVolume, out) as Int
+        if (hr == WasapiAbi.S_OK) out.get(I32, 0) != 0 else null
     }
 
     override fun onStreamsChanged(handler: (StreamEvent) -> Unit): () -> Unit {
@@ -287,7 +288,7 @@ internal class WasapiMixer private constructor(
     private fun readSessions(sessions: MemorySegment): List<AudioStream> = Arena.ofConfined().use { call ->
         val countOut = call.allocate(I32)
         val counted = com.method(
-            sessions, WasapiAbi.SESSION_ENUM_GET_COUNT, FunctionDescriptor.of(I32, ADDR, ADDR),
+            sessions, WasapiAbi.SESSION_ENUM_GET_COUNT, SHAPE_OUT,
         ).invokeExact(sessions, countOut) as Int
         if (counted != WasapiAbi.S_OK) return emptyList()
 
@@ -296,7 +297,7 @@ internal class WasapiMixer private constructor(
             val controlOut = call.allocate(ADDR)
             val got = com.method(
                 sessions, WasapiAbi.SESSION_ENUM_GET_SESSION,
-                FunctionDescriptor.of(I32, ADDR, I32, ADDR),
+                SHAPE_INT_CONTEXT,
             ).invokeExact(sessions, index, controlOut) as Int
             if (got != WasapiAbi.S_OK) continue
             val control = controlOut.get(ADDR, 0)
@@ -316,37 +317,37 @@ internal class WasapiMixer private constructor(
             val id = wideOut(call) { out ->
                 com.method(
                     control2, WasapiAbi.SESSION_CONTROL2_GET_SESSION_INSTANCE_IDENTIFIER,
-                    FunctionDescriptor.of(I32, ADDR, ADDR),
+                    SHAPE_OUT,
                 ).invokeExact(control2, out) as Int
             }?.ifBlank { null } ?: return null
 
             val processId = call.allocate(I32).let { out ->
                 val hr = com.method(
                     control2, WasapiAbi.SESSION_CONTROL2_GET_PROCESS_ID,
-                    FunctionDescriptor.of(I32, ADDR, ADDR),
+                    SHAPE_OUT,
                 ).invokeExact(control2, out) as Int
                 if (hr == WasapiAbi.S_OK) out.get(I32, 0) else 0
             }
             val systemSounds = com.method(
                 control2, WasapiAbi.SESSION_CONTROL2_IS_SYSTEM_SOUNDS,
-                FunctionDescriptor.of(I32, ADDR),
+                SHAPE_SELF,
             ).invokeExact(control2) as Int == WasapiAbi.S_OK
 
             val displayName = wideOut(call) { out ->
                 com.method(
                     control, WasapiAbi.SESSION_CONTROL_GET_DISPLAY_NAME,
-                    FunctionDescriptor.of(I32, ADDR, ADDR),
+                    SHAPE_OUT,
                 ).invokeExact(control, out) as Int
             }
             val iconPath = wideOut(call) { out ->
                 com.method(
                     control, WasapiAbi.SESSION_CONTROL_GET_ICON_PATH,
-                    FunctionDescriptor.of(I32, ADDR, ADDR),
+                    SHAPE_OUT,
                 ).invokeExact(control, out) as Int
             }
             val state = call.allocate(I32).let { out ->
                 val hr = com.method(
-                    control, WasapiAbi.SESSION_CONTROL_GET_STATE, FunctionDescriptor.of(I32, ADDR, ADDR),
+                    control, WasapiAbi.SESSION_CONTROL_GET_STATE, SHAPE_OUT,
                 ).invokeExact(control, out) as Int
                 if (hr == WasapiAbi.S_OK) out.get(I32, 0) else WasapiAbi.SESSION_STATE_ACTIVE
             }
@@ -355,20 +356,8 @@ internal class WasapiMixer private constructor(
             var muted = false
             com.queryInterface(control, WasapiAbi.IID_SIMPLE_AUDIO_VOLUME)?.let { simple ->
                 try {
-                    val volumeOut = call.allocate(ValueLayout.JAVA_FLOAT)
-                    if (com.method(
-                            simple, WasapiAbi.VOLUME_GET_MASTER, FunctionDescriptor.of(I32, ADDR, ADDR),
-                        ).invokeExact(simple, volumeOut) as Int == WasapiAbi.S_OK
-                    ) {
-                        volume = volumeOut.get(ValueLayout.JAVA_FLOAT, 0).coerceIn(0f, 1f)
-                    }
-                    val muteOut = call.allocate(I32)
-                    if (com.method(
-                            simple, WasapiAbi.VOLUME_GET_MUTE, FunctionDescriptor.of(I32, ADDR, ADDR),
-                        ).invokeExact(simple, muteOut) as Int == WasapiAbi.S_OK
-                    ) {
-                        muted = muteOut.get(I32, 0) != 0
-                    }
+                    masterVolumeOf(simple)?.let { volume = it }
+                    muteOf(simple)?.let { muted = it }
                 } finally {
                     com.release(simple)
                 }
@@ -399,89 +388,31 @@ internal class WasapiMixer private constructor(
     }
 
     /**
-     * Find one session again by its instance identifier and hand its
-     * `ISimpleAudioVolume` to [body].
+     * Hand one session's `ISimpleAudioVolume` to [body], through the control
+     * its watch already holds. Caller holds [roundTrip].
      *
-     * Re-walking rather than caching the volume interface: a session that goes
-     * away leaves a stale pointer, and setting volume through one is the kind of
-     * use-after-free COM does not report.
+     * A slider drag calls this once per movement, and it used to walk the whole
+     * session list twice per call: once to record the value about to be
+     * replaced, once to find the session to write to. The watch is a counted
+     * reference, so the object behind it cannot go away while it is held, and
+     * [unwatch] gives it up under the same lock, so it cannot go away during the
+     * call either. A session that has disconnected answers the write with an
+     * error rather than with freed memory, and the setter reports false.
+     *
+     * An id no walk of this mixer has seen yet costs one walk, which watches
+     * every session it lists, this one included.
      */
     private inline fun withVolumeOf(id: String, body: (MemorySegment) -> Boolean): Boolean {
-        val device = defaultRenderDevice() ?: return false
+        val watch = watched[id] ?: run {
+            runCatching { walkSessions() }
+            watched[id]
+        } ?: return false
+        val simple = com.queryInterface(watch.control, WasapiAbi.IID_SIMPLE_AUDIO_VOLUME) ?: return false
         try {
-            val manager = activateSessionManager(device) ?: return false
-            try {
-                val sessions = sessionEnumerator(manager) ?: return false
-                try {
-                    return forSession(sessions, id, body)
-                } finally {
-                    com.release(sessions)
-                }
-            } finally {
-                com.release(manager)
-            }
+            return body(simple)
         } finally {
-            com.release(device)
+            com.release(simple)
         }
-    }
-
-    private inline fun forSession(
-        sessions: MemorySegment,
-        id: String,
-        body: (MemorySegment) -> Boolean,
-    ): Boolean = Arena.ofConfined().use { call ->
-        val countOut = call.allocate(I32)
-        if (com.method(
-                sessions, WasapiAbi.SESSION_ENUM_GET_COUNT, FunctionDescriptor.of(I32, ADDR, ADDR),
-            ).invokeExact(sessions, countOut) as Int != WasapiAbi.S_OK
-        ) {
-            return false
-        }
-        for (index in 0 until countOut.get(I32, 0)) {
-            val controlOut = call.allocate(ADDR)
-            if (com.method(
-                    sessions, WasapiAbi.SESSION_ENUM_GET_SESSION,
-                    FunctionDescriptor.of(I32, ADDR, I32, ADDR),
-                ).invokeExact(sessions, index, controlOut) as Int != WasapiAbi.S_OK
-            ) {
-                continue
-            }
-            val control = controlOut.get(ADDR, 0)
-            if (control.address() == 0L) continue
-            try {
-                val control2 = com.queryInterface(control, WasapiAbi.IID_AUDIO_SESSION_CONTROL2) ?: continue
-                val found = try {
-                    wideOut(call) { out ->
-                        com.method(
-                            control2, WasapiAbi.SESSION_CONTROL2_GET_SESSION_INSTANCE_IDENTIFIER,
-                            FunctionDescriptor.of(I32, ADDR, ADDR),
-                        ).invokeExact(control2, out) as Int
-                    } == id
-                } finally {
-                    com.release(control2)
-                }
-                if (!found) continue
-                val simple = com.queryInterface(control, WasapiAbi.IID_SIMPLE_AUDIO_VOLUME) ?: return false
-                try {
-                    return body(simple)
-                } finally {
-                    com.release(simple)
-                }
-            } finally {
-                com.release(control)
-            }
-        }
-        return false
-    }
-
-    private fun rememberVolume(id: String) {
-        if (originalVolumes.containsKey(id)) return
-        streams().firstOrNull { it.id.value == id }?.let { originalVolumes.putIfAbsent(id, it.volume) }
-    }
-
-    private fun rememberMute(id: String) {
-        if (originalMutes.containsKey(id)) return
-        streams().firstOrNull { it.id.value == id }?.let { originalMutes.putIfAbsent(id, it.muted) }
     }
 
     // -- the COM chain ---------------------------------------------------------
@@ -513,7 +444,7 @@ internal class WasapiMixer private constructor(
         val out = call.allocate(ADDR)
         val hr = com.method(
             manager, WasapiAbi.SESSION_MANAGER_GET_SESSION_ENUMERATOR,
-            FunctionDescriptor.of(I32, ADDR, ADDR),
+            SHAPE_OUT,
         ).invokeExact(manager, out) as Int
         if (hr != WasapiAbi.S_OK) return null
         out.get(ADDR, 0).takeIf { it.address() != 0L }
@@ -555,7 +486,7 @@ internal class WasapiMixer private constructor(
 
         val hr = com.method(
             control, WasapiAbi.SESSION_CONTROL_REGISTER_NOTIFICATION,
-            FunctionDescriptor.of(I32, ADDR, ADDR),
+            SHAPE_OUT,
         ).invokeExact(control, instance) as Int
         if (hr != WasapiAbi.S_OK) {
             tokens.remove(token)
@@ -581,18 +512,19 @@ internal class WasapiMixer private constructor(
      * the object alive -- so a registration left behind outlives the arena that
      * holds its vtable, and the audio service then calls through freed memory.
      *
-     * Never from inside a session callback: the documentation for
-     * `IAudioSessionEvents` forbids both unregistering and releasing a final
-     * reference there.
+     * Under [roundTrip], because a setter reaches the session through this
+     * watch's control, and releasing it in the middle of that call would free
+     * the object the call is using. Never from inside a session callback: the
+     * documentation for `IAudioSessionEvents` forbids both unregistering and
+     * releasing a final reference there, and taking the lock there would be a
+     * wait on a synchronization object, which it forbids as well.
      */
-    private fun unwatch(id: String) {
-        val watch = watched.remove(id) ?: return
+    private fun unwatch(id: String) = roundTrip.withLock {
+        val watch = watched.remove(id) ?: return@withLock
         tokens.remove(watch.token)
         runCatching {
-            com.method(
-                watch.control, WasapiAbi.SESSION_CONTROL_UNREGISTER_NOTIFICATION,
-                FunctionDescriptor.of(I32, ADDR, ADDR),
-            ).invokeExact(watch.control, watch.events) as Int
+            com.method(watch.control, WasapiAbi.SESSION_CONTROL_UNREGISTER_NOTIFICATION, SHAPE_OUT)
+                .invokeExact(watch.control, watch.events) as Int
         }
         com.release(watch.control)
     }
@@ -607,7 +539,7 @@ internal class WasapiMixer private constructor(
         runCatching {
             com.method(
                 manager, WasapiAbi.SESSION_MANAGER_UNREGISTER_NOTIFICATION,
-                FunctionDescriptor.of(I32, ADDR, ADDR),
+                SHAPE_OUT,
             ).invokeExact(manager, sessionNotification) as Int
         }
         com.release(manager)
@@ -762,8 +694,8 @@ internal class WasapiMixer private constructor(
         val refCount = MethodType.methodType(Int::class.javaPrimitiveType, MemorySegment::class.java)
 
         val queryInterface = stub("onQueryInterface", unknown, FunctionDescriptor.of(I32, ADDR, ADDR, ADDR))
-        val addRef = stub("onAddRef", refCount, FunctionDescriptor.of(I32, ADDR))
-        val release = stub("onRelease", refCount, FunctionDescriptor.of(I32, ADDR))
+        val addRef = stub("onAddRef", refCount, SHAPE_SELF)
+        val release = stub("onRelease", refCount, SHAPE_SELF)
 
         // IAudioSessionEvents: one vtable, shared by every watched session. The
         // instance struct carries a token after its vtable pointer, which is how
@@ -820,7 +752,7 @@ internal class WasapiMixer private constructor(
             MethodType.methodType(
                 Int::class.javaPrimitiveType, MemorySegment::class.java, MemorySegment::class.java,
             ),
-            FunctionDescriptor.of(I32, ADDR, ADDR),
+            SHAPE_OUT,
         )
         val notifyInstance = arena.allocate(ADDR, 1)
         notifyInstance.set(ADDR, 0, vtableOf(arena, notify))
@@ -833,7 +765,7 @@ internal class WasapiMixer private constructor(
             val manager = activateSessionManager(device) ?: return
             val hr = com.method(
                 manager, WasapiAbi.SESSION_MANAGER_REGISTER_NOTIFICATION,
-                FunctionDescriptor.of(I32, ADDR, ADDR),
+                SHAPE_OUT,
             ).invokeExact(manager, sessionNotification) as Int
             if (hr == WasapiAbi.S_OK) {
                 registeredManager = manager
@@ -880,7 +812,7 @@ internal class WasapiMixer private constructor(
                     if (ok == 0) return null
                     WasapiCom.readWide(buffer)?.substringAfterLast('\\')?.removeSuffix(".exe")?.ifBlank { null }
                 } finally {
-                    runCatching { kernel32("CloseHandle", FunctionDescriptor.of(I32, ADDR)).invokeExact(handle) as Int }
+                    runCatching { kernel32("CloseHandle", SHAPE_SELF).invokeExact(handle) as Int }
                 }
             }
         }.getOrNull()
@@ -913,6 +845,22 @@ internal class WasapiMixer private constructor(
 
         private val ADDR = ValueLayout.ADDRESS
         private val I32 = ValueLayout.JAVA_INT
+
+        // The shapes a walk and a setter call through, built once. Every COM
+        // call here used to build its descriptor inline, which is most of what
+        // a bound call still allocated: see Downcalls.bound.
+
+        /** `HRESULT f(this)`. */
+        private val SHAPE_SELF = FunctionDescriptor.of(I32, ADDR)
+
+        /** `HRESULT f(this, out)`, and every other method of one pointer argument. */
+        private val SHAPE_OUT = FunctionDescriptor.of(I32, ADDR, ADDR)
+
+        /** `HRESULT f(this, int, pointer)`: SetMute with its context, GetSession with its out. */
+        private val SHAPE_INT_CONTEXT = FunctionDescriptor.of(I32, ADDR, I32, ADDR)
+
+        /** `HRESULT SetMasterVolume(this, float, context)`. */
+        private val SHAPE_FLOAT_CONTEXT = FunctionDescriptor.of(I32, ADDR, ValueLayout.JAVA_FLOAT, ADDR)
 
         private val OUR_PID = ProcessHandle.current().pid()
 
