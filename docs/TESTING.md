@@ -97,7 +97,7 @@ needed to fix it. Please send it either way.
 
 ## Suites that do not run unless you ask for them
 
-Three of them, and all three are about not doing something to your machine
+Four of them, and all four are about not doing something to your machine
 without being asked.
 
 **The JavaSound capture suite records whatever the JVM calls the default
@@ -116,6 +116,14 @@ the same reason: a monitor is what the machine is playing, which the suite put
 there itself. `LIBSOUND_CAPTURE_DEVICE=<source name>` points them at a real
 input for a run that means to exercise one, and `pactl list short sources`
 lists the names.
+
+**The native PipeWire capture cases record the graph's default input**, which
+is the microphone again, so they are skipped unless a run names them, the way
+the JavaSound suite is:
+
+```
+LIBSOUND_REQUIRE=pipewire-capture ./gradlew test
+```
 
 **The real-time suite needs RealtimeKit**, which most desktops have and no
 hosted runner does. It skips where the service is absent and fails loudly where

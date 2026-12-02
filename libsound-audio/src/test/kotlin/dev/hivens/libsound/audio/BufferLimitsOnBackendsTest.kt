@@ -2,6 +2,7 @@ package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.AudioBackend
 import dev.hivens.libsound.AudioFormat
+import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.audio.pipewire.PipeWireBackend
@@ -31,17 +32,26 @@ class BufferLimitsOnBackendsTest {
     fun `the native backend opens a working stream for any requested depth`() {
         val backend = PipeWireBackend.connectOrNull(APP_NAME)
         AudioTestGate.require("pipewire", backend != null, "no PipeWire graph reachable")
-        checkNotNull(backend).use { exercise(it, capture = AudioTestGate.isRequired("pipewire-capture")) }
+        // The default input, so only where a run named pipewire-capture: on a
+        // developer's machine that is a microphone.
+        checkNotNull(backend).use {
+            exercise(it, capture = AudioTestGate.isRequired("pipewire-capture"), captureDevice = null)
+        }
     }
 
     @Test
     fun `the libpulse backend opens a working stream for any requested depth`() {
         val backend = PulseBackend.connectOrNull(APP_NAME)
         AudioTestGate.require("pulse", backend != null, "no PulseAudio or PipeWire server reachable")
-        checkNotNull(backend).use { exercise(it, capture = true) }
+        checkNotNull(backend).use {
+            // A monitor rather than the default input, the rule every libpulse
+            // capture case keeps, so this records what the machine is playing.
+            val monitor = checkNotNull(captureDeviceWithoutAMicrophone(it)) { "the server lists no monitor" }
+            exercise(it, capture = true, captureDevice = monitor)
+        }
     }
 
-    private fun exercise(backend: AudioBackend, capture: Boolean) {
+    private fun exercise(backend: AudioBackend, capture: Boolean, captureDevice: DeviceId?) {
         nonsense.forEach { requested ->
             withClue("sink with bufferNanos = $requested") {
                 backend.createSink(SinkConfig(applicationName = APP_NAME, bufferNanos = requested)).use { sink ->
@@ -53,7 +63,8 @@ class BufferLimitsOnBackendsTest {
             }
             if (capture) {
                 withClue("source with bufferNanos = $requested") {
-                    backend.createSource(SourceConfig(applicationName = APP_NAME, bufferNanos = requested)).use { source ->
+                    val config = SourceConfig(applicationName = APP_NAME, device = captureDevice, bufferNanos = requested)
+                    backend.createSource(config).use { source ->
                         source.open(format)
                         val twentieth = ByteArray(format.sampleRate / 20 * format.bytesPerFrame)
                         source.read(twentieth, 0, twentieth.size)
