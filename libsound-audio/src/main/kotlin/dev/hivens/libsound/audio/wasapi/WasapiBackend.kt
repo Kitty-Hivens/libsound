@@ -12,6 +12,7 @@ import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.SampleId
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
+import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -78,8 +79,10 @@ internal class WasapiBackend private constructor(
     /** The synthesised notification object, alive as long as it is registered. */
     private var notificationClient = MemorySegment.NULL
 
-    override fun createSink(config: SinkConfig): AudioSink =
-        channels.register(WasapiSink(com, enumerator, config, SINK_CAPABILITIES))
+    override fun createSink(config: SinkConfig): AudioSink {
+        BufferRequests.note(config)
+        return channels.register(WasapiSink(com, enumerator, config, SINK_CAPABILITIES))
+    }
 
     override fun devices(): List<AudioDevice> {
         if (channels.isClosed) return emptyList()

@@ -6,6 +6,7 @@ import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.AudioStream
 import dev.hivens.libsound.StreamDirection
+import dev.hivens.libsound.audio.Downcalls
 import dev.hivens.libsound.audio.pulse.PulseStreamHandle
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -13,6 +14,7 @@ import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
 import java.util.concurrent.ConcurrentHashMap
@@ -1239,13 +1241,6 @@ internal class PipeWireRegistry private constructor(
         entries: List<Pair<String, String>>,
     ): MemorySegment {
         val method = interfaceMethod(core, SpaAbi.CORE_METHOD_CREATE_OBJECT, "create_object")
-        val call = Linker.nativeLinker().downcallHandle(
-            method,
-            FunctionDescriptor.of(
-                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
-            ),
-        )
         return Arena.ofConfined().use { call2 ->
             val items = call2.allocate(SpaAbi.DICT_ITEM_SIZE * entries.size, 8)
             entries.forEachIndexed { index, (key, value) ->
@@ -1257,8 +1252,8 @@ internal class PipeWireRegistry private constructor(
             dict.set(ValueLayout.JAVA_INT, SpaAbi.DICT_FLAGS, 0)
             dict.set(ValueLayout.JAVA_INT, SpaAbi.DICT_N_ITEMS, entries.size)
             dict.set(ValueLayout.ADDRESS, SpaAbi.DICT_ITEMS, items)
-            call.invokeExact(
-                interfaceData(core), call2.allocateFrom(factory), type, version, dict, 0L,
+            CREATE_OBJECT.invokeExact(
+                method, interfaceData(core), call2.allocateFrom(factory), type, version, dict, 0L,
             ) as MemorySegment
         }
     }
@@ -1279,21 +1274,14 @@ internal class PipeWireRegistry private constructor(
                     if (proxy.address() == 0L) return@locked false
                     val method =
                         interfaceMethod(proxy, SpaAbi.METADATA_METHOD_SET_PROPERTY, "set_property")
-                    val call = Linker.nativeLinker().downcallHandle(
-                        method,
-                        FunctionDescriptor.of(
-                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                        ),
-                    )
                     answered(proxy) {
                         Arena.ofConfined().use { call2 ->
                             // The strings are read during the call and
                             // marshalled onto the wire, so a confined arena is
                             // the right lifetime here where a bind's type
                             // string was not.
-                            val rc = call.invokeExact(
-                                interfaceData(proxy), subject,
+                            val rc = SET_PROPERTY.invokeExact(
+                                method, interfaceData(proxy), subject,
                                 call2.allocateFrom(key),
                                 type?.let { call2.allocateFrom(it) } ?: MemorySegment.NULL,
                                 value?.let { call2.allocateFrom(it) } ?: MemorySegment.NULL,
@@ -1347,17 +1335,10 @@ internal class PipeWireRegistry private constructor(
      */
     private fun setParam(proxy: MemorySegment, paramId: Int, pod: ByteArray): Boolean {
         val method = interfaceMethod(proxy, SpaAbi.NODE_METHOD_SET_PARAM, "set_param")
-        val call = Linker.nativeLinker().downcallHandle(
-            method,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-            ),
-        )
         return Arena.ofConfined().use { call2 ->
             val segment = call2.allocate(pod.size.toLong(), SpaAbi.POD_ALIGN.toLong())
             MemorySegment.copy(pod, 0, segment, ValueLayout.JAVA_BYTE, 0L, pod.size)
-            (call.invokeExact(interfaceData(proxy), paramId, 0, segment) as Int) >= 0
+            (SET_PARAM.invokeExact(method, interfaceData(proxy), paramId, 0, segment) as Int) >= 0
         }
     }
 
@@ -1379,14 +1360,7 @@ internal class PipeWireRegistry private constructor(
      */
     private fun subscribeProps(proxy: MemorySegment) {
         val method = interfaceMethod(proxy, SpaAbi.NODE_METHOD_SUBSCRIBE_PARAMS, "subscribe_params")
-        val call = Linker.nativeLinker().downcallHandle(
-            method,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-            ),
-        )
-        call.invokeExact(interfaceData(proxy), propsParam, 1) as Int
+        SUBSCRIBE_PARAMS.invokeExact(method, interfaceData(proxy), propsParam, 1) as Int
     }
 
     /**
@@ -1494,14 +1468,7 @@ internal class PipeWireRegistry private constructor(
      */
     private fun bind(id: Int, type: MemorySegment, version: Int): MemorySegment {
         val method = interfaceMethod(registry, SpaAbi.REGISTRY_METHOD_BIND, "bind")
-        val call = Linker.nativeLinker().downcallHandle(
-            method,
-            FunctionDescriptor.of(
-                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
-            ),
-        )
-        return call.invokeExact(interfaceData(registry), id, type, version, 0L) as MemorySegment
+        return BIND.invokeExact(method, interfaceData(registry), id, type, version, 0L) as MemorySegment
     }
 
     /** Allocated once and kept, for the reason [bind] gives. */
@@ -1762,6 +1729,35 @@ internal class PipeWireRegistry private constructor(
     internal companion object {
         private val log = LoggerFactory.getLogger("libsound.PipeWire")
 
+        // The proxy methods this walks, one handle per shape, linked once. Each
+        // call passes the method's address first, read out of the proxy's table
+        // at that moment, so one handle serves every proxy: see Downcalls for
+        // what linking one per call cost.
+        private val A = ValueLayout.ADDRESS
+        private val I = ValueLayout.JAVA_INT
+        private val L = ValueLayout.JAVA_LONG
+
+        /** `pw_registry_bind(object, id, type, version, user_data_size)`. */
+        private val BIND: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(A, A, I, A, I, L))
+
+        /** `pw_core_get_registry(object, version, user_data_size)`. */
+        private val GET_REGISTRY: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(A, A, I, L))
+
+        /** `pw_core_sync(object, id, seq)`. */
+        private val SYNC: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(I, A, I, I))
+
+        /** `pw_core_create_object(object, factory, type, version, props, user_data_size)`. */
+        private val CREATE_OBJECT: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(A, A, A, A, I, A, L))
+
+        /** `pw_node_set_param(object, id, flags, param)`. */
+        private val SET_PARAM: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(I, A, I, I, A))
+
+        /** `pw_node_subscribe_params(object, ids, n_ids)`. */
+        private val SUBSCRIBE_PARAMS: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(I, A, A, I))
+
+        /** `pw_metadata_set_property(object, subject, key, type, value)`. */
+        private val SET_PROPERTY: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(I, A, I, A, A, A))
+
         /** A graph with more objects than this is one something is wrong with. */
         private const val MAX_DICT_ITEMS = 4_096
 
@@ -1893,15 +1889,8 @@ internal class PipeWireRegistry private constructor(
                 "the core does not declare itself a core: $declared"
             }
             val method = interfaceMethod(core, SpaAbi.CORE_METHOD_GET_REGISTRY, "get_registry")
-            val call = Linker.nativeLinker().downcallHandle(
-                method,
-                FunctionDescriptor.of(
-                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
-                ),
-            )
             // The caller holds the loop lock.
-            val registry = call.invokeExact(interfaceData(core), SpaAbi.VERSION_REGISTRY, 0L) as MemorySegment
+            val registry = GET_REGISTRY.invokeExact(method, interfaceData(core), SpaAbi.VERSION_REGISTRY, 0L) as MemorySegment
             check(registry.address() != 0L) { "get_registry answered null" }
             // The same check on the way back out. What get_registry hands over
             // is walked in turn, so a pointer that is not a registry is worth
@@ -1951,19 +1940,12 @@ internal class PipeWireRegistry private constructor(
     /** The wait itself, for a caller already holding both locks. */
     private fun roundTripLocked(): Boolean {
         val method = interfaceMethod(core, SpaAbi.CORE_METHOD_SYNC, "sync")
-        val call = Linker.nativeLinker().downcallHandle(
-            method,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-            ),
-        )
         syncDone = false
         syncFailed = false
         // The sequence the server will answer with is the one sync returns, not
         // the one it was handed: the protocol assigns its own and the two are
         // only equal by accident.
-        pendingSeq = call.invokeExact(interfaceData(core), SpaAbi.ID_CORE, 0) as Int
+        pendingSeq = SYNC.invokeExact(method, interfaceData(core), SpaAbi.ID_CORE, 0) as Int
         val deadline = System.nanoTime() + ROUND_TRIP_SECONDS * NANOS_PER_SECOND
         while (!syncDone) {
             if (System.nanoTime() >= deadline) return false

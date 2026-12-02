@@ -1,5 +1,6 @@
 package dev.hivens.libsound.audio.wasapi
 
+import dev.hivens.libsound.audio.Downcalls
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -33,8 +34,6 @@ internal class WasapiCom private constructor(
     val arena: Arena,
     private val handles: Map<String, MethodHandle>,
 ) : AutoCloseable {
-
-    private val linker = Linker.nativeLinker()
 
     /** COM apartment state is per thread, so the record of it has to be too. */
     private val initialised = ThreadLocal.withInitial { false }
@@ -96,9 +95,17 @@ internal class WasapiCom private constructor(
         return vtable.reinterpret((index + 1) * POINTER_SIZE).getAtIndex(ValueLayout.ADDRESS, index.toLong())
     }
 
-    /** A downcall handle for one vtable method's exact ABI. */
+    /**
+     * A downcall handle for one vtable method's exact ABI.
+     *
+     * Bound to the slot's address out of a handle linked once for the shape,
+     * rather than linked for the address on every call, which is what this did
+     * and what cost a kilobyte and more per COM call: see [Downcalls]. A path
+     * that calls the same method of the same interface over and over binds it
+     * once and keeps it, the way the sink does for its write loop.
+     */
     fun method(iface: MemorySegment, index: Int, descriptor: FunctionDescriptor): MethodHandle =
-        linker.downcallHandle(vtableFn(iface, index), descriptor)
+        Downcalls.bound(vtableFn(iface, index), descriptor)
 
     /**
      * `IUnknown::QueryInterface`. Returns the requested interface pointer, or

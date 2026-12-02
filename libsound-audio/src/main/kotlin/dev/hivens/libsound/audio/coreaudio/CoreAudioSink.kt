@@ -207,7 +207,7 @@ internal class CoreAudioSink(
         // constant already gives: the ring depth that survives a garbage
         // collection on this platform has not been measured, and no runner this
         // library has can measure it. Capability.LOW_LATENCY is absent.
-        val depthFrames = format.framesFor(config.bufferNanos ?: DEFAULT_BUFFER_NANOS)
+        val depthFrames = format.framesFor(config.effectiveBufferNanos ?: DEFAULT_BUFFER_NANOS)
             .coerceAtLeast(MAX_FRAMES_PER_SLICE.toLong())
         ring = PcmRingBuffer((depthFrames * frameBytes).toInt(), frameBytes)
         scratch = ByteArray(MAX_FRAMES_PER_SLICE * frameBytes)

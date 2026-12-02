@@ -12,6 +12,7 @@ import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -76,6 +77,18 @@ internal class WasapiSink(
     private var clock = MemorySegment.NULL
     private var simpleVolume = MemorySegment.NULL
     private var sessionControl = MemorySegment.NULL
+
+    /**
+     * The calls a running stream makes on every write and every position read,
+     * bound to this stream's interfaces once at open rather than looked up for
+     * each call. The write loop makes three of them per chunk. Published and
+     * cleared with the pointers they were bound to, under [interfaceLock].
+     */
+    private var paddingCall: MethodHandle? = null
+    private var getBufferCall: MethodHandle? = null
+    private var releaseBufferCall: MethodHandle? = null
+    private var positionCall: MethodHandle? = null
+    private var streamLatencyCall: MethodHandle? = null
 
     /**
      * What this sink turned out to be able to do, not what the backend hoped.
@@ -219,6 +232,11 @@ internal class WasapiSink(
                     clock = services.clock
                     simpleVolume = services.volume ?: MemorySegment.NULL
                     sessionControl = services.session ?: MemorySegment.NULL
+                    paddingCall = com.method(audioClient, WasapiAbi.CLIENT_GET_CURRENT_PADDING, HR_OUT)
+                    getBufferCall = com.method(services.render, WasapiAbi.RENDER_GET_BUFFER, GET_BUFFER)
+                    releaseBufferCall = com.method(services.render, WasapiAbi.RENDER_RELEASE_BUFFER, RELEASE_BUFFER)
+                    positionCall = com.method(services.clock, WasapiAbi.CLOCK_GET_POSITION, GET_POSITION)
+                    streamLatencyCall = com.method(audioClient, WasapiAbi.CLIENT_GET_STREAM_LATENCY, HR_OUT)
                     openCapabilities = Capabilities(
                         buildSet {
                             addAll(baseCapabilities.supported)
@@ -352,12 +370,8 @@ internal class WasapiSink(
         return Arena.ofConfined().use { call ->
             val out = call.allocate(ValueLayout.JAVA_LONG)
             val qpc = call.allocate(ValueLayout.JAVA_LONG)
-            val result = com.method(
-                audioClock, WasapiAbi.CLOCK_GET_POSITION,
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                ),
-            ).invokeExact(audioClock, out, qpc) as Int
+            val getPosition = positionCall ?: com.method(audioClock, WasapiAbi.CLOCK_GET_POSITION, GET_POSITION)
+            val result = getPosition.invokeExact(audioClock, out, qpc) as Int
             if (result != WasapiAbi.S_OK) return@use positionBase
             val ticks = out.get(ValueLayout.JAVA_LONG, 0)
             // Split so the multiplication cannot overflow: ticks are counted at
@@ -418,10 +432,8 @@ internal class WasapiSink(
      */
     private fun engineLatencyNanos(call: Arena, audioClient: MemorySegment): Long {
         val out = call.allocate(ValueLayout.JAVA_LONG)
-        val result = com.method(
-            audioClient, WasapiAbi.CLIENT_GET_STREAM_LATENCY,
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-        ).invokeExact(audioClient, out) as Int
+        val getLatency = streamLatencyCall ?: com.method(audioClient, WasapiAbi.CLIENT_GET_STREAM_LATENCY, HR_OUT)
+        val result = getLatency.invokeExact(audioClient, out) as Int
         if (result != WasapiAbi.S_OK) return 0L
         return out.get(ValueLayout.JAVA_LONG, 0) * WasapiAbi.NANOS_PER_REFTIME
     }
@@ -563,7 +575,7 @@ internal class WasapiSink(
         // IAudioClient3 with the engine period it reports, and that is
         // experimental-tier work that follows the Linux one rather than being
         // guessed at alongside it.
-        val bufferNanos = config.bufferNanos ?: DEFAULT_BUFFER_NANOS
+        val bufferNanos = config.effectiveBufferNanos ?: DEFAULT_BUFFER_NANOS
         val duration = bufferNanos / WasapiAbi.NANOS_PER_REFTIME
 
         val flags = WasapiAbi.STREAMFLAGS_AUTOCONVERTPCM or
@@ -652,10 +664,8 @@ internal class WasapiSink(
 
     private fun readPadding(call: Arena, audioClient: MemorySegment): Int {
         val out = call.allocate(ValueLayout.JAVA_INT)
-        val result = com.method(
-            audioClient, WasapiAbi.CLIENT_GET_CURRENT_PADDING,
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-        ).invokeExact(audioClient, out) as Int
+        val getPadding = paddingCall ?: com.method(audioClient, WasapiAbi.CLIENT_GET_CURRENT_PADDING, HR_OUT)
+        val result = getPadding.invokeExact(audioClient, out) as Int
         if (result == WasapiAbi.AUDCLNT_E_DEVICE_INVALIDATED) {
             throw AudioException("the audio device went away mid-stream")
         }
@@ -677,12 +687,8 @@ internal class WasapiSink(
 
     private fun getBuffer(call: Arena, renderClient: MemorySegment, frames: Int): MemorySegment {
         val out = call.allocate(ValueLayout.ADDRESS)
-        val result = com.method(
-            renderClient, WasapiAbi.RENDER_GET_BUFFER,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-            ),
-        ).invokeExact(renderClient, frames, out) as Int
+        val get = getBufferCall ?: com.method(renderClient, WasapiAbi.RENDER_GET_BUFFER, GET_BUFFER)
+        val result = get.invokeExact(renderClient, frames, out) as Int
         if (result == WasapiAbi.AUDCLNT_E_DEVICE_INVALIDATED) {
             throw AudioException("the audio device went away mid-stream")
         }
@@ -693,13 +699,8 @@ internal class WasapiSink(
     private fun releaseBuffer(renderClient: MemorySegment, frames: Int) {
         // Every GetBuffer owes a ReleaseBuffer, and skipping one on an error path
         // wedges the engine on this stream until the client is destroyed.
-        hr(
-            com.method(
-                renderClient, WasapiAbi.RENDER_RELEASE_BUFFER,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
-            ).invokeExact(renderClient, frames, 0) as Int,
-            "IAudioRenderClient::ReleaseBuffer",
-        )
+        val release = releaseBufferCall ?: com.method(renderClient, WasapiAbi.RENDER_RELEASE_BUFFER, RELEASE_BUFFER)
+        hr(release.invokeExact(renderClient, frames, 0) as Int, "IAudioRenderClient::ReleaseBuffer")
     }
 
     private fun callClient(slot: Int): Int {
@@ -730,6 +731,13 @@ internal class WasapiSink(
     private fun releaseInterfaces() {
         synchronized(interfaceLock) {
             val held = listOf(sessionControl, simpleVolume, clock, render, client, device)
+            // The bound calls go with the pointers they were bound to: kept, the
+            // next open would call through the interfaces released below.
+            paddingCall = null
+            getBufferCall = null
+            releaseBufferCall = null
+            positionCall = null
+            streamLatencyCall = null
             sessionControl = MemorySegment.NULL
             simpleVolume = MemorySegment.NULL
             clock = MemorySegment.NULL
@@ -757,6 +765,22 @@ internal class WasapiSink(
 
     private companion object {
         const val DEFAULT_BUFFER_NANOS = 200_000_000L
+
+        /** `HRESULT f(this, out)`: GetCurrentPadding, GetStreamLatency. */
+        val HR_OUT: FunctionDescriptor =
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+
+        /** `IAudioRenderClient::GetBuffer(this, frames, out)`. */
+        val GET_BUFFER: FunctionDescriptor =
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
+
+        /** `IAudioRenderClient::ReleaseBuffer(this, frames, flags)`. */
+        val RELEASE_BUFFER: FunctionDescriptor =
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+
+        /** `IAudioClock::GetPosition(this, position, qpc)`. */
+        val GET_POSITION: FunctionDescriptor =
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
 
         /** Below this every platform agrees, so there is nothing to place and nothing to refuse. */
         const val UNIVERSAL_CHANNELS = 2

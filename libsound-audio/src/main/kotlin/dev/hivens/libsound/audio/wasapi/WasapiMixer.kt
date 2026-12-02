@@ -16,6 +16,7 @@ import java.lang.foreign.Linker
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
 import java.util.concurrent.ConcurrentHashMap
@@ -871,11 +872,23 @@ internal class WasapiMixer private constructor(
         }.getOrNull()
     }
 
-    private fun kernel32(name: String, descriptor: FunctionDescriptor) =
-        Linker.nativeLinker().downcallHandle(
-            kernel32Lookup.find(name).orElseThrow { IllegalStateException("kernel32 has no $name") },
-            descriptor,
-        )
+    /**
+     * A kernel32 function, linked the first time it is asked for and kept.
+     *
+     * Three of them run for every session on every walk, and a walk runs on
+     * every slider movement, so linking them per call was a kilobyte and more
+     * per function per session: see [dev.hivens.libsound.audio.Downcalls]. Each
+     * name has one shape, so the name is the key.
+     */
+    private fun kernel32(name: String, descriptor: FunctionDescriptor): MethodHandle =
+        kernel32Calls[name] ?: kernel32Calls.computeIfAbsent(name) {
+            Linker.nativeLinker().downcallHandle(
+                kernel32Lookup.find(name).orElseThrow { IllegalStateException("kernel32 has no $name") },
+                descriptor,
+            )
+        }
+
+    private val kernel32Calls = ConcurrentHashMap<String, MethodHandle>()
 
     private val kernel32Lookup: SymbolLookup by lazy {
         SymbolLookup.libraryLookup("kernel32.dll", com.arena)

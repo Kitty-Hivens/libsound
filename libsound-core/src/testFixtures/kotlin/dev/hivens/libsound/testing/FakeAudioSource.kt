@@ -75,7 +75,8 @@ public class FakeAudioSource(
      * Capture [frames] frames of silence. The device's own progress, under the
      * test's control: this is what unparks a read and what moves
      * [framePosition]. More than the buffer holds is dropped and counted, the
-     * way a real device drops what a slow consumer did not collect.
+     * way a real device drops what a slow consumer did not collect, and it
+     * still moves the position, because the device captured it.
      */
     public fun produce(frames: Long) {
         val format = lock.withLock { openFormat } ?: return
@@ -93,9 +94,9 @@ public class FakeAudioSource(
             val capacity = bufferFrames * format.bytesPerFrame
             val room = capacity - buffered.size
             val accepted = minOf(room, data.size) - (minOf(room, data.size) % format.bytesPerFrame)
-            if (accepted < data.size) {
-                overruns += format.framesIn((data.size - accepted).toLong())
-            }
+            val dropped = if (accepted < data.size) format.framesIn((data.size - accepted).toLong()) else 0L
+            overruns += dropped
+            capturedFrames += dropped
             if (accepted <= 0) return
             buffered += data.copyOfRange(0, accepted)
             capturedFrames += format.framesIn(accepted.toLong())
@@ -171,8 +172,9 @@ public class FakeAudioSource(
     }
 
     /**
-     * Frames captured since [open]. Frozen while stopped, because [produce] is
-     * the only thing that moves it and a stopped device produces nothing.
+     * Frames captured since [open], including those the buffer had no room for.
+     * Frozen while stopped, because [produce] is the only thing that moves it and
+     * a stopped device produces nothing.
      */
     override fun framePosition(): Long = lock.withLock { capturedFrames }
 
