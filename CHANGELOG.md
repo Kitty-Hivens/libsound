@@ -45,6 +45,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   or the source's read threw.
 
 ### Changed
+- The libpulse mixer answers a stream event by reading that one stream, and
+  answers a burst of them once. Every event used to list every stream on the
+  machine in both directions to find the one it was about, two round trips each
+  on a single-threaded dispatcher, so somebody else dragging a slider cost a
+  full enumeration per pointer frame. Measured on twenty separate changes: 40
+  round trips before, 20 now. Events that pile up while one batch is answered
+  are reduced together, so a stream changed many times is read once: a burst the
+  server delivered as two events cost 4 round trips before and 1 now. A test
+  holds the mixer to at most one round trip per event it takes. Setters that
+  record the value they replace read the one stream as well, rather than the
+  whole list.
 - A function found at runtime is no longer linked on every call. A method on a
   PipeWire proxy and a method on a COM interface are both a pointer read out of
   a table, and each call linked a downcall handle for that address, which cost
@@ -56,7 +67,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   call binds out of a cache kept by shape and address, at 360 bytes against
   1363, and the mixer links the three kernel32 functions it runs for every
   session once instead of on every walk.
-
 - The native backend takes in the graph's account of each cycle without
   building anything per node. The profiler sends one event per graph cycle,
   hundreds a second at a short quantum, and each was put through the general

@@ -22,6 +22,7 @@ import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -156,6 +157,15 @@ internal class PulseMixer private constructor(
         Thread(runnable, "libsound-mixer-events").apply { isDaemon = true }
     }
 
+    /** Subscription events not answered yet, oldest first. See [answerEvents]. */
+    private val pendingEvents = ConcurrentLinkedQueue<PulseEventBatch.Event>()
+
+    /** Whether an answer is already queued on [dispatch]. */
+    private val drainScheduled = AtomicBoolean(false)
+
+    /** Stream events queued for an answer since open, which a test sets the round trips against. */
+    private val eventsTaken = AtomicLong(0)
+
     // Written on the mainloop thread by the upcalls, read by the thread holding
     // roundTrip that issued the call. The completion flags are volatile and are
     // written last, so the reader that sees a flag set also sees everything the
@@ -287,16 +297,66 @@ internal class PulseMixer private constructor(
     }
 
     /** One introspection walk into [rows]. Caller holds [roundTrip]. */
-    private fun walk(symbol: String, stub: MemorySegment): List<Row>? = pulse.locked {
+    private fun walk(symbol: String, stub: MemorySegment): List<Row>? = collect { token ->
+        lib.handle(symbol).invokeExact(pulse.context, stub, token) as MemorySegment
+    }
+
+    /**
+     * One stream by its index, through the same callback the walk uses, which
+     * answers with that one row or with none for a stream that has gone.
+     * Caller holds [roundTrip].
+     */
+    private fun walkOne(handle: PulseStreamHandle): List<Row>? {
+        val (symbol, stub) = when (handle.direction) {
+            StreamDirection.PLAYBACK -> "pa_context_get_sink_input_info" to sinkInputStub
+            StreamDirection.CAPTURE -> "pa_context_get_source_output_info" to sourceOutputStub
+        }
+        return collect { token ->
+            lib.handle(symbol).invokeExact(pulse.context, handle.index, stub, token) as MemorySegment
+        }
+    }
+
+    /** Issue one introspection into [rows] and wait for its end. Caller holds [roundTrip]. */
+    private inline fun collect(issue: (MemorySegment) -> MemorySegment): List<Row>? = pulse.locked {
         rows.clear()
         rowsComplete = false
-        val op = lib.handle(symbol)
-            .invokeExact(pulse.context, stub, beginRoundTrip()) as MemorySegment
+        val op = issue(beginRoundTrip())
         if (op.address() == 0L) return@locked null
         pulse.releaseOperation(op)
         if (!awaitFlag { rowsComplete }) return@locked null
         rows.toList()
     }
+
+    /**
+     * One stream as the server describes it now, read on its own, or null for
+     * one that is not there.
+     *
+     * What an event about one stream is answered with, and what a setter reads
+     * before it records the value it replaces. Both used to list every stream on
+     * the machine in both directions to find the one they wanted.
+     */
+    private fun streamNow(handle: PulseStreamHandle): AudioStream? {
+        if (closed.get()) return null
+        val row = roundTrip.withLock {
+            val found = walkOne(handle)?.firstOrNull() ?: return null
+            if (found.deviceIndex != INVALID_INDEX && !deviceNames(found.direction).containsKey(found.deviceIndex)) {
+                resolveDeviceName(found.direction, found.deviceIndex)
+            }
+            found
+        }
+        channelCounts[row.handle] = row.channels
+        if (row.deviceIndex != INVALID_INDEX) lastDeviceIndexes[row.handle] = row.deviceIndex
+        return row.toStream()
+    }
+
+    /**
+     * How many round trips this mixer has issued, which a test reads before and
+     * after a burst of events to hold the cost of one down.
+     */
+    internal fun roundTripsSoFar(): Long = generation.get()
+
+    /** How many stream events it has queued for an answer, for the same test. */
+    internal fun eventsSoFar(): Long = eventsTaken.get()
 
     override fun setVolume(id: StreamId, volume: Float): Boolean {
         val handle = PulseStreamHandle.parse(id) ?: return false
@@ -561,9 +621,9 @@ internal class PulseMixer private constructor(
         }
     }
 
-    /** Which device a stream is on, from the last walk rather than a fresh one. */
+    /** Which device a stream is on now, read for that stream alone. */
     private fun rowSinkIndex(handle: PulseStreamHandle): Int? {
-        streams()
+        streamNow(handle)
         return lastDeviceIndexes[handle]
     }
 
@@ -904,18 +964,15 @@ internal class PulseMixer private constructor(
 
     private fun rememberVolume(handle: PulseStreamHandle) {
         if (originalVolumes.containsKey(handle)) return
-        val current = find(handle.id()) ?: return
+        val current = streamNow(handle) ?: return
         originalVolumes.putIfAbsent(handle, current.volume)
     }
 
     private fun rememberMute(handle: PulseStreamHandle) {
         if (originalMutes.containsKey(handle)) return
-        val current = find(handle.id()) ?: return
+        val current = streamNow(handle) ?: return
         originalMutes.putIfAbsent(handle, current.muted)
     }
-
-    /** Enumerates, so it must not be called while the mainloop lock is held. */
-    private fun find(id: StreamId): AudioStream? = streams().firstOrNull { it.id == id }
 
     // -- upcalls, on the mainloop thread with its lock held ---------------------
 
@@ -1089,22 +1146,46 @@ internal class PulseMixer private constructor(
             channelCounts.remove(handle)
             lastDeviceIndexes.remove(handle)
         }
+        if (listeners.isEmpty()) return
+        val reported = when (kind) {
+            PulseAbi.SUBSCRIPTION_EVENT_NEW -> PulseEventBatch.Kind.NEW
+            PulseAbi.SUBSCRIPTION_EVENT_REMOVE -> PulseEventBatch.Kind.REMOVE
+            else -> PulseEventBatch.Kind.CHANGE
+        }
+        pendingEvents.add(PulseEventBatch.Event(handle, reported))
+        eventsTaken.incrementAndGet()
+        // One answer in flight at a time. Events arriving while it runs wait in
+        // the queue and are answered together by the next one, which is what
+        // turns a drag of sixty events a second into a read per batch.
+        if (!drainScheduled.compareAndSet(false, true)) return
+        runCatching { dispatch.execute { answerEvents() } }
+            .onFailure { drainScheduled.set(false) }
+    }
+
+    /**
+     * Everything queued since the last answer, reduced and told. On [dispatch].
+     *
+     * The flag is cleared before the queue is taken, so an event that lands
+     * after the take schedules an answer of its own rather than waiting for one
+     * that has already looked.
+     */
+    private fun answerEvents() {
+        drainScheduled.set(false)
+        val batch = generateSequence { pendingEvents.poll() }.toList()
+        if (batch.isEmpty()) return
         val snapshot = listeners.toList()
         if (snapshot.isEmpty()) return
-        runCatching {
-            dispatch.execute {
-                val streamEvent = when (kind) {
-                    PulseAbi.SUBSCRIPTION_EVENT_REMOVE -> StreamEvent.Gone(handle.id())
-                    else -> {
-                        val stream = find(handle.id()) ?: return@execute
-                        if (kind == PulseAbi.SUBSCRIPTION_EVENT_NEW) StreamEvent.Appeared(stream)
-                        else StreamEvent.Changed(stream)
-                    }
-                }
-                snapshot.forEach { listener ->
-                    runCatching { listener(streamEvent) }
-                        .onFailure { log.warn("stream listener threw: {}", it.message) }
-                }
+        for (told in PulseEventBatch.reduce(batch)) {
+            val streamEvent = when (told.outcome) {
+                PulseEventBatch.Outcome.GONE -> StreamEvent.Gone(told.handle.id())
+                // A stream gone by the time it is read is not reported here.
+                // Its removal is in the same batch or the next one.
+                PulseEventBatch.Outcome.APPEARED -> streamNow(told.handle)?.let(StreamEvent::Appeared)
+                PulseEventBatch.Outcome.CHANGED -> streamNow(told.handle)?.let(StreamEvent::Changed)
+            } ?: continue
+            snapshot.forEach { listener ->
+                runCatching { listener(streamEvent) }
+                    .onFailure { log.warn("stream listener threw: {}", it.message) }
             }
         }
     }
