@@ -163,7 +163,11 @@ class DBusConnection private constructor(
      */
     private fun <T> submit(into: LinkedBlockingQueue<T>, item: T): Boolean = synchronized(submission) {
         if (!open.get()) return false
-        into.put(item)
+        // offer rather than put: the queue is unbounded, so the two agree on
+        // everything except that put takes its lock interruptibly, and a caller
+        // that arrives already interrupted would throw out of here holding a
+        // message nobody then releases.
+        into.offer(item)
         wakeup?.wake()
         true
     }
@@ -352,7 +356,9 @@ class DBusConnection private constructor(
         val serial = symbols.handle("dbus_message_get_reply_serial").invokeExact(message) as Int
         val waiting = pending.remove(serial) ?: return false
         if (type == DBusAbi.MESSAGE_TYPE_ERROR) {
-            val refusal = errorOf(message)
+            // Already out of the table, so nothing else will ever complete this
+            // future: a refusal that cannot be read is still a refusal.
+            val refusal = runCatching { errorOf(message) }.getOrDefault("an error reply that could not be read")
             log.debug("round trip answered with an error: {}", refusal)
             waiting.onError?.let { report -> runCatching { report(refusal) } }
             waiting.future.complete(null)
