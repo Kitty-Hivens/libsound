@@ -152,6 +152,48 @@ class DBusConnectionTest {
     }
 
     @Test
+    fun `calls sent together wait for the slowest, and answer in the order asked`() {
+        // Two silent peers and the bus itself. Waited for one at a time, the
+        // silent pair cost two timeouts. Sent together they cost one, and the
+        // bus's own answer sits between their two absences where it was asked.
+        val silent = (1..2).map { at ->
+            checkNotNull(DBusConnection.openOrNull("test-silent-$at")).also { peer ->
+                peer.start()
+                peer.requestName("dev.hivens.libsound.test.Mute$at${ProcessHandle.current().pid()}") shouldBe
+                    DBusAbi.REQUEST_NAME_REPLY_PRIMARY_OWNER
+            }
+        }
+        try {
+            val bus = checkNotNull(connection)
+            val replies = Arena.ofConfined().use { call ->
+                fun hang(at: Int) = checkNotNull(
+                    bus.newCall(
+                        call, "dev.hivens.libsound.test.Mute$at${ProcessHandle.current().pid()}",
+                        "/", "dev.hivens.libsound.test.Silent", "Hang",
+                    ),
+                )
+                val asked = listOf(
+                    hang(1),
+                    checkNotNull(bus.newCall(call, DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "GetId")),
+                    hang(2),
+                )
+                val started = System.nanoTime()
+                val answered = bus.callAll(asked, timeoutMillis = SILENT_TIMEOUT_MS)
+                val tookMillis = (System.nanoTime() - started) / 1_000_000
+                (tookMillis < SILENT_TIMEOUT_MS * 3L / 2) shouldBe true
+                answered
+            }
+            replies.size shouldBe 3
+            replies[0] shouldBe null
+            replies[2] shouldBe null
+            val id = checkNotNull(replies[1]) { "the bus always answers GetId" }
+            runCatching { unref(id) }
+        } finally {
+            silent.forEach { it.close() }
+        }
+    }
+
+    @Test
     fun `close is idempotent and leaves nothing running`() {
         val bus = checkNotNull(connection)
         bus.close()
