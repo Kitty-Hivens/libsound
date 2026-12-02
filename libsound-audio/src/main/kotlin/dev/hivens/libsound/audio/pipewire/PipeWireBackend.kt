@@ -12,6 +12,7 @@ import dev.hivens.libsound.SampleId
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamDirection
+import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
 import org.slf4j.LoggerFactory
 
@@ -63,8 +64,10 @@ internal class PipeWireBackend private constructor(
         SOURCE_CAPABILITIES.supported + Capability.PER_STREAM_CAPTURE,
     )
 
-    override fun createSink(config: SinkConfig): AudioSink =
-        channels.register(PipeWireSink(loop, config, SINK_CAPABILITIES, registry))
+    override fun createSink(config: SinkConfig): AudioSink {
+        BufferRequests.note(config)
+        return channels.register(PipeWireSink(loop, config, SINK_CAPABILITIES, registry))
+    }
 
     /**
      * Every audio sink on the graph, as the registry has been told about them.
@@ -95,8 +98,10 @@ internal class PipeWireBackend private constructor(
      * recorder here can ask for a 64-bit float and for a layout the
      * compatibility layer has no words for.
      */
-    override fun createSource(config: SourceConfig): AudioSource =
-        channels.register(PipeWireSource(loop, config, sourceCapabilities, registry))
+    override fun createSource(config: SourceConfig): AudioSource {
+        BufferRequests.note(config)
+        return channels.register(PipeWireSource(loop, config, sourceCapabilities, registry))
+    }
 
     override fun captureDevices(): List<AudioDevice> =
         if (channels.isClosed) emptyList() else registry.devices(StreamDirection.CAPTURE)
