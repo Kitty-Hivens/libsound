@@ -774,10 +774,14 @@ internal class PipeWireRegistry private constructor(
      * numbers and builds nothing on the way, because this runs once per cycle.
      */
     fun onProfile(unusedData: MemorySegment, pod: MemorySegment) {
-        runCatching {
+        // try rather than runCatching: its Result would box the follower count
+        // the walk returns, once a cycle, on the path held to no allocation.
+        try {
             if (pod.address() == 0L) return
             SpaPodReader.followers(pod, recordFollower)
-        }.onFailure { log.debug("profile threw: {}", it.message) }
+        } catch (failure: Exception) {
+            log.debug("profile threw: {}", failure.message)
+        }
     }
 
     /**
