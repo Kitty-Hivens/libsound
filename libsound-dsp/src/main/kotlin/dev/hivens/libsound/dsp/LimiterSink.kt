@@ -2,6 +2,7 @@ package dev.hivens.libsound.dsp
 
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.pow
@@ -42,6 +43,18 @@ public class LimiterSink(
     private var gain: Float = 1f
 
     /**
+     * A flush asked for since the last buffer, applied by [process] before it
+     * reads [gain].
+     *
+     * A flush comes from a control thread, often while the writing thread is
+     * still inside a buffer of the old position. Written straight into [gain]
+     * there, it was overwritten when that buffer ended, and the new position
+     * started out held down by the old one's reduction. Left as a request, it
+     * is taken up by the next buffer, which is the first of the new position.
+     */
+    private val resetPending = AtomicBoolean(false)
+
+    /**
      * What [reduction] answers, published once per buffer.
      *
      * [gain] is read and written for every frame, so making that field volatile
@@ -69,14 +82,14 @@ public class LimiterSink(
     }
 
     override fun reset() {
-        gain = 1f
+        resetPending.set(true)
         published = 1f
     }
 
     override fun process(samples: FloatArray, frames: Int, channels: Int) {
         // Both fields into locals before the loop. The release is volatile and
         // the gain is not, and neither wants reading from memory once a frame.
-        var current = gain
+        var current = if (resetPending.getAndSet(false)) 1f else gain
         val release = releaseCoefficient
         for (frame in 0 until frames) {
             val base = frame * channels
@@ -97,6 +110,8 @@ public class LimiterSink(
             }
         }
         gain = current
-        published = current
+        // A flush that landed during this buffer has already said 1, and is
+        // about to be taken up by the next one.
+        if (!resetPending.get()) published = current
     }
 }

@@ -2,6 +2,7 @@ package dev.hivens.libsound.dsp
 
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Runs a second order filter over everything written through it.
@@ -44,6 +45,18 @@ public class BiquadSink(
     @Volatile
     private var y2: FloatArray = FloatArray(0)
 
+    /**
+     * A flush asked for since the last buffer, applied by [process] before it
+     * touches the histories.
+     *
+     * A flush comes from a control thread, often while the writing thread is
+     * still filtering a buffer of the old position. Zeroed there, the histories
+     * were written straight back by that buffer's last frames, and the old
+     * position rang into the new one. Left as a request, it is taken up by the
+     * next buffer, which is the first of the new position.
+     */
+    private val resetPending = AtomicBoolean(false)
+
     /** The filter currently running, or null before the first [open]. */
     public val filter: Biquad? get() = coefficients
 
@@ -58,10 +71,7 @@ public class BiquadSink(
     }
 
     override fun reset() {
-        x1.fill(0f)
-        x2.fill(0f)
-        y1.fill(0f)
-        y2.fill(0f)
+        resetPending.set(true)
     }
 
     override fun process(samples: FloatArray, frames: Int, channels: Int) {
@@ -73,6 +83,12 @@ public class BiquadSink(
         val outputOne = y1
         val outputTwo = y2
         if (inputOne.size < channels) return
+        if (resetPending.getAndSet(false)) {
+            inputOne.fill(0f)
+            inputTwo.fill(0f)
+            outputOne.fill(0f)
+            outputTwo.fill(0f)
+        }
         // Direct form I, which keeps the input and output histories apart and
         // is the shape the coefficients above are written for.
         for (frame in 0 until frames) {
