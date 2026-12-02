@@ -217,19 +217,64 @@ class DBusConnection private constructor(
             return null
         }
         if (Thread.currentThread() === ioThread) return blockingCall(message, timeoutMillis, onError)
-        val future = CompletableFuture<MemorySegment?>()
-        if (!submit(tasks, RoundTrip(message, timeoutMillis, onError, future))) {
-            // Closed between the check above and the queue. The message is ours
-            // to give back, and the caller hears now rather than after the full
-            // timeout on a thread that has already stopped.
-            release(message)
-            return null
+        val future = enqueue(message, timeoutMillis, onError) ?: return null
+        return awaitReply(future, backstopDeadline(timeoutMillis))
+    }
+
+    /**
+     * Send every message and wait for all the replies, which answer in the
+     * order the messages were given. Null where a peer did not answer, exactly
+     * as [call] would have said.
+     *
+     * Every call is on the wire before any reply is waited for, so the wait is
+     * the slowest peer's rather than the sum of them all. A reader asking ten
+     * players for their state, two of which never answer, waits one reply
+     * timeout and not two, and the eight that answered cost one round trip of
+     * latency between them rather than eight.
+     *
+     * The replies are the caller's to unref. From a message handler, which
+     * runs on the I/O thread, the calls are made one after another for the
+     * reason [call] gives.
+     */
+    fun callAll(messages: List<MemorySegment>, timeoutMillis: Int = DEFAULT_REPLY_TIMEOUT_MS): List<MemorySegment?> {
+        if (Thread.currentThread() === ioThread) return messages.map { blockingCall(it, timeoutMillis) }
+        val futures = messages.map { message ->
+            if (open.get()) enqueue(message, timeoutMillis, null) else null.also { release(message) }
         }
-        return runCatching {
-            // The loop expires the call at its own deadline, so this wait is the
-            // backstop for a loop that is itself stuck, not the timeout. A caller
-            // that waits forever here is a caller the I/O thread can hang.
-            future.get(effectiveTimeout(timeoutMillis).toLong() + TASK_PICKUP_SLACK_MS, TimeUnit.MILLISECONDS)
+        // One deadline for the lot, because they went out together.
+        val deadline = backstopDeadline(timeoutMillis)
+        return futures.map { future -> future?.let { awaitReply(it, deadline) } }
+    }
+
+    /**
+     * Queue one round trip for the I/O thread, or give the message back and
+     * answer null because the connection closed between the caller's check and
+     * the queue. The caller then hears now rather than after the full timeout on
+     * a thread that has already stopped.
+     */
+    private fun enqueue(
+        message: MemorySegment,
+        timeoutMillis: Int,
+        onError: ((String) -> Unit)?,
+    ): CompletableFuture<MemorySegment?>? {
+        val future = CompletableFuture<MemorySegment?>()
+        if (submit(tasks, RoundTrip(message, timeoutMillis, onError, future))) return future
+        release(message)
+        return null
+    }
+
+    /**
+     * When a caller stops waiting on the loop. The loop expires a call at its
+     * own deadline, so this is the backstop for a loop that is itself stuck,
+     * not the timeout: a caller that waits forever is a caller the I/O thread
+     * can hang.
+     */
+    private fun backstopDeadline(timeoutMillis: Int): Long =
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeout(timeoutMillis) + TASK_PICKUP_SLACK_MS)
+
+    private fun awaitReply(future: CompletableFuture<MemorySegment?>, deadlineNanos: Long): MemorySegment? =
+        runCatching {
+            future.get(maxOf(0L, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS)
         }.getOrElse {
             if (it is InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -245,7 +290,6 @@ class DBusConnection private constructor(
             }
             null
         }
-    }
 
     private fun release(message: MemorySegment) {
         runCatching { symbols.handle("dbus_message_unref").invokeExact(message) as Unit }

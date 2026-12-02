@@ -45,6 +45,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   or the source's read threw.
 
 ### Changed
+- `SessionReader.players()` on MPRIS serves the players it already follows and
+  asks each one only for its player interface, which is where the properties
+  the specification leaves out of change signals live: the position above all.
+  It used to read both interfaces of every player and ask the bus who owned
+  each name, three round trips a player for state the reader already held. The
+  root interface is now read once, when a player is first seen, and the owner
+  comes from the sender the bus stamps on each reply. With three players a
+  listing is four round trips where it was ten.
+
+  Every player is asked at once, so a listing waits for the slowest reply
+  rather than the sum of them, and players that take a call and never answer
+  cost one reply timeout between them rather than one each. With two of them
+  on the bus a listing took one timeout.
+
+  A bus name that changes hands is now reported as the old player going and the
+  new one appearing. Held as one row it would have gone on describing the
+  application that left.
 - The libpulse mixer answers a stream event by reading that one stream, and
   answers a burst of them once. Every event used to list every stream on the
   machine in both directions to find the one it was about, two round trips each

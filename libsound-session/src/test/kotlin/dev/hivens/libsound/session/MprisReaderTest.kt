@@ -15,6 +15,7 @@ import dev.hivens.libsound.dbus.DBusConnection
 import dev.hivens.libsound.session.mpris.Mpris
 import dev.hivens.libsound.session.mpris.MprisReader
 import dev.hivens.libsound.session.mpris.MprisSession
+import io.kotest.assertions.withClue
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -343,6 +344,70 @@ class MprisReaderTest {
     }
 
     @Test
+    fun `a known player costs one round trip a listing, and the root is not asked again`() {
+        // Three players, each read once, so every row is held. The listing that
+        // follows asks the bus for the names and each player for its player
+        // interface, which is where the unsignalled position lives. It used to
+        // ask for both interfaces and the owner of every name as well: three
+        // round trips a player where one is needed.
+        val others = (1..2).map { openSession("libsoundCount$it${ProcessHandle.current().pid()}") }
+        try {
+            session!!.publish(SessionState(playback = PlaybackState.PLAYING))
+            others.forEach { it.publish(SessionState(playback = PlaybackState.PLAYING)) }
+            val reader = reader as MprisReader
+            val listed = awaitListing { players -> players.size >= 3 }
+
+            val before = reader.roundTripsSoFar()
+            val again = reader.players()
+            val spent = reader.roundTripsSoFar() - before
+            again.map { it.id }.toSet() shouldBe listed.map { it.id }.toSet()
+            withClue("${again.size} players listed for $spent round trips") {
+                (spent <= again.size + 1L) shouldBe true
+            }
+        } finally {
+            others.forEach { runCatching { it.close() } }
+        }
+    }
+
+    @Test
+    fun `a position the player never signals is read fresh on every listing`() {
+        // The one field a held row cannot follow. Publishing a state does not
+        // send Seeked, so this position reaches the reader only by asking, and a
+        // listing that served the held row unasked would answer the old one.
+        session!!.publish(SessionState(playback = PlaybackState.PLAYING, positionMicros = 10_000_000L))
+        awaitPlayer { it.positionMicros == 10_000_000L }
+        session!!.publish(SessionState(playback = PlaybackState.PLAYING, positionMicros = 90_000_000L))
+        awaitPlayer { it.positionMicros == 90_000_000L }
+    }
+
+    @Test
+    fun `players that never answer cost a listing one reply timeout between them`() {
+        session!!.publish(SessionState(playback = PlaybackState.PLAYING))
+        awaitPlayer()
+        // Two names claimed by connections that drop every call. Asked one after
+        // another, each was a whole reply timeout, so the listing took two.
+        val silent = (1..2).map { at ->
+            checkNotNull(DBusConnection.openOrNull("test-silent-$at")).also { connection ->
+                connection.start()
+                connection.requestName(
+                    "${Mpris.BUS_NAME_PREFIX}libsoundMute$at${ProcessHandle.current().pid()}",
+                ) shouldBe DBusAbi.REQUEST_NAME_REPLY_PRIMARY_OWNER
+            }
+        }
+        try {
+            val started = System.nanoTime()
+            val listed = reader!!.players()
+            val tookMillis = (System.nanoTime() - started) / 1_000_000
+            listed.any { it.id == busName } shouldBe true
+            withClue("the listing took $tookMillis ms") {
+                (tookMillis < DBusConnection.DEFAULT_REPLY_TIMEOUT_MS * 3L / 2) shouldBe true
+            }
+        } finally {
+            silent.forEach { it.close() }
+        }
+    }
+
+    @Test
     fun `a command to a player that is not there fails rather than hangs`() {
         reader!!.control(
             "org.mpris.MediaPlayer2.NoSuchPlayer${ProcessHandle.current().pid()}",
@@ -364,6 +429,21 @@ class MprisReaderTest {
         }
         error("the reader never saw $busName in the state the test was waiting for")
     }
+
+    /** A listing that [predicate] holds of, read until it does. */
+    private fun awaitListing(predicate: (List<ForeignPlayer>) -> Boolean): List<ForeignPlayer> {
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (System.nanoTime() < deadline) {
+            reader!!.players().takeIf(predicate)?.let { return it }
+            Thread.sleep(100)
+        }
+        error("the listing never reached the state the test was waiting for")
+    }
+
+    private fun openSession(name: String): MediaSession =
+        checkNotNull(MprisSession.openOrNull(SessionConfig(applicationName = name, identity = name))) {
+            "a second session could not open"
+        }
 
     private fun awaitIn(seen: List<ForeignPlayer>, predicate: (ForeignPlayer) -> Boolean) {
         val deadline = System.nanoTime() + 10_000_000_000L
