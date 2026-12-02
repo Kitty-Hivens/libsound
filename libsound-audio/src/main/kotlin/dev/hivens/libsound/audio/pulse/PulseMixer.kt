@@ -1176,13 +1176,18 @@ internal class PulseMixer private constructor(
         val snapshot = listeners.toList()
         if (snapshot.isEmpty()) return
         for (told in PulseEventBatch.reduce(batch)) {
-            val streamEvent = when (told.outcome) {
-                PulseEventBatch.Outcome.GONE -> StreamEvent.Gone(told.handle.id())
-                // A stream gone by the time it is read is not reported here.
-                // Its removal is in the same batch or the next one.
-                PulseEventBatch.Outcome.APPEARED -> streamNow(told.handle)?.let(StreamEvent::Appeared)
-                PulseEventBatch.Outcome.CHANGED -> streamNow(told.handle)?.let(StreamEvent::Changed)
-            } ?: continue
+            // Each outcome on its own: a read that throws costs that one event,
+            // not the rest of the batch behind it, a Gone among them.
+            val streamEvent = runCatching {
+                when (told.outcome) {
+                    PulseEventBatch.Outcome.GONE -> StreamEvent.Gone(told.handle.id())
+                    // A stream gone by the time it is read is not reported here.
+                    // Its removal is in the same batch or the next one.
+                    PulseEventBatch.Outcome.APPEARED -> streamNow(told.handle)?.let(StreamEvent::Appeared)
+                    PulseEventBatch.Outcome.CHANGED -> streamNow(told.handle)?.let(StreamEvent::Changed)
+                }
+            }.onFailure { log.debug("could not read {} for its event: {}", told.handle.id(), it.message) }
+                .getOrNull() ?: continue
             snapshot.forEach { listener ->
                 runCatching { listener(streamEvent) }
                     .onFailure { log.warn("stream listener threw: {}", it.message) }

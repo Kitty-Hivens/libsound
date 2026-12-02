@@ -28,6 +28,7 @@ import java.lang.invoke.MethodType
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -189,6 +190,21 @@ internal class PulseBackend private constructor(
     @Volatile
     private var monitorLookupComplete = false
 
+    /**
+     * The round trip now waiting, stamped on every request as its userdata.
+     *
+     * The server finishes an operation whether or not anybody still waits for
+     * it, so a reply to one that timed out arrives during the next, and without
+     * this it wrote its answer into the fields the next one is collecting:
+     * another stream's sink for a capture's monitor, or a device in another
+     * list. The mixer has guarded every round trip this way since it met the
+     * same hazard.
+     */
+    private val generation = AtomicLong(0)
+
+    @Volatile
+    private var currentGeneration = 0L
+
     private lateinit var sinkInputStub: MemorySegment
     private lateinit var monitorSinkStub: MemorySegment
     private lateinit var serverInfoStub: MemorySegment
@@ -208,7 +224,7 @@ internal class PulseBackend private constructor(
                 collected.clear()
                 collectComplete = false
                 val op = lib.handle("pa_context_get_sink_info_list")
-                    .invokeExact(pulse.context, sinkInfoStub, MemorySegment.NULL) as MemorySegment
+                    .invokeExact(pulse.context, sinkInfoStub, beginRoundTrip()) as MemorySegment
                 if (op.address() == 0L) return@locked emptyList()
                 pulse.releaseOperation(op)
                 if (!awaitFlag { collectComplete }) return@locked emptyList()
@@ -298,7 +314,7 @@ internal class PulseBackend private constructor(
             sinkInputFound = false
             sinkInputLookupComplete = false
             val op = lib.handle("pa_context_get_sink_input_info")
-                .invokeExact(pulse.context, index, sinkInputStub, MemorySegment.NULL) as MemorySegment
+                .invokeExact(pulse.context, index, sinkInputStub, beginRoundTrip()) as MemorySegment
             if (op.address() == 0L) return@locked null
             pulse.releaseOperation(op)
             if (!awaitFlag { sinkInputLookupComplete } || !sinkInputFound) null else sinkInputSinkIndex
@@ -312,7 +328,7 @@ internal class PulseBackend private constructor(
             monitorSourceName = null
             monitorLookupComplete = false
             val op = lib.handle("pa_context_get_sink_info_by_index")
-                .invokeExact(pulse.context, sinkIndex, monitorSinkStub, MemorySegment.NULL) as MemorySegment
+                .invokeExact(pulse.context, sinkIndex, monitorSinkStub, beginRoundTrip()) as MemorySegment
             if (op.address() == 0L) return@locked null
             pulse.releaseOperation(op)
             if (!awaitFlag { monitorLookupComplete }) null else monitorSourceName
@@ -335,7 +351,7 @@ internal class PulseBackend private constructor(
                 collected.clear()
                 collectComplete = false
                 val op = lib.handle("pa_context_get_source_info_list")
-                    .invokeExact(pulse.context, sourceInfoStub, MemorySegment.NULL) as MemorySegment
+                    .invokeExact(pulse.context, sourceInfoStub, beginRoundTrip()) as MemorySegment
                 if (op.address() == 0L) return@locked emptyList()
                 pulse.releaseOperation(op)
                 if (!awaitFlag { collectComplete }) return@locked emptyList()
@@ -373,7 +389,7 @@ internal class PulseBackend private constructor(
             lib.handle("pa_context_play_sample").invokeExact(
                 pulse.context, call.allocateUtf8(id.value),
                 device?.let { call.allocateUtf8(it.value) } ?: MemorySegment.NULL,
-                level, successStub, MemorySegment.NULL,
+                level, successStub, beginRoundTrip(),
             ) as MemorySegment
         }
     }
@@ -407,7 +423,8 @@ internal class PulseBackend private constructor(
 
     // Public rather than internal for the same reason as PulseContext's
     // callbacks: Kotlin mangles an internal name and findVirtual would miss it.
-    fun onSinkInfo(unusedContext: MemorySegment, info: MemorySegment, eol: Int, unusedUserData: MemorySegment) {
+    fun onSinkInfo(unusedContext: MemorySegment, info: MemorySegment, eol: Int, userData: MemorySegment) {
+        if (!ours(userData)) return
         runCatching {
             if (eol != 0) {
                 // Positive is end of list, negative is an error. Either way
@@ -424,7 +441,8 @@ internal class PulseBackend private constructor(
         }.onFailure { log.warn("sink info callback threw: {}", it.message) }
     }
 
-    fun onSourceInfo(unusedContext: MemorySegment, info: MemorySegment, eol: Int, unusedUserData: MemorySegment) {
+    fun onSourceInfo(unusedContext: MemorySegment, info: MemorySegment, eol: Int, userData: MemorySegment) {
+        if (!ours(userData)) return
         runCatching {
             if (eol != 0) {
                 if (eol < 0) log.debug("source info list ended with {}", eol)
@@ -437,7 +455,8 @@ internal class PulseBackend private constructor(
     }
 
     /** One sink input, read for the single field that says where it is playing. */
-    fun onSinkInput(unusedContext: MemorySegment, info: MemorySegment, eol: Int, unusedUserData: MemorySegment) {
+    fun onSinkInput(unusedContext: MemorySegment, info: MemorySegment, eol: Int, userData: MemorySegment) {
+        if (!ours(userData)) return
         runCatching {
             if (eol != 0) {
                 sinkInputLookupComplete = true
@@ -452,7 +471,8 @@ internal class PulseBackend private constructor(
     }
 
     /** One sink, read for the name of the source that carries what it plays. */
-    fun onMonitorSink(unusedContext: MemorySegment, info: MemorySegment, eol: Int, unusedUserData: MemorySegment) {
+    fun onMonitorSink(unusedContext: MemorySegment, info: MemorySegment, eol: Int, userData: MemorySegment) {
+        if (!ours(userData)) return
         runCatching {
             if (eol != 0) {
                 monitorLookupComplete = true
@@ -465,7 +485,8 @@ internal class PulseBackend private constructor(
         }.onFailure { log.warn("monitor sink callback threw: {}", it.message) }
     }
 
-    fun onControlSuccess(unusedContext: MemorySegment, success: Int, unusedUserData: MemorySegment) {
+    fun onControlSuccess(unusedContext: MemorySegment, success: Int, userData: MemorySegment) {
+        if (!ours(userData)) return
         runCatching {
             controlSuccess = success != 0
             controlPending = false
@@ -474,7 +495,8 @@ internal class PulseBackend private constructor(
     }
 
     /** One reply per existing sample, then an end of list. Absence is the answer. */
-    fun onSampleInfo(unusedContext: MemorySegment, info: MemorySegment, eol: Int, unusedUserData: MemorySegment) {
+    fun onSampleInfo(unusedContext: MemorySegment, info: MemorySegment, eol: Int, userData: MemorySegment) {
+        if (!ours(userData)) return
         runCatching {
             if (eol != 0) {
                 sampleLookupComplete = true
@@ -485,7 +507,8 @@ internal class PulseBackend private constructor(
         }.onFailure { log.warn("sample info callback threw: {}", it.message) }
     }
 
-    fun onServerInfo(unusedContext: MemorySegment, info: MemorySegment, unusedUserData: MemorySegment) {
+    fun onServerInfo(unusedContext: MemorySegment, info: MemorySegment, userData: MemorySegment) {
+        if (!ours(userData)) return
         runCatching {
             val head = if (info.address() == 0L) null else info.reinterpret(PulseAbi.SERVER_INFO_HEAD)
             defaultSinkName = head?.get(ValueLayout.ADDRESS, PulseAbi.SERVER_INFO_DEFAULT_SINK_NAME)?.readCString()
@@ -499,7 +522,8 @@ internal class PulseBackend private constructor(
      * One module per call, ending with eol. Only the name is read: whether the
      * module is there at all is the entire question.
      */
-    fun onModuleInfo(unusedContext: MemorySegment, info: MemorySegment, eol: Int, unusedUserData: MemorySegment) {
+    fun onModuleInfo(unusedContext: MemorySegment, info: MemorySegment, eol: Int, userData: MemorySegment) {
+        if (!ours(userData)) return
         runCatching {
             if (eol != 0) {
                 moduleListComplete = true
@@ -602,7 +626,7 @@ internal class PulseBackend private constructor(
             runCatching {
                 awaitSuccess { call ->
                     lib.handle("pa_context_remove_sample").invokeExact(
-                        pulse.context, call.allocateUtf8(name), successStub, MemorySegment.NULL,
+                        pulse.context, call.allocateUtf8(name), successStub, beginRoundTrip(),
                     ) as MemorySegment
                 }
             }.onFailure { log.debug("could not remove the sample {}: {}", name, it.message) }
@@ -659,7 +683,7 @@ internal class PulseBackend private constructor(
         runCatching {
             awaitSuccess { call ->
                 lib.handle("pa_context_remove_sample").invokeExact(
-                    pulse.context, call.allocateUtf8(SAMPLE_PROBE_NAME), successStub, MemorySegment.NULL,
+                    pulse.context, call.allocateUtf8(SAMPLE_PROBE_NAME), successStub, beginRoundTrip(),
                 ) as MemorySegment
             }
         }
@@ -672,7 +696,7 @@ internal class PulseBackend private constructor(
             sampleLookupComplete = false
             Arena.ofConfined().use { call ->
                 val op = lib.handle("pa_context_get_sample_info_by_name").invokeExact(
-                    pulse.context, call.allocateUtf8(name), sampleInfoStub, MemorySegment.NULL,
+                    pulse.context, call.allocateUtf8(name), sampleInfoStub, beginRoundTrip(),
                 ) as MemorySegment
                 if (op.address() == 0L) return@locked false
                 pulse.releaseOperation(op)
@@ -698,11 +722,24 @@ internal class PulseBackend private constructor(
         defaultSourceName = null
         serverInfoComplete = false
         val op = lib.handle("pa_context_get_server_info")
-            .invokeExact(pulse.context, serverInfoStub, MemorySegment.NULL) as MemorySegment
+            .invokeExact(pulse.context, serverInfoStub, beginRoundTrip()) as MemorySegment
         if (op.address() == 0L) return@locked null
         pulse.releaseOperation(op)
         if (!awaitFlag { serverInfoComplete }) null else Unit
     }
+
+    /**
+     * Stamp the round trip about to be issued and hand back the token it
+     * travels as. The caller holds [roundTrip] and the mainloop lock. Counted
+     * from one, so the token is never the null pointer of a call that forgot it.
+     */
+    private fun beginRoundTrip(): MemorySegment {
+        currentGeneration = generation.incrementAndGet()
+        return MemorySegment.ofAddress(currentGeneration)
+    }
+
+    /** Whether a reply belongs to the round trip now waiting rather than to one given up on. */
+    private fun ours(userData: MemorySegment): Boolean = userData.address() == currentGeneration
 
     /**
      * Park until [done], the connection drops, or the deadline passes.
@@ -749,7 +786,7 @@ internal class PulseBackend private constructor(
             pulse.locked {
                 moduleListComplete = false
                 val op = lib.handle("pa_context_get_module_info_list")
-                    .invokeExact(pulse.context, moduleInfoStub, MemorySegment.NULL) as MemorySegment
+                    .invokeExact(pulse.context, moduleInfoStub, beginRoundTrip()) as MemorySegment
                 if (op.address() == 0L) return@locked
                 pulse.releaseOperation(op)
                 awaitFlag { moduleListComplete }

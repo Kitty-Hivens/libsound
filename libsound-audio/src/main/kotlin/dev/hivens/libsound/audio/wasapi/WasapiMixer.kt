@@ -113,11 +113,18 @@ internal class WasapiMixer private constructor(
         com.ensureComOnThisThread()
         val clamped = volume.coerceIn(0f, 1f)
         return roundTrip.withLock {
+            // Again under the lock: close takes it to release everything a
+            // setter would reach, and a setter that passed the check above
+            // while close was running would otherwise walk freed interfaces.
+            if (closed.get()) return@withLock false
             withVolumeOf(id.value) { simpleVolume ->
                 // Read off the same interface the write goes through, so
                 // recording what is about to be replaced costs no second walk.
+                // A value that cannot be read is one restoreAll could not put
+                // back, so the write is refused rather than made unrecorded.
                 if (!originalVolumes.containsKey(id.value)) {
-                    masterVolumeOf(simpleVolume)?.let { originalVolumes.putIfAbsent(id.value, it) }
+                    val was = masterVolumeOf(simpleVolume) ?: return@withVolumeOf false
+                    originalVolumes.putIfAbsent(id.value, was)
                 }
                 writeVolume(simpleVolume, clamped)
             }
@@ -128,9 +135,11 @@ internal class WasapiMixer private constructor(
         if (closed.get()) return false
         com.ensureComOnThisThread()
         return roundTrip.withLock {
+            if (closed.get()) return@withLock false
             withVolumeOf(id.value) { simpleVolume ->
                 if (!originalMutes.containsKey(id.value)) {
-                    muteOf(simpleVolume)?.let { originalMutes.putIfAbsent(id.value, it) }
+                    val was = muteOf(simpleVolume) ?: return@withVolumeOf false
+                    originalMutes.putIfAbsent(id.value, was)
                 }
                 writeMute(simpleVolume, muted)
             }
@@ -175,11 +184,15 @@ internal class WasapiMixer private constructor(
 
     override fun restoreAll() {
         com.ensureComOnThisThread()
-        val volumes = originalVolumes.entries.map { it.key to it.value }
-        volumes.forEach { originalVolumes.remove(it.first) }
-        val mutes = originalMutes.entries.map { it.key to it.value }
-        mutes.forEach { originalMutes.remove(it.first) }
         roundTrip.withLock {
+            // Taken under the lock a setter holds. Taken outside it, a setter
+            // in the middle of a write could find its entry already gone,
+            // record the value it was replacing as the original, and leave
+            // that behind for good once the real original was put back.
+            val volumes = originalVolumes.entries.map { it.key to it.value }
+            volumes.forEach { originalVolumes.remove(it.first) }
+            val mutes = originalMutes.entries.map { it.key to it.value }
+            mutes.forEach { originalMutes.remove(it.first) }
             volumes.forEach { (id, volume) ->
                 runCatching { withVolumeOf(id) { writeVolume(it, volume) } }
                     .onFailure { log.debug("could not restore volume of {}: {}", id, it.message) }

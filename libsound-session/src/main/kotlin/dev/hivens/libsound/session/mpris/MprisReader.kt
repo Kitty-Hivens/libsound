@@ -124,6 +124,18 @@ internal class MprisReader private constructor(
     private val appearing = HashMap<String, MutableList<(ForeignPlayer) -> ForeignPlayer>>()
 
     /**
+     * The same kind of buffer for a player [players] is reading for the first
+     * time, guarded by [known].
+     *
+     * Kept apart from [appearing] because the two reads can overlap, and each
+     * folds its own copy over its own answer: the changes are property values,
+     * so laying them down twice changes nothing. Removed when the owner leaves,
+     * which is how a listing learns that the answer it is holding belongs to
+     * an application that has gone, and must not be written back as a row.
+     */
+    private val listing = HashMap<String, MutableList<(ForeignPlayer) -> ForeignPlayer>>()
+
+    /**
      * Events reach consumers here, never on the bus thread.
      *
      * The rule both audio backends needed: the natural response to "a player
@@ -156,56 +168,110 @@ internal class MprisReader private constructor(
         if (closed.get()) return emptyList()
         val names = listNames().filter { it.startsWith(Mpris.BUS_NAME_PREFIX) }
         if (names.isEmpty()) return emptyList()
-        val held = HashSet<String>()
+        val held = ArrayList<String>()
+        val unseen = ArrayList<String>()
         val mergeMarks = HashMap<String, Long?>()
         val seekMarks = HashMap<String, Long?>()
         synchronized(known) {
             names.forEach { name ->
-                if (name in known) held += name
-                mergeMarks[name] = merges[name]
-                seekMarks[name] = seeks[name]
-            }
-        }
-        // The player interface of every one of them, all on the wire at once.
-        val playerParts = getAllOf(names, Mpris.PLAYER_INTERFACE)
-        // The root only for a player seen here for the first time. Everything
-        // on it is either fixed for the player's life or signalled when it
-        // moves, so a held row already has it.
-        val rootParts = getAllOf(names.filter { it !in held && it in playerParts }, Mpris.ROOT_INTERFACE)
-        return synchronized(known) {
-            names.mapNotNull { name ->
-                val part = playerParts[name]
-                val row = known[name]
-                if (name in held) {
-                    // Gone while this was asking, and the bus knows best.
-                    if (row == null) return@mapNotNull null
-                    // No answer this time, so what the signals built stands.
-                    if (part == null) return@mapNotNull row
-                    // A signal that arrived while this was asking is newer than
-                    // the answer, except about the position, which no signal but
-                    // a seek ever carries.
-                    val answered = if (merges[name] == mergeMarks[name]) withPlayer(row, part) else row
-                    val placed = if (seeks[name] == seekMarks[name]) {
-                        answered.copy(positionMicros = part[Mpris.PROP_POSITION] as? Long ?: answered.positionMicros)
-                    } else {
-                        answered
-                    }
-                    known[name] = placed
-                    placed
+                if (name in known) {
+                    held += name
+                    mergeMarks[name] = merges[name]
+                    seekMarks[name] = seeks[name]
                 } else {
-                    if (part == null) return@mapNotNull null
-                    val read = rowOf(name, part, rootParts[name].orEmpty())
-                    if (merges[name] != mergeMarks[name]) {
-                        // Its appearance finished while this was reading, and
-                        // that row has every change since folded into it.
-                        row ?: read
-                    } else {
-                        known[name] = read
-                        read
-                    }
+                    unseen += name
                 }
             }
         }
+
+        // One wave: the player interface of every held row, which is where the
+        // properties no signal carries live, and the owner of every name not
+        // seen yet, which is what the changes it sends from here on are keyed by.
+        val first = askAll(
+            held.map { Question(getAllMessage(it, Mpris.PLAYER_INTERFACE), ::replyOf) } +
+                unseen.map { Question(nameOwnerMessage(it), ::stringOf) },
+        )
+        val heldParts = held.indices.associate { held[it] to first[it] as Reply? }
+        val owned = HashMap<String, String>()
+        synchronized(known) {
+            unseen.forEachIndexed { at, name ->
+                val owner = first[held.size + at] as String? ?: return@forEachIndexed
+                owners[owner] = name
+                listing.getOrPut(owner) { mutableListOf() }
+                owned[name] = owner
+            }
+        }
+
+        // The second wave, for those only: both interfaces, with every change
+        // the player sends meanwhile kept in [listing] to lay over the answer.
+        val firstSeen = unseen.filter { it in owned }
+        val second = askAll(
+            firstSeen.flatMap { name ->
+                listOf(
+                    Question(getAllMessage(name, Mpris.PLAYER_INTERFACE), ::replyOf),
+                    Question(getAllMessage(name, Mpris.ROOT_INTERFACE), ::replyOf),
+                )
+            },
+        )
+
+        return synchronized(known) {
+            names.mapNotNull { name ->
+                if (name in heldParts) {
+                    placeHeld(name, heldParts[name], mergeMarks[name], seekMarks[name])
+                } else {
+                    val at = firstSeen.indexOf(name)
+                    if (at < 0) return@mapNotNull null
+                    placeFirstSeen(name, owned.getValue(name), second[2 * at] as Reply?, second[2 * at + 1] as Reply?)
+                }
+            }
+        }
+    }
+
+    /**
+     * A held row with the player interface's answer laid over it, or as it was
+     * where the answer cannot be trusted. Caller holds [known].
+     */
+    private fun placeHeld(name: String, part: Reply?, mergeMark: Long?, seekMark: Long?): ForeignPlayer? {
+        // Gone while this was asking, and the bus knows best.
+        val row = known[name] ?: return null
+        // No answer this time, so what the signals built stands.
+        if (part == null) return row
+        // Answered by an owner the name no longer has. It changed hands while
+        // this was asking, and the answer describes the application that left.
+        if (part.sender == null || owners[part.sender] != name) return row
+        // A signal that arrived while this was asking is newer than the answer,
+        // except about the position, which no signal but a seek ever carries.
+        val answered = if (merges[name] == mergeMark) withPlayer(row, part.values) else row
+        val placed = if (seeks[name] == seekMark) {
+            answered.copy(positionMicros = part.values[Mpris.PROP_POSITION] as? Long ?: answered.positionMicros)
+        } else {
+            answered
+        }
+        known[name] = placed
+        return placed
+    }
+
+    /**
+     * A row for a player read here for the first time, held from now on when
+     * the read was whole. Caller holds [known].
+     */
+    private fun placeFirstSeen(name: String, owner: String, player: Reply?, root: Reply?): ForeignPlayer? {
+        val queued = listing.remove(owner)
+            // The owner left while this was reading, or another read of the
+            // same owner finished first and its row is the one to show.
+            ?: return known[name]
+        // Nobody answered, or somebody other than the owner this asked about.
+        if (player == null || player.sender != owner) return known[name]
+        val read = rowOf(name, player.values, root?.values.orEmpty())
+        // Without the root the row would name the player by its bus suffix and
+        // say it can neither be raised nor quit, and nothing would ever correct
+        // that, since a held row's root is not asked again. Shown once, not
+        // held, so the next listing reads it as new.
+        if (root == null || root.sender != owner) return known[name] ?: read
+        val row = queued.fold(known[name] ?: read) { current, change -> change(current) }
+        known[name] = row
+        merges[name] = (merges[name] ?: 0L) + 1
+        return row
     }
 
     /** Round trips this reader has made since it opened. */
@@ -345,6 +411,7 @@ internal class MprisReader private constructor(
                     merges.remove(name)
                     seeks.remove(name)
                     appearing.remove(oldOwner)
+                    listing.remove(oldOwner)
                     // Queued under the lock, which is what orders it against an
                     // appearance finishing on another thread: whichever takes
                     // the lock first is also first in the event queue.
@@ -403,6 +470,7 @@ internal class MprisReader private constructor(
         change: (ForeignPlayer) -> ForeignPlayer,
     ): ForeignPlayer? {
         synchronized(known) {
+            listing[sender]?.add(change)
             appearing[sender]?.let { queued ->
                 queued.add(change)
                 return null
@@ -518,26 +586,18 @@ internal class MprisReader private constructor(
         }
     }
 
-    private fun nameOwner(name: String): String? = Arena.ofConfined().use { call ->
-        val message = bus.newCall(call, DBUS_SERVICE, DBUS_PATH, DBUS_SERVICE, "GetNameOwner") ?: return null
-        val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
-        symbols.handle("dbus_message_iter_init_append").invokeExact(message, iter) as Unit
-        symbols.appendString(call, iter, DBusAbi.TYPE_STRING, name)
-        val reply = ask(message) ?: return null
-        try {
-            val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
-            if ((symbols.handle("dbus_message_iter_init").invokeExact(reply, replyIter) as Int) == 0) return null
-            symbols.readString(call, replyIter)
-        } finally {
-            runCatching { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
-        }
-    }
+    private fun nameOwner(name: String): String? =
+        askAll(listOf(Question(nameOwnerMessage(name), ::stringOf))).single() as String?
 
-    /** Both interfaces of one player, or null when it went away mid-read. */
+    /** Both interfaces of one player, asked together, or null when it went away mid-read. */
     private fun read(name: String): ForeignPlayer? {
-        val player = getAllOf(listOf(name), Mpris.PLAYER_INTERFACE)[name] ?: return null
-        val root = getAllOf(listOf(name), Mpris.ROOT_INTERFACE)[name].orEmpty()
-        return rowOf(name, player, root)
+        val (player, root) = askAll(
+            listOf(
+                Question(getAllMessage(name, Mpris.PLAYER_INTERFACE), ::replyOf),
+                Question(getAllMessage(name, Mpris.ROOT_INTERFACE), ::replyOf),
+            ),
+        )
+        return rowOf(name, (player as Reply? ?: return null).values, (root as Reply?)?.values.orEmpty())
     }
 
     /** A whole row out of what the two interfaces answered. */
@@ -583,49 +643,69 @@ internal class MprisReader private constructor(
         shuffle = player[Mpris.PROP_SHUFFLE] as? Boolean,
     )
 
+    /** One message to send, and how to read what comes back. */
+    private class Question(val message: MemorySegment?, val read: (MemorySegment) -> Any?)
+
+    /** A `GetAll` answer, with the unique name of whoever sent it. */
+    private class Reply(val sender: String?, val values: Map<String, Any?>)
+
     /**
-     * `GetAll` on [iface] of every player in [names], every call on the wire
-     * before any reply is waited for. The players that answered, by name.
-     *
-     * Each reply is stamped by the bus with the unique name of whoever sent it,
-     * which is the owner every later signal from that player carries, so the
-     * mapping is recorded here for nothing rather than asked for with
-     * `GetNameOwner`.
+     * Every question on the wire before any answer is waited for, and each
+     * answer read and released, in the order asked. Null for a question that
+     * could not be built and for one nobody answered.
      */
-    private fun getAllOf(names: List<String>, iface: String): Map<String, Map<String, Any?>> {
-        if (names.isEmpty()) return emptyMap()
-        val asked = ArrayList<String>(names.size)
-        val messages = ArrayList<MemorySegment>(names.size)
-        // libdbus copies every string into the message as it is appended, so
-        // the arena that held them can go before the messages are sent.
-        Arena.ofConfined().use { call ->
-            names.forEach { name ->
-                val message = bus.newCall(call, name, Mpris.OBJECT_PATH, Mpris.PROPERTIES_INTERFACE, "GetAll")
-                    ?: return@forEach
-                val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
-                symbols.handle("dbus_message_iter_init_append").invokeExact(message, iter) as Unit
-                symbols.appendString(call, iter, DBusAbi.TYPE_STRING, iface)
-                asked += name
-                messages += message
-            }
-        }
-        roundTrips.addAndGet(messages.size.toLong())
-        val answers = HashMap<String, Map<String, Any?>>()
-        bus.callAll(messages).forEachIndexed { at, reply ->
-            if (reply == null) return@forEachIndexed
+    private fun askAll(questions: List<Question>): List<Any?> {
+        val sent = questions.mapNotNull { it.message }
+        if (sent.isEmpty()) return questions.map { null }
+        roundTrips.addAndGet(sent.size.toLong())
+        val replies = bus.callAll(sent).iterator()
+        return questions.map { question ->
+            if (question.message == null) return@map null
+            val reply = replies.next() ?: return@map null
             try {
-                readMessageString("dbus_message_get_sender", reply)?.let { owners[it] = asked[at] }
-                Arena.ofConfined().use { call ->
-                    val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
-                    if ((symbols.handle("dbus_message_iter_init").invokeExact(reply, iter) as Int) != 0) {
-                        answers[asked[at]] = readVariantDict(call, iter)
-                    }
-                }
+                runCatching { question.read(reply) }.getOrNull()
             } finally {
                 runCatching { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
             }
         }
-        return answers
+    }
+
+    /**
+     * `GetAll` on one interface of one player. libdbus copies every string into
+     * the message as it is appended, so the arena can go before it is sent.
+     */
+    private fun getAllMessage(name: String, iface: String): MemorySegment? = Arena.ofConfined().use { call ->
+        val message = bus.newCall(call, name, Mpris.OBJECT_PATH, Mpris.PROPERTIES_INTERFACE, "GetAll")
+            ?: return null
+        val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
+        symbols.handle("dbus_message_iter_init_append").invokeExact(message, iter) as Unit
+        symbols.appendString(call, iter, DBusAbi.TYPE_STRING, iface)
+        message
+    }
+
+    private fun nameOwnerMessage(name: String): MemorySegment? = Arena.ofConfined().use { call ->
+        val message = bus.newCall(call, DBUS_SERVICE, DBUS_PATH, DBUS_SERVICE, "GetNameOwner") ?: return null
+        val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
+        symbols.handle("dbus_message_iter_init_append").invokeExact(message, iter) as Unit
+        symbols.appendString(call, iter, DBusAbi.TYPE_STRING, name)
+        message
+    }
+
+    /**
+     * A `GetAll` reply, stamped by the bus with the unique name of its sender,
+     * which is what tells an answer from the owner asked about apart from one
+     * sent by whoever holds the name now.
+     */
+    private fun replyOf(reply: MemorySegment): Reply? = Arena.ofConfined().use { call ->
+        val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
+        if ((symbols.handle("dbus_message_iter_init").invokeExact(reply, iter) as Int) == 0) return null
+        Reply(readMessageString("dbus_message_get_sender", reply), readVariantDict(call, iter))
+    }
+
+    private fun stringOf(reply: MemorySegment): String? = Arena.ofConfined().use { call ->
+        val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
+        if ((symbols.handle("dbus_message_iter_init").invokeExact(reply, iter) as Int) == 0) return null
+        symbols.readString(call, iter)
     }
 
     /**

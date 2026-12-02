@@ -148,7 +148,10 @@ class MprisReaderTest {
                 fullscreen = false,
             ),
         )
-        val full = awaitPlayer { it.loop != null }
+        // Both halves waited for. The loop arrives with the player interface a
+        // listing asks for, and fullscreen is the root's, which reaches a held
+        // row through its signal on another thread.
+        val full = awaitPlayer { it.loop != null && it.fullscreen != null }
         full.loop shouldBe LoopMode.PLAYLIST
         full.shuffle shouldBe true
         full.fullscreen shouldBe false
