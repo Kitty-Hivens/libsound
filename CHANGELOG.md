@@ -45,6 +45,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   or the source's read threw.
 
 ### Changed
+- The Windows mixer sets a session's volume or mute without walking the
+  session list. Each call walked it twice, once to record the value about to be
+  replaced and once to find the session to write to, and every walk is the
+  default endpoint, the session manager, the enumerator and a chain of interface
+  queries per session. A slider drag made one such call per movement. A setter
+  now goes through the reference the mixer already holds to keep the session's
+  events coming, reads the value it replaces off the same interface it writes
+  through, and walks only for an id no walk has listed yet. That reference is
+  given up under the same lock a setter holds, so a session cannot be released
+  in the middle of a write. The descriptors of the calls a walk and a setter
+  make are built once rather than at every call.
 - `SessionReader.players()` on MPRIS serves the players it already follows and
   asks each one only for its player interface, which is where the properties
   the specification leaves out of change signals live: the position above all.
@@ -97,6 +108,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the whole path, the walk and the write, under a byte per node.
 
 ### Fixed
+- **The Windows mixer let go of a disconnected session from inside the audio
+  service's own callback.** `OnSessionDisconnected` unregistered the session's
+  notification and released the session there, on the service's thread, which
+  the documentation for `IAudioSessionEvents` names as two things a client must
+  never do in a callback. Both now happen on the mixer's own event thread, ahead
+  of the `Gone` event, the way everything else the callbacks trigger already
+  did.
 - `bufferNanos` took any value, and each backend made its own sense of one
   outside a sensible range. A zero or a negative came out as one frame on the
   libpulse and JavaSound paths, as a ring of 4096 frames on the native one and

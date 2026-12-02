@@ -487,9 +487,16 @@ jobs:
       # one is whatever the image ships, so the version this row asserts against
       # moved every time ubuntu-latest did: 9.0 enumerated no audio sessions at
       # all, and 10.0 hands back three sessions of one process under one
-      # instance identifier, which Windows promises never happens. The stable
-      # branch changes only when WineHQ cuts a stable release, and that is a
-      # change somebody can see coming.
+      # instance identifier, which Windows promises never happens.
+      #
+      # The staging branch rather than stable. 11.0 answers QueryInterface on a
+      # session control for the control interfaces only, so ISimpleAudioVolume,
+      # which Windows hands out from the same object and which the volume
+      # mixer is built on, cannot be reached at all, and the mixer's setters
+      # fail there for want of an interface rather than for anything of ours.
+      # The development branch answers it. Staging moves with every development
+      # release, which is the price: a red row here can be WineHQ's as well as
+      # ours, and `wine --version` below says which build it was.
       - name: Wine, and a sound server for its WASAPI to sit on
         run: |
           sudo dpkg --add-architecture i386
@@ -500,7 +507,7 @@ jobs:
           sudo curl -fsSL -o "/etc/apt/sources.list.d/winehq-$codename.sources" \
             "https://dl.winehq.org/wine-builds/ubuntu/dists/$codename/winehq-$codename.sources"
           sudo apt-get update
-          sudo apt-get install -y --install-recommends winehq-stable
+          sudo apt-get install -y --install-recommends winehq-staging
           sudo apt-get install -y xvfb pulseaudio pulseaudio-utils
           wine --version
           export XDG_RUNTIME_DIR=/tmp/libsound-runtime
