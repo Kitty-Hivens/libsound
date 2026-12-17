@@ -73,6 +73,21 @@
       {"returnType": "void", "parameterTypes": []},
       {"returnType": "void*", "parameterTypes": []}
     ],
+    "upcalls": [
+      {"returnType": "void", "parameterTypes": ["void*", "jint", "jint", "jint", "jint", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "jint", "jint", "jint", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "jint", "jint", "void*", "jint", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "jint", "jint", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "jint", "jint"]},
+      {"returnType": "jint", "parameterTypes": ["void*", "jint", "void*", "void*", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "jint", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "jint"]},
+      {"returnType": "void", "parameterTypes": ["void*", "jlong", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "void*", "jint", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "void*", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*"]}
+    ],
     "directUpcalls": [
       {"class": "dev.hivens.libsound.audio.pipewire.PipeWireRegistry", "method": "onCoreDone", "returnType": "void", "parameterTypes": ["void*", "jint", "jint"]},
       {"class": "dev.hivens.libsound.audio.pipewire.PipeWireRegistry", "method": "onCoreError", "returnType": "void", "parameterTypes": ["void*", "jint", "jint", "jint", "void*"]},

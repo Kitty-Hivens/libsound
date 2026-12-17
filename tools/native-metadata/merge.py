@@ -11,8 +11,8 @@ answerable for.
                   JavaSound fallback needs, each behind a typeReached condition
                   so a consumer that never reaches the fallback never pulls the
                   JDK's audio stack in
-    foreign       every downcall shape, and the upcalls whose target is in this
-                  jar
+    foreign       every downcall shape, every upcall signature, and the direct
+                  upcall entries whose target is in this jar
     resources     an allowlist, because everything else recorded here came from
                   the harness
 
@@ -118,6 +118,7 @@ def merge(recordings: list[dict], owned: set[str], javasound: bool) -> dict:
     reflection: dict[str, dict] = {}
     downcalls: dict[str, object] = {}
     upcalls: dict[str, object] = {}
+    generic_upcalls: dict[str, object] = {}
     resources: dict[str, object] = {}
 
     for recorded in recordings:
@@ -139,6 +140,22 @@ def merge(recordings: list[dict], owned: set[str], javasound: bool) -> dict:
         for shape in foreign.get("directUpcalls", []):
             if shape.get("class") in owned:
                 upcalls[canonical(shape)] = shape
+                # And the same signature without the target, because that is
+                # what the runtime actually asks for. Every stub here is made
+                # from a handle bound to an instance, so the upcall is performed
+                # through the generic path and not the direct one, whatever the
+                # agent recorded: an image built on the direct entries alone
+                # refused each of them with "Cannot perform upcall with leaf
+                # type", measured on a community build, while an Oracle build of
+                # the same release took them. The direct entries stay, since
+                # what they buy where they do apply is a faster call.
+                generic = {
+                    "returnType": shape["returnType"],
+                    "parameterTypes": shape["parameterTypes"],
+                }
+                generic_upcalls[canonical(generic)] = generic
+        for shape in foreign.get("upcalls", []):
+            generic_upcalls[canonical(shape)] = shape
 
         if javasound:
             for entry in recorded.get("resources", []):
@@ -158,6 +175,8 @@ def merge(recordings: list[dict], owned: set[str], javasound: bool) -> dict:
     foreign_section: dict[str, object] = {}
     if downcalls:
         foreign_section["downcalls"] = ordered(downcalls)
+    if generic_upcalls:
+        foreign_section["upcalls"] = ordered(generic_upcalls)
     if upcalls:
         foreign_section["directUpcalls"] = ordered(upcalls)
     if foreign_section:
@@ -220,7 +239,8 @@ def main() -> None:
         "reflection": len(merged.get("reflection", [])),
         "resources": len(merged.get("resources", [])),
         "downcalls": len(merged.get("foreign", {}).get("downcalls", [])),
-        "upcalls": len(merged.get("foreign", {}).get("directUpcalls", [])),
+        "upcalls": len(merged.get("foreign", {}).get("upcalls", [])),
+        "direct upcalls": len(merged.get("foreign", {}).get("directUpcalls", [])),
     }
     print(f"{args.out}: " + ", ".join(f"{name} {count}" for name, count in counts.items()))
 
