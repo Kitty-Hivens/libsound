@@ -435,7 +435,7 @@ internal class WasapiMixer private constructor(
         val out = call.allocate(ADDR)
         val hr = com.method(
             enumerator, WasapiAbi.GET_DEFAULT_AUDIO_ENDPOINT,
-            FunctionDescriptor.of(I32, ADDR, I32, I32, ADDR),
+            WasapiShapes.TWO_INTS_OUT,
         ).invokeExact(enumerator, WasapiAbi.E_RENDER, WasapiAbi.E_CONSOLE, out) as Int
         if (hr != WasapiAbi.S_OK) return null
         out.get(ADDR, 0).takeIf { it.address() != 0L }
@@ -445,7 +445,7 @@ internal class WasapiMixer private constructor(
         val out = call.allocate(ADDR)
         val hr = com.method(
             device, WasapiAbi.DEVICE_ACTIVATE,
-            FunctionDescriptor.of(I32, ADDR, ADDR, I32, ADDR, ADDR),
+            WasapiShapes.ACTIVATE,
         ).invokeExact(
             device, WasapiCom.guid(call, WasapiAbi.IID_AUDIO_SESSION_MANAGER2),
             WasapiAbi.CLSCTX_ALL, MemorySegment.NULL, out,
@@ -698,18 +698,11 @@ internal class WasapiMixer private constructor(
         val lookup = MethodHandles.lookup()
         val arena = com.arena
 
-        fun stub(name: String, type: MethodType, descriptor: FunctionDescriptor): MemorySegment =
-            linker.upcallStub(lookup.findVirtual(WasapiMixer::class.java, name, type).bindTo(this), descriptor, arena)
-
-        val unknown = MethodType.methodType(
-            Int::class.javaPrimitiveType, MemorySegment::class.java,
-            MemorySegment::class.java, MemorySegment::class.java,
-        )
         val refCount = MethodType.methodType(Int::class.javaPrimitiveType, MemorySegment::class.java)
 
-        val queryInterface = stub("onQueryInterface", unknown, FunctionDescriptor.of(I32, ADDR, ADDR, ADDR))
-        val addRef = stub("onAddRef", refCount, SHAPE_SELF)
-        val release = stub("onRelease", refCount, SHAPE_SELF)
+        val queryInterface = WasapiShapes.SESSION_EVENTS[0].stub(this, arena)
+        val addRef = WasapiShapes.SESSION_EVENTS[1].stub(this, arena)
+        val release = WasapiShapes.SESSION_EVENTS[2].stub(this, arena)
 
         // IAudioSessionEvents: one vtable, shared by every watched session. The
         // instance struct carries a token after its vtable pointer, which is how
@@ -719,41 +712,15 @@ internal class WasapiMixer private constructor(
         events[WasapiAbi.ADD_REF] = addRef
         events[WasapiAbi.RELEASE] = release
         events[WasapiAbi.SESSION_EVENTS_ON_DISPLAY_NAME_CHANGED] =
-            stub("onDisplayNameChanged", unknown, FunctionDescriptor.of(I32, ADDR, ADDR, ADDR))
+            WasapiShapes.SESSION_EVENTS[3].stub(this, arena)
         events[WasapiAbi.SESSION_EVENTS_ON_ICON_PATH_CHANGED] =
-            stub("onIconPathChanged", unknown, FunctionDescriptor.of(I32, ADDR, ADDR, ADDR))
-        events[WasapiAbi.SESSION_EVENTS_ON_SIMPLE_VOLUME_CHANGED] = stub(
-            "onSimpleVolumeChanged",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java,
-                Float::class.javaPrimitiveType, Int::class.javaPrimitiveType, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(I32, ADDR, ValueLayout.JAVA_FLOAT, I32, ADDR),
-        )
-        events[WasapiAbi.SESSION_EVENTS_ON_CHANNEL_VOLUME_CHANGED] = stub(
-            "onChannelVolumeChanged",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java, Int::class.javaPrimitiveType,
-                MemorySegment::class.java, Int::class.javaPrimitiveType, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(I32, ADDR, I32, ADDR, I32, ADDR),
-        )
+            WasapiShapes.SESSION_EVENTS[4].stub(this, arena)
+        events[WasapiAbi.SESSION_EVENTS_ON_SIMPLE_VOLUME_CHANGED] = WasapiShapes.SESSION_EVENTS[5].stub(this, arena)
+        events[WasapiAbi.SESSION_EVENTS_ON_CHANNEL_VOLUME_CHANGED] = WasapiShapes.SESSION_EVENTS[6].stub(this, arena)
         events[WasapiAbi.SESSION_EVENTS_ON_GROUPING_PARAM_CHANGED] =
-            stub("onGroupingParamChanged", unknown, FunctionDescriptor.of(I32, ADDR, ADDR, ADDR))
-        events[WasapiAbi.SESSION_EVENTS_ON_STATE_CHANGED] = stub(
-            "onStateChanged",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java, Int::class.javaPrimitiveType,
-            ),
-            FunctionDescriptor.of(I32, ADDR, I32),
-        )
-        events[WasapiAbi.SESSION_EVENTS_ON_SESSION_DISCONNECTED] = stub(
-            "onSessionDisconnected",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java, Int::class.javaPrimitiveType,
-            ),
-            FunctionDescriptor.of(I32, ADDR, I32),
-        )
+            WasapiShapes.SESSION_EVENTS[7].stub(this, arena)
+        events[WasapiAbi.SESSION_EVENTS_ON_STATE_CHANGED] = WasapiShapes.SESSION_EVENTS[8].stub(this, arena)
+        events[WasapiAbi.SESSION_EVENTS_ON_SESSION_DISCONNECTED] = WasapiShapes.SESSION_EVENTS[9].stub(this, arena)
         sessionEventsVtable = vtableOf(arena, events)
 
         // IAudioSessionNotification: one object, registered on one manager.
@@ -761,13 +728,7 @@ internal class WasapiMixer private constructor(
         notify[WasapiAbi.QUERY_INTERFACE] = queryInterface
         notify[WasapiAbi.ADD_REF] = addRef
         notify[WasapiAbi.RELEASE] = release
-        notify[WasapiAbi.SESSION_NOTIFY_ON_SESSION_CREATED] = stub(
-            "onSessionCreated",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java, MemorySegment::class.java,
-            ),
-            SHAPE_OUT,
-        )
+        notify[WasapiAbi.SESSION_NOTIFY_ON_SESSION_CREATED] = WasapiShapes.SESSION_NOTIFICATION[0].stub(this, arena)
         val notifyInstance = arena.allocate(ADDR, 1)
         notifyInstance.set(ADDR, 0, vtableOf(arena, notify))
         sessionNotification = notifyInstance
@@ -812,7 +773,7 @@ internal class WasapiMixer private constructor(
         if (processId == 0) return null
         return runCatching {
             Arena.ofConfined().use { call ->
-                val handle = kernel32("OpenProcess", FunctionDescriptor.of(ADDR, I32, I32, I32))
+                val handle = kernel32("OpenProcess", WasapiShapes.OPEN_PROCESS)
                     .invokeExact(PROCESS_QUERY_LIMITED_INFORMATION, 0, processId) as MemorySegment
                 if (handle.address() == 0L) return null
                 try {
@@ -821,7 +782,7 @@ internal class WasapiMixer private constructor(
                     val buffer = call.allocate(MAX_PATH_CHARS * 2L, 2)
                     val ok = kernel32(
                         "QueryFullProcessImageNameW",
-                        FunctionDescriptor.of(I32, ADDR, I32, ADDR, ADDR),
+                        WasapiShapes.PROCESS_IMAGE_NAME,
                     ).invokeExact(handle, 0, buffer, size) as Int
                     if (ok == 0) return null
                     WasapiCom.readWide(buffer)?.substringAfterLast('\\')?.removeSuffix(".exe")?.ifBlank { null }
@@ -865,16 +826,16 @@ internal class WasapiMixer private constructor(
         // a bound call still allocated: see Downcalls.bound.
 
         /** `HRESULT f(this)`. */
-        private val SHAPE_SELF = FunctionDescriptor.of(I32, ADDR)
+        private val SHAPE_SELF = WasapiShapes.SELF
 
         /** `HRESULT f(this, out)`, and every other method of one pointer argument. */
-        private val SHAPE_OUT = FunctionDescriptor.of(I32, ADDR, ADDR)
+        private val SHAPE_OUT = WasapiShapes.OUT
 
         /** `HRESULT f(this, int, pointer)`: SetMute with its context, GetSession with its out. */
-        private val SHAPE_INT_CONTEXT = FunctionDescriptor.of(I32, ADDR, I32, ADDR)
+        private val SHAPE_INT_CONTEXT = WasapiShapes.INT_OUT
 
         /** `HRESULT SetMasterVolume(this, float, context)`. */
-        private val SHAPE_FLOAT_CONTEXT = FunctionDescriptor.of(I32, ADDR, ValueLayout.JAVA_FLOAT, ADDR)
+        private val SHAPE_FLOAT_CONTEXT = WasapiShapes.FLOAT_CONTEXT
 
         private val OUR_PID = ProcessHandle.current().pid()
 

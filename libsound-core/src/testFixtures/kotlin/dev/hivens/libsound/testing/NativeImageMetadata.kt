@@ -50,6 +50,7 @@ public object NativeImageMetadata {
     public fun render(
         downcalls: List<FunctionDescriptor>,
         upcalls: List<UpcallTarget>,
+        variadicDowncalls: List<Pair<FunctionDescriptor, Int>> = emptyList(),
         reflection: List<String> = emptyList(),
         resources: List<String> = emptyList(),
     ): String {
@@ -58,7 +59,12 @@ public object NativeImageMetadata {
             if (reflectionEntries.isNotEmpty()) add("reflection" to reflectionEntries)
             if (resources.isNotEmpty()) add("resources" to resources.sorted())
         }
-        val downcallEntries = downcalls.map(::signature).distinct().sorted()
+        val variadic = variadicDowncalls.map { (descriptor, from) ->
+            // The option is part of how the call is linked, so an image needs
+            // it beside the shape rather than instead of it.
+            signature(descriptor, """"options": {"firstVariadicArg": $from}""")
+        }
+        val downcallEntries = (downcalls.map { signature(it) } + variadic).distinct().sorted()
         val upcallEntries = upcalls.map { signature(it.descriptor) }.distinct().sorted()
 
         return buildString {
@@ -103,10 +109,11 @@ public object NativeImageMetadata {
                 """{"type": "${owner.name}", "methods": [${methods.joinToString(", ")}]}"""
             }
 
-    private fun signature(descriptor: FunctionDescriptor): String {
+    private fun signature(descriptor: FunctionDescriptor, options: String? = null): String {
         val returnType = descriptor.returnLayout().map(::typeName).orElse("void")
         val parameters = descriptor.argumentLayouts().joinToString(", ") { "\"${typeName(it)}\"" }
-        return """{"returnType": "$returnType", "parameterTypes": [$parameters]}"""
+        val extra = if (options == null) "" else ", $options"
+        return """{"returnType": "$returnType", "parameterTypes": [$parameters]$extra}"""
     }
 
     /** The names the metadata schema uses for what crosses the boundary. */

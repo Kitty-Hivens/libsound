@@ -52,7 +52,18 @@ internal class PipeWireLibrary private constructor(
         val LIB_CANDIDATES: List<String> = listOf("libpipewire-0.3.so.0", "libpipewire-0.3.so")
 
         /** Everything past the fourth argument of pw_stream_set_control is variadic. */
-        private const val VARIADIC_FROM = 4
+        const val VARIADIC_FROM = 4
+
+        /**
+         * `pw_stream_set_control(stream, id, n_values, values, ...)`, the one
+         * variadic call in this library. A native image registers it with the
+         * same option it is linked with, which is why the module's surface
+         * carries it apart from the rest.
+         */
+        val SET_CONTROL_SHAPE: FunctionDescriptor = FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+        )
 
         private val ADDR = ValueLayout.ADDRESS
         private val I32 = ValueLayout.JAVA_INT
@@ -65,7 +76,7 @@ internal class PipeWireLibrary private constructor(
          * Expand deliberately: every addition is a new piece of ABI surface to
          * keep correct.
          */
-        private val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
+        internal val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
             // Initialised once per process and never torn down. pw_deinit is
             // bound and not called, for the reason CoUninitialize is on the
             // Windows side: the balance cannot be struck from a library that
@@ -160,6 +171,21 @@ internal class PipeWireLibrary private constructor(
         )
 
         /**
+         * The shape of each symbol above, read by the module's declared surface
+         * so the shipped metadata carries these calls whatever machine rendered
+         * it.
+         */
+        val DOWNCALL_DESCRIPTORS: List<FunctionDescriptor> =
+            LOAD_SET.map { (_, ret, args) -> descriptorOf(ret, args) }
+
+        private fun descriptorOf(ret: MemoryLayout?, args: List<MemoryLayout>): FunctionDescriptor =
+            if (ret == null) {
+                FunctionDescriptor.ofVoid(*args.toTypedArray())
+            } else {
+                FunctionDescriptor.of(ret, *args.toTypedArray())
+            }
+
+        /**
          * Load libpipewire and bind every symbol in the load set, or return
          * null.
          *
@@ -183,11 +209,7 @@ internal class PipeWireLibrary private constructor(
                     arena.close()
                     return null
                 }
-                val descriptor = if (ret == null) {
-                    FunctionDescriptor.ofVoid(*args.toTypedArray())
-                } else {
-                    FunctionDescriptor.of(ret, *args.toTypedArray())
-                }
+                val descriptor = descriptorOf(ret, args)
                 handles[name] = linker.downcallHandle(symbol, descriptor)
             }
             val library = PipeWireLibrary(arena, lookup, handles)
@@ -216,10 +238,7 @@ internal class PipeWireLibrary private constructor(
         }
         Linker.nativeLinker().downcallHandle(
             symbol,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-            ),
+            SET_CONTROL_SHAPE,
             Linker.Option.firstVariadicArg(VARIADIC_FROM),
         )
     }

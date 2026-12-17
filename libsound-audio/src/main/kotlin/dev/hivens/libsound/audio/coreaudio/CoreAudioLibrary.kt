@@ -50,7 +50,7 @@ internal class CoreAudioLibrary private constructor(
         private val I8 = ValueLayout.JAVA_BYTE
 
         /** name -> (return layout or null for void, argument layouts). */
-        private val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
+        internal val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
             // The hardware: what devices exist, which is default, and a listener
             // for when either answer changes.
             Triple("AudioObjectGetPropertyDataSize", I32, listOf(I32, ADDR, I32, ADDR, ADDR)),
@@ -77,6 +77,21 @@ internal class CoreAudioLibrary private constructor(
         )
 
         /**
+         * The shape of each symbol above, read by the module's declared surface
+         * so the shipped metadata carries these calls whatever machine rendered
+         * it.
+         */
+        val DOWNCALL_DESCRIPTORS: List<FunctionDescriptor> =
+            LOAD_SET.map { (_, ret, args) -> descriptorOf(ret, args) }
+
+        private fun descriptorOf(ret: MemoryLayout?, args: List<MemoryLayout>): FunctionDescriptor =
+            if (ret == null) {
+                FunctionDescriptor.ofVoid(*args.toTypedArray())
+            } else {
+                FunctionDescriptor.of(ret, *args.toTypedArray())
+            }
+
+        /**
          * Load the frameworks and bind every symbol, or return null.
          *
          * Null on any platform that is not macOS, and on a macOS missing a
@@ -101,11 +116,7 @@ internal class CoreAudioLibrary private constructor(
                     arena.close()
                     return null
                 }
-                val descriptor = if (ret == null) {
-                    FunctionDescriptor.ofVoid(*args.toTypedArray())
-                } else {
-                    FunctionDescriptor.of(ret, *args.toTypedArray())
-                }
+                val descriptor = descriptorOf(ret, args)
                 handles[name] = linker.downcallHandle(symbol, descriptor)
             }
             return CoreAudioLibrary(arena, handles)

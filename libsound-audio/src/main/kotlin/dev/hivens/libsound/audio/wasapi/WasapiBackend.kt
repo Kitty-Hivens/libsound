@@ -229,70 +229,16 @@ internal class WasapiBackend private constructor(
         val i32 = ValueLayout.JAVA_INT
         val arena = com.arena
 
-        fun stub(name: String, type: MethodType, descriptor: FunctionDescriptor): MemorySegment =
-            linker.upcallStub(
-                lookup.findVirtual(WasapiBackend::class.java, name, type).bindTo(this),
-                descriptor,
-                arena,
-            )
 
         val slots = arrayOfNulls<MemorySegment>(WasapiAbi.NOTIFY_VTABLE_SLOTS)
-        slots[WasapiAbi.QUERY_INTERFACE] = stub(
-            "onQueryInterface",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java,
-                MemorySegment::class.java, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(i32, addr, addr, addr),
-        )
-        slots[WasapiAbi.ADD_REF] = stub(
-            "onAddRef",
-            MethodType.methodType(Int::class.javaPrimitiveType, MemorySegment::class.java),
-            FunctionDescriptor.of(i32, addr),
-        )
-        slots[WasapiAbi.RELEASE] = stub(
-            "onRelease",
-            MethodType.methodType(Int::class.javaPrimitiveType, MemorySegment::class.java),
-            FunctionDescriptor.of(i32, addr),
-        )
-        slots[WasapiAbi.NOTIFY_ON_DEVICE_STATE_CHANGED] = stub(
-            "onDeviceStateChanged",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java,
-                MemorySegment::class.java, Int::class.javaPrimitiveType,
-            ),
-            FunctionDescriptor.of(i32, addr, addr, i32),
-        )
-        slots[WasapiAbi.NOTIFY_ON_DEVICE_ADDED] = stub(
-            "onDeviceAdded",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(i32, addr, addr),
-        )
-        slots[WasapiAbi.NOTIFY_ON_DEVICE_REMOVED] = stub(
-            "onDeviceRemoved",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(i32, addr, addr),
-        )
-        slots[WasapiAbi.NOTIFY_ON_DEFAULT_DEVICE_CHANGED] = stub(
-            "onDefaultDeviceChanged",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java,
-                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(i32, addr, i32, i32, addr),
-        )
-        slots[WasapiAbi.NOTIFY_ON_PROPERTY_VALUE_CHANGED] = stub(
-            "onPropertyValueChanged",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java,
-                MemorySegment::class.java, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(i32, addr, addr, addr),
-        )
+        slots[WasapiAbi.QUERY_INTERFACE] = WasapiShapes.DEVICE_NOTIFICATIONS[0].stub(this, arena)
+        slots[WasapiAbi.ADD_REF] = WasapiShapes.DEVICE_NOTIFICATIONS[1].stub(this, arena)
+        slots[WasapiAbi.RELEASE] = WasapiShapes.DEVICE_NOTIFICATIONS[2].stub(this, arena)
+        slots[WasapiAbi.NOTIFY_ON_DEVICE_STATE_CHANGED] = WasapiShapes.DEVICE_NOTIFICATIONS[3].stub(this, arena)
+        slots[WasapiAbi.NOTIFY_ON_DEVICE_ADDED] = WasapiShapes.DEVICE_NOTIFICATIONS[4].stub(this, arena)
+        slots[WasapiAbi.NOTIFY_ON_DEVICE_REMOVED] = WasapiShapes.DEVICE_NOTIFICATIONS[5].stub(this, arena)
+        slots[WasapiAbi.NOTIFY_ON_DEFAULT_DEVICE_CHANGED] = WasapiShapes.DEVICE_NOTIFICATIONS[6].stub(this, arena)
+        slots[WasapiAbi.NOTIFY_ON_PROPERTY_VALUE_CHANGED] = WasapiShapes.DEVICE_NOTIFICATIONS[7].stub(this, arena)
 
         // Every slot filled: a short vtable means the shell calls through
         // whatever memory happens to follow it.
@@ -306,7 +252,7 @@ internal class WasapiBackend private constructor(
 
         val hr = com.method(
             enumerator, WasapiAbi.REGISTER_ENDPOINT_NOTIFICATION,
-            FunctionDescriptor.of(i32, addr, addr),
+            WasapiShapes.OUT,
         ).invokeExact(enumerator, instance) as Int
         if (hr < 0) {
             log.info("device notifications unavailable: 0x{}", Integer.toHexString(hr))
@@ -321,7 +267,7 @@ internal class WasapiBackend private constructor(
         notificationClient = MemorySegment.NULL
         com.method(
             enumerator, WasapiAbi.UNREGISTER_ENDPOINT_NOTIFICATION,
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+            WasapiShapes.OUT,
         ).invokeExact(enumerator, client) as Int
     }
 
@@ -331,10 +277,7 @@ internal class WasapiBackend private constructor(
         val out = call.allocate(ValueLayout.ADDRESS)
         val hr = com.method(
             enumerator, WasapiAbi.ENUM_AUDIO_ENDPOINTS,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-            ),
+            WasapiShapes.TWO_INTS_OUT,
         ).invokeExact(enumerator, WasapiAbi.E_RENDER, WasapiAbi.DEVICE_STATE_ACTIVE, out) as Int
         if (hr < 0) {
             log.debug("EnumAudioEndpoints failed: 0x{}", Integer.toHexString(hr))
@@ -348,7 +291,7 @@ internal class WasapiBackend private constructor(
         val out = call.allocate(ValueLayout.JAVA_INT)
         val hr = com.method(
             collection, WasapiAbi.COLLECTION_GET_COUNT,
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+            WasapiShapes.OUT,
         ).invokeExact(collection, out) as Int
         return if (hr < 0) 0 else out.get(ValueLayout.JAVA_INT, 0)
     }
@@ -357,9 +300,7 @@ internal class WasapiBackend private constructor(
         val out = call.allocate(ValueLayout.ADDRESS)
         val hr = com.method(
             collection, WasapiAbi.COLLECTION_ITEM,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-            ),
+            WasapiShapes.INT_OUT,
         ).invokeExact(collection, index, out) as Int
         if (hr < 0) return null
         val pointer = out.get(ValueLayout.ADDRESS, 0)
@@ -370,7 +311,7 @@ internal class WasapiBackend private constructor(
         val out = call.allocate(ValueLayout.ADDRESS)
         val hr = com.method(
             device, WasapiAbi.DEVICE_GET_ID,
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+            WasapiShapes.OUT,
         ).invokeExact(device, out) as Int
         if (hr < 0) return@use null
         val pointer = out.get(ValueLayout.ADDRESS, 0)
@@ -386,10 +327,7 @@ internal class WasapiBackend private constructor(
             val out = call.allocate(ValueLayout.ADDRESS)
             val hr = com.method(
                 enumerator, WasapiAbi.GET_DEFAULT_AUDIO_ENDPOINT,
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                ),
+                WasapiShapes.TWO_INTS_OUT,
             ).invokeExact(enumerator, WasapiAbi.E_RENDER, WasapiAbi.E_CONSOLE, out) as Int
             if (hr < 0) return@use null
             val device = out.get(ValueLayout.ADDRESS, 0)
@@ -407,9 +345,7 @@ internal class WasapiBackend private constructor(
         val storeOut = call.allocate(ValueLayout.ADDRESS)
         val openHr = com.method(
             device, WasapiAbi.DEVICE_OPEN_PROPERTY_STORE,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-            ),
+            WasapiShapes.INT_OUT,
         ).invokeExact(device, STGM_READ, storeOut) as Int
         if (openHr < 0) return null
         val store = storeOut.get(ValueLayout.ADDRESS, 0)
@@ -426,9 +362,7 @@ internal class WasapiBackend private constructor(
             variant.fill(0)
             val hr = com.method(
                 store, WasapiAbi.PROPERTY_STORE_GET_VALUE,
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                ),
+                WasapiShapes.IN_OUT,
             ).invokeExact(store, key, variant) as Int
             if (hr < 0) return null
             if (variant.get(ValueLayout.JAVA_SHORT, WasapiAbi.PROPVARIANT_VT).toInt() != WasapiAbi.VT_LPWSTR) {

@@ -66,7 +66,7 @@ internal class PulseLibrary private constructor(
          * Roughly thirty symbols, and deliberately few. Expand deliberately:
          * every addition here is a new piece of ABI surface to keep correct.
          */
-        private val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
+        internal val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
             // Threaded mainloop -- the library owns its own loop thread.
             Triple("pa_threaded_mainloop_new", ADDR, emptyList()),
             Triple("pa_threaded_mainloop_free", null, listOf(ADDR)),
@@ -201,6 +201,21 @@ internal class PulseLibrary private constructor(
         )
 
         /**
+         * The shape of each symbol above, read by the module's declared surface
+         * so the shipped metadata carries these calls whatever machine rendered
+         * it.
+         */
+        val DOWNCALL_DESCRIPTORS: List<FunctionDescriptor> =
+            LOAD_SET.map { (_, ret, args) -> descriptorOf(ret, args) }
+
+        private fun descriptorOf(ret: MemoryLayout?, args: List<MemoryLayout>): FunctionDescriptor =
+            if (ret == null) {
+                FunctionDescriptor.ofVoid(*args.toTypedArray())
+            } else {
+                FunctionDescriptor.of(ret, *args.toTypedArray())
+            }
+
+        /**
          * Load libpulse and bind every symbol in the load set.
          *
          * Returns null when the library is absent or any symbol is missing --
@@ -224,11 +239,7 @@ internal class PulseLibrary private constructor(
                     arena.close()
                     return null
                 }
-                val descriptor = if (ret == null) {
-                    FunctionDescriptor.ofVoid(*args.toTypedArray())
-                } else {
-                    FunctionDescriptor.of(ret, *args.toTypedArray())
-                }
+                val descriptor = descriptorOf(ret, args)
                 handles[name] = linker.downcallHandle(symbol, descriptor)
             }
             return PulseLibrary(arena, handles)

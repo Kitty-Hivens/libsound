@@ -797,83 +797,15 @@ internal class PulseBackend private constructor(
     }
 
     private fun installStubs() {
-        val linker = Linker.nativeLinker()
-        val lookup = MethodHandles.lookup()
-        val addr = ValueLayout.ADDRESS
-        val i32 = ValueLayout.JAVA_INT
-
-        val infoType = MethodType.methodType(
-            Void.TYPE, MemorySegment::class.java, MemorySegment::class.java,
-            Int::class.javaPrimitiveType, MemorySegment::class.java,
-        )
-        sinkInfoStub = linker.upcallStub(
-            lookup.findVirtual(PulseBackend::class.java, "onSinkInfo", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr),
-            lib.arena,
-        )
-        sourceInfoStub = linker.upcallStub(
-            lookup.findVirtual(PulseBackend::class.java, "onSourceInfo", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr),
-            lib.arena,
-        )
-        serverInfoStub = linker.upcallStub(
-            lookup.findVirtual(
-                PulseBackend::class.java, "onServerInfo",
-                MethodType.methodType(
-                    Void.TYPE, MemorySegment::class.java, MemorySegment::class.java, MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, addr),
-            lib.arena,
-        )
-        moduleInfoStub = linker.upcallStub(
-            lookup.findVirtual(
-                PulseBackend::class.java, "onModuleInfo",
-                MethodType.methodType(
-                    Void.TYPE, MemorySegment::class.java, MemorySegment::class.java,
-                    Int::class.javaPrimitiveType, MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr),
-            lib.arena,
-        )
-        successStub = linker.upcallStub(
-            lookup.findVirtual(
-                PulseBackend::class.java, "onControlSuccess",
-                MethodType.methodType(
-                    Void.TYPE, MemorySegment::class.java, Int::class.javaPrimitiveType,
-                    MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, i32, addr),
-            lib.arena,
-        )
-        sinkInputStub = linker.upcallStub(
-            lookup.findVirtual(PulseBackend::class.java, "onSinkInput", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr),
-            lib.arena,
-        )
-        monitorSinkStub = linker.upcallStub(
-            lookup.findVirtual(PulseBackend::class.java, "onMonitorSink", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr),
-            lib.arena,
-        )
-        sampleInfoStub = linker.upcallStub(
-            lookup.findVirtual(PulseBackend::class.java, "onSampleInfo", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr),
-            lib.arena,
-        )
-        subscribeStub = linker.upcallStub(
-            lookup.findVirtual(
-                PulseBackend::class.java, "onSubscribe",
-                MethodType.methodType(
-                    Void.TYPE, MemorySegment::class.java, Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType, MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, i32, i32, addr),
-            lib.arena,
-        )
+        sinkInfoStub = PulseShapes.SINK_INFO.stub(this, lib.arena)
+        sourceInfoStub = PulseShapes.SOURCE_INFO.stub(this, lib.arena)
+        serverInfoStub = PulseShapes.SERVER.stub(this, lib.arena)
+        moduleInfoStub = PulseShapes.MODULE_INFO.stub(this, lib.arena)
+        successStub = PulseShapes.CONTROL_SUCCESS.stub(this, lib.arena)
+        sinkInputStub = PulseShapes.SINK_INPUT.stub(this, lib.arena)
+        monitorSinkStub = PulseShapes.MONITOR_SINK.stub(this, lib.arena)
+        sampleInfoStub = PulseShapes.SAMPLE_INFO.stub(this, lib.arena)
+        subscribeStub = PulseShapes.SUBSCRIBE.stub(this, lib.arena)
     }
 
     private fun subscribe() {

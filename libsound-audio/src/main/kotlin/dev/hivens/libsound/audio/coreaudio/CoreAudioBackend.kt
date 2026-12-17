@@ -251,21 +251,7 @@ internal class CoreAudioBackend private constructor(
         deviceIds().firstOrNull { stringProperty(it, CoreAudioAbi.PROPERTY_DEVICE_UID) == uid }
 
     private fun installListeners() {
-        listenerStub = Linker.nativeLinker().upcallStub(
-            MethodHandles.lookup().findVirtual(
-                CoreAudioBackend::class.java, "onPropertyChanged",
-                MethodType.methodType(
-                    Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                    MemorySegment::class.java, MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-            ),
-            lib.arena,
-        )
+        listenerStub = CoreAudioShapes.PROPERTY_CHANGED.stub(this, lib.arena)
         var installed = 0
         forEachWatchedProperty { address ->
             val rc = lib.handle("AudioObjectAddPropertyListener").invokeExact(

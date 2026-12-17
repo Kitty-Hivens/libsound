@@ -1539,32 +1539,11 @@ internal class PipeWireRegistry private constructor(
         events.set(ValueLayout.JAVA_INT, SpaAbi.REGISTRY_EVENTS_VERSION, SpaAbi.VERSION_REGISTRY_EVENTS)
         events.set(
             addr, SpaAbi.REGISTRY_EVENTS_GLOBAL,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireRegistry::class.java, "onGlobal",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java,
-                        Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                        MemorySegment::class.java, Int::class.javaPrimitiveType,
-                        MemorySegment::class.java,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr, i32, i32, addr, i32, addr),
-                stubArena,
-            ),
+            PipeWireShapes.REGISTRY_GLOBAL.stub(this, stubArena),
         )
         events.set(
             addr, SpaAbi.REGISTRY_EVENTS_GLOBAL_REMOVE,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireRegistry::class.java, "onGlobalRemove",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java, Int::class.javaPrimitiveType,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr, i32),
-                stubArena,
-            ),
+            PipeWireShapes.REGISTRY_GLOBAL_REMOVE.stub(this, stubArena),
         )
         // The hook belongs to the caller and has to outlive the listener, which
         // is why it comes out of the arena rather than off a stack.
@@ -1602,21 +1581,7 @@ internal class PipeWireRegistry private constructor(
         struct.set(ValueLayout.JAVA_INT, SpaAbi.METADATA_EVENTS_VERSION, SpaAbi.VERSION_METADATA_EVENTS)
         struct.set(
             ValueLayout.ADDRESS, SpaAbi.METADATA_EVENTS_PROPERTY,
-            Linker.nativeLinker().upcallStub(
-                MethodHandles.lookup().findVirtual(
-                    PipeWireRegistry::class.java, "onMetadataProperty",
-                    MethodType.methodType(
-                        Int::class.javaPrimitiveType, MemorySegment::class.java,
-                        Int::class.javaPrimitiveType, MemorySegment::class.java,
-                        MemorySegment::class.java, MemorySegment::class.java,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                ),
-                stubArena,
-            ),
+            PipeWireShapes.METADATA_PROPERTY_EVENT.stub(this, stubArena),
         )
         struct
     }
@@ -1638,14 +1603,7 @@ internal class PipeWireRegistry private constructor(
         struct.set(ValueLayout.JAVA_INT, SpaAbi.MODULE_EVENTS_VERSION, SpaAbi.VERSION_MODULE_EVENTS)
         struct.set(
             ValueLayout.ADDRESS, SpaAbi.MODULE_EVENTS_DESTROY,
-            Linker.nativeLinker().upcallStub(
-                MethodHandles.lookup().findVirtual(
-                    PipeWireRegistry::class.java, "onModuleDestroy",
-                    MethodType.methodType(Void.TYPE, MemorySegment::class.java),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS),
-                stubArena,
-            ),
+            PipeWireShapes.MODULE_DESTROY.stub(this, stubArena),
         )
         struct
     }
@@ -1662,16 +1620,7 @@ internal class PipeWireRegistry private constructor(
         struct.set(ValueLayout.JAVA_INT, SpaAbi.PROFILER_EVENTS_VERSION, SpaAbi.VERSION_PROFILER_EVENTS)
         struct.set(
             ValueLayout.ADDRESS, SpaAbi.PROFILER_EVENTS_PROFILE,
-            Linker.nativeLinker().upcallStub(
-                MethodHandles.lookup().findVirtual(
-                    PipeWireRegistry::class.java, "onProfile",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java, MemorySegment::class.java,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-                stubArena,
-            ),
+            PipeWireShapes.DEVICE_PROFILE.stub(this, stubArena),
         )
         struct
     }
@@ -1701,32 +1650,11 @@ internal class PipeWireRegistry private constructor(
         struct.set(ValueLayout.JAVA_INT, SpaAbi.NODE_EVENTS_VERSION, SpaAbi.VERSION_NODE_EVENTS)
         struct.set(
             addr, SpaAbi.NODE_EVENTS_INFO,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireRegistry::class.java, "onNodeInfo",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java, MemorySegment::class.java,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr, addr),
-                stubArena,
-            ),
+            PipeWireShapes.NODE_INFO.stub(this, stubArena),
         )
         struct.set(
             addr, SpaAbi.NODE_EVENTS_PARAM,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireRegistry::class.java, "onNodeParam",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java,
-                        Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                        Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                        MemorySegment::class.java,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr, i32, i32, i32, i32, addr),
-                stubArena,
-            ),
+            PipeWireShapes.NODE_PARAM.stub(this, stubArena),
         )
         struct
     }
@@ -1743,25 +1671,43 @@ internal class PipeWireRegistry private constructor(
         private val L = ValueLayout.JAVA_LONG
 
         /** `pw_registry_bind(object, id, type, version, user_data_size)`. */
-        private val BIND: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(A, A, I, A, I, L))
+        private val BIND_SHAPE: FunctionDescriptor = FunctionDescriptor.of(A, A, I, A, I, L)
 
         /** `pw_core_get_registry(object, version, user_data_size)`. */
-        private val GET_REGISTRY: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(A, A, I, L))
+        private val GET_REGISTRY_SHAPE: FunctionDescriptor = FunctionDescriptor.of(A, A, I, L)
 
         /** `pw_core_sync(object, id, seq)`. */
-        private val SYNC: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(I, A, I, I))
+        private val SYNC_SHAPE: FunctionDescriptor = FunctionDescriptor.of(I, A, I, I)
 
         /** `pw_core_create_object(object, factory, type, version, props, user_data_size)`. */
-        private val CREATE_OBJECT: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(A, A, A, A, I, A, L))
+        private val CREATE_OBJECT_SHAPE: FunctionDescriptor = FunctionDescriptor.of(A, A, A, A, I, A, L)
 
         /** `pw_node_set_param(object, id, flags, param)`. */
-        private val SET_PARAM: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(I, A, I, I, A))
+        private val SET_PARAM_SHAPE: FunctionDescriptor = FunctionDescriptor.of(I, A, I, I, A)
 
         /** `pw_node_subscribe_params(object, ids, n_ids)`. */
-        private val SUBSCRIBE_PARAMS: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(I, A, A, I))
+        private val SUBSCRIBE_PARAMS_SHAPE: FunctionDescriptor = FunctionDescriptor.of(I, A, A, I)
 
         /** `pw_metadata_set_property(object, subject, key, type, value)`. */
-        private val SET_PROPERTY: MethodHandle = Downcalls.shaped(FunctionDescriptor.of(I, A, I, A, A, A))
+        private val SET_PROPERTY_SHAPE: FunctionDescriptor = FunctionDescriptor.of(I, A, I, A, A, A)
+
+        /**
+         * The lot, which is what the module's declared surface lists: every one
+         * of these is linked from a descriptor at runtime, so an image has only
+         * the shipped metadata to go on.
+         */
+        val PROXY_SHAPES: List<FunctionDescriptor> = listOf(
+            BIND_SHAPE, GET_REGISTRY_SHAPE, SYNC_SHAPE, CREATE_OBJECT_SHAPE,
+            SET_PARAM_SHAPE, SUBSCRIBE_PARAMS_SHAPE, SET_PROPERTY_SHAPE,
+        )
+
+        private val BIND: MethodHandle = Downcalls.shaped(BIND_SHAPE)
+        private val GET_REGISTRY: MethodHandle = Downcalls.shaped(GET_REGISTRY_SHAPE)
+        private val SYNC: MethodHandle = Downcalls.shaped(SYNC_SHAPE)
+        private val CREATE_OBJECT: MethodHandle = Downcalls.shaped(CREATE_OBJECT_SHAPE)
+        private val SET_PARAM: MethodHandle = Downcalls.shaped(SET_PARAM_SHAPE)
+        private val SUBSCRIBE_PARAMS: MethodHandle = Downcalls.shaped(SUBSCRIBE_PARAMS_SHAPE)
+        private val SET_PROPERTY: MethodHandle = Downcalls.shaped(SET_PROPERTY_SHAPE)
 
         /** A graph with more objects than this is one something is wrong with. */
         private const val MAX_DICT_ITEMS = 4_096
@@ -1981,32 +1927,11 @@ internal class PipeWireRegistry private constructor(
         events.set(ValueLayout.JAVA_INT, SpaAbi.CORE_EVENTS_VERSION, SpaAbi.VERSION_CORE_EVENTS)
         events.set(
             addr, SpaAbi.CORE_EVENTS_DONE,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireRegistry::class.java, "onCoreDone",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java,
-                        Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr, i32, i32),
-                stubArena,
-            ),
+            PipeWireShapes.CORE_DONE_EVENT.stub(this, stubArena),
         )
         events.set(
             addr, SpaAbi.CORE_EVENTS_ERROR,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireRegistry::class.java, "onCoreError",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java,
-                        Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                        Int::class.javaPrimitiveType, MemorySegment::class.java,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr, i32, i32, i32, addr),
-                stubArena,
-            ),
+            PipeWireShapes.CORE_ERROR_EVENT.stub(this, stubArena),
         )
         val hook = stubArena.allocate(SpaAbi.HOOK_SIZE, 8)
         hook.fill(0)

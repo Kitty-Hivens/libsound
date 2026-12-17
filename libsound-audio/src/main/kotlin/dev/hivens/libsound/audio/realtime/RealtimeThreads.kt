@@ -177,16 +177,23 @@ internal object RealtimeThreads {
      */
     private fun libc(name: String): MethodHandle? = HANDLES[name]
 
+    /**
+     * The three libc calls and their shapes, declared rather than discovered,
+     * so the module's metadata can be rendered from them without this path
+     * ever running. `gettid` takes nothing and the two limit calls take the
+     * resource and a `struct rlimit`.
+     */
+    internal val DESCRIPTORS: Map<String, FunctionDescriptor> = mapOf(
+        "gettid" to FunctionDescriptor.of(ValueLayout.JAVA_INT),
+        "getrlimit" to FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+        "setrlimit" to FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+    )
+
     private val HANDLES: Map<String, MethodHandle> by lazy {
         val linker = Linker.nativeLinker()
         val lookup = linker.defaultLookup()
-        val descriptors = mapOf(
-            "gettid" to FunctionDescriptor.of(ValueLayout.JAVA_INT),
-            "getrlimit" to FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
-            "setrlimit" to FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
-        )
         buildMap {
-            descriptors.forEach { (name, descriptor) ->
+            DESCRIPTORS.forEach { (name, descriptor) ->
                 lookup.find(name).ifPresent { symbol -> put(name, linker.downcallHandle(symbol, descriptor)) }
             }
         }

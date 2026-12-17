@@ -1,0 +1,19 @@
+# What the JavaSound fallback needs from the JDK, which this library's own
+# code cannot describe: the JDK's audio stack reaches these through JNI and a
+# service file, and only a tracing agent can say which.
+#
+# Recorded with `./gradlew :libsound-audio:nativeAgentTest` on a machine with a
+# sound server, filtered to the entries behind the fallback, and read verbatim
+# by NativeImageMetadataTest. Each is conditioned on JavaSoundBackend, so a
+# consumer who never reaches the fallback pulls none of it into their image.
+#
+# One JSON entry per line, under the section it belongs to.
+
+REFLECTION
+{"type": "com.sun.media.sound.DirectAudioDevice", "jniAccessible": true, "methods": [{"name": "addFormat", "parameterTypes": ["java.util.Vector", "int", "int", "int", "float", "int", "boolean", "boolean"]}], "condition": {"typeReached": "dev.hivens.libsound.audio.javasound.JavaSoundBackend"}}
+{"type": "com.sun.media.sound.DirectAudioDeviceProvider$DirectAudioDeviceInfo", "jniAccessible": true, "methods": [{"name": "<init>", "parameterTypes": ["int", "int", "int", "java.lang.String", "java.lang.String", "java.lang.String", "java.lang.String"]}], "condition": {"typeReached": "dev.hivens.libsound.audio.javasound.JavaSoundBackend"}}
+{"type": "com.sun.media.sound.PortMixerProvider$PortMixerInfo", "jniAccessible": true, "methods": [{"name": "<init>", "parameterTypes": ["int", "java.lang.String", "java.lang.String", "java.lang.String", "java.lang.String"]}], "condition": {"typeReached": "dev.hivens.libsound.audio.javasound.JavaSoundBackend"}}
+{"type": "java.lang.Boolean", "jniAccessible": true, "methods": [{"name": "getBoolean", "parameterTypes": ["java.lang.String"]}], "condition": {"typeReached": "dev.hivens.libsound.audio.javasound.JavaSoundBackend"}}
+
+RESOURCES
+{"glob": "META-INF/services/javax.sound.sampled.spi.MixerProvider", "condition": {"typeReached": "dev.hivens.libsound.audio.javasound.JavaSoundBackend"}}

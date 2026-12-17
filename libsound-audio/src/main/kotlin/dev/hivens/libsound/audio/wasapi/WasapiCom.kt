@@ -233,10 +233,10 @@ internal class WasapiCom private constructor(
          * goes through both, and a descriptor built at the call site is most of
          * what a bound call still allocates: see [Downcalls.bound].
          */
-        private val QUERY_INTERFACE_SHAPE = FunctionDescriptor.of(I32, ADDR, ADDR, ADDR)
-        private val RELEASE_SHAPE = FunctionDescriptor.of(I32, ADDR)
+        private val QUERY_INTERFACE_SHAPE = WasapiShapes.IN_OUT
+        private val RELEASE_SHAPE = WasapiShapes.SELF
 
-        private val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
+        internal val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
             // COM has to be initialised per thread. Multithreaded apartment,
             // because every call here happens on threads we own and none of
             // them pumps a Windows message loop.
@@ -247,6 +247,21 @@ internal class WasapiCom private constructor(
             Triple("CoCreateInstance", I32, listOf(ADDR, ADDR, I32, ADDR, ADDR)),
             Triple("CoTaskMemFree", null, listOf(ADDR)),
         )
+
+        /**
+         * The shape of each symbol above, read by the module's declared surface
+         * so the shipped metadata carries these calls whatever machine rendered
+         * it.
+         */
+        val DOWNCALL_DESCRIPTORS: List<FunctionDescriptor> =
+            LOAD_SET.map { (_, ret, args) -> descriptorOf(ret, args) }
+
+        private fun descriptorOf(ret: MemoryLayout?, args: List<MemoryLayout>): FunctionDescriptor =
+            if (ret == null) {
+                FunctionDescriptor.ofVoid(*args.toTypedArray())
+            } else {
+                FunctionDescriptor.of(ret, *args.toTypedArray())
+            }
 
         /**
          * Load `ole32` and bind the entry points.
@@ -269,11 +284,7 @@ internal class WasapiCom private constructor(
                     arena.close()
                     return null
                 }
-                val descriptor = if (ret == null) {
-                    FunctionDescriptor.ofVoid(*args.toTypedArray())
-                } else {
-                    FunctionDescriptor.of(ret, *args.toTypedArray())
-                }
+                val descriptor = descriptorOf(ret, args)
                 handles[name] = linker.downcallHandle(symbol, descriptor)
             }
             return WasapiCom(arena, handles)

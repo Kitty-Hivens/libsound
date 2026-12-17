@@ -92,21 +92,7 @@ internal class PulseMeter private constructor(
     }
 
     private fun installStub() {
-        readStub = Linker.nativeLinker().upcallStub(
-            MethodHandles.lookup().findVirtual(
-                PulseMeter::class.java, "onRead",
-                MethodType.methodType(
-                    Void.TYPE, MemorySegment::class.java,
-                    Long::class.javaPrimitiveType, MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS),
-            lib.arena,
-        )
-        pulse.locked {
-            lib.handle("pa_stream_set_read_callback")
-                .invokeExact(stream, readStub, MemorySegment.NULL) as Unit
-        }
+        readStub = PulseShapes.METER_READ.stub(this, lib.arena)
     }
 
     internal companion object {

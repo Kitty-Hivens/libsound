@@ -1335,66 +1335,15 @@ internal class PulseMixer private constructor(
     }
 
     private fun installStubs() {
-        val linker = Linker.nativeLinker()
-        val lookup = MethodHandles.lookup()
-        val addr = ValueLayout.ADDRESS
-        val i32 = ValueLayout.JAVA_INT
-        val infoType = MethodType.methodType(
-            Void.TYPE, MemorySegment::class.java, MemorySegment::class.java,
-            Int::class.javaPrimitiveType, MemorySegment::class.java,
-        )
-        sinkInputStub = linker.upcallStub(
-            lookup.findVirtual(PulseMixer::class.java, "onSinkInput", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr), lib.arena,
-        )
-        sourceOutputStub = linker.upcallStub(
-            lookup.findVirtual(PulseMixer::class.java, "onSourceOutput", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr), lib.arena,
-        )
-        sinkStub = linker.upcallStub(
-            lookup.findVirtual(PulseMixer::class.java, "onSink", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr), lib.arena,
-        )
-        sourceStub = linker.upcallStub(
-            lookup.findVirtual(PulseMixer::class.java, "onSource", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr), lib.arena,
-        )
-        cardStub = linker.upcallStub(
-            lookup.findVirtual(PulseMixer::class.java, "onCard", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr), lib.arena,
-        )
-        val intPairType = MethodType.methodType(
-            Void.TYPE, MemorySegment::class.java, Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType, MemorySegment::class.java,
-        )
-        subscribeStub = linker.upcallStub(
-            lookup.findVirtual(PulseMixer::class.java, "onSubscribe", intPairType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, i32, i32, addr), lib.arena,
-        )
-        monitorStub = linker.upcallStub(
-            lookup.findVirtual(PulseMixer::class.java, "onMonitorSink", infoType).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, addr, i32, addr), lib.arena,
-        )
-        moduleIndexStub = linker.upcallStub(
-            lookup.findVirtual(
-                PulseMixer::class.java, "onModuleIndex",
-                MethodType.methodType(
-                    Void.TYPE, MemorySegment::class.java, Int::class.javaPrimitiveType,
-                    MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, i32, addr), lib.arena,
-        )
-        successStub = linker.upcallStub(
-            lookup.findVirtual(
-                PulseMixer::class.java, "onControlSuccess",
-                MethodType.methodType(
-                    Void.TYPE, MemorySegment::class.java, Int::class.javaPrimitiveType,
-                    MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.ofVoid(addr, i32, addr), lib.arena,
-        )
+        sinkInputStub = PulseShapes.MIXER_SINK_INPUT.stub(this, lib.arena)
+        sourceOutputStub = PulseShapes.MIXER_SOURCE_OUTPUT.stub(this, lib.arena)
+        sinkStub = PulseShapes.MIXER_SINK.stub(this, lib.arena)
+        sourceStub = PulseShapes.MIXER_SOURCE.stub(this, lib.arena)
+        cardStub = PulseShapes.MIXER_CARD.stub(this, lib.arena)
+        subscribeStub = PulseShapes.MIXER_SUBSCRIBE.stub(this, lib.arena)
+        monitorStub = PulseShapes.MIXER_MONITOR_SINK.stub(this, lib.arena)
+        moduleIndexStub = PulseShapes.MIXER_MODULE_INDEX.stub(this, lib.arena)
+        successStub = PulseShapes.MIXER_CONTROL_SUCCESS.stub(this, lib.arena)
     }
 
     private fun subscribe() {

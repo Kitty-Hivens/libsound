@@ -138,24 +138,7 @@ internal class CoreAudioSink(
      */
     private val stubArena: Arena = Arena.ofShared()
 
-    private val renderStub: MemorySegment by lazy {
-        Linker.nativeLinker().upcallStub(
-            MethodHandles.lookup().findVirtual(
-                CoreAudioSink::class.java, "onRender",
-                MethodType.methodType(
-                    Int::class.javaPrimitiveType,
-                    MemorySegment::class.java, MemorySegment::class.java, MemorySegment::class.java,
-                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, MemorySegment::class.java,
-                ),
-            ).bindTo(this),
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT,
-                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-            ),
-            stubArena,
-        )
-    }
+    private val renderStub: MemorySegment by lazy { CoreAudioShapes.RENDER_CALLBACK.stub(this, stubArena) }
 
     override val format: AudioFormat? get() = openFormat
 
