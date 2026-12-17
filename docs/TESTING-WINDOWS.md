@@ -101,6 +101,38 @@ machine. `tools/wasapi-oracle.c` prints the vtable slots of
 `IAudioCaptureClient` and its interface identifier, and wine gives those
 correctly because matching the ABI is what wine is for.
 
+## 5. The GraalVM metadata for WASAPI and SMTC
+
+Each jar carries the reachability metadata a consumer's native image needs, and
+every downcall in this library is linked from a descriptor built at runtime, so
+nothing in it can be inferred by an image's static analysis: a shape the metadata
+is missing aborts the call that needs it in a consumer's binary while working on
+the JVM. The Linux shapes are recorded and checked on every push. The Windows
+ones cannot be: `native-image` needs MSVC, which the wine row has not got, and
+WASAPI needs an endpoint, which no hosted runner has.
+
+So this machine is what records them. It needs
+[GraalVM](https://www.graalvm.org/downloads/) for JDK 25 rather than an ordinary
+JDK, because the tracing agent ships with that and with nothing else:
+
+```
+set GRAALVM_HOME=C:\path\to\graalvm
+gradlew.bat :libsound-audio:nativeAgentRun :libsound-session:nativeAgentRun
+gradlew.bat :libsound-audio:nativeAgentTest :libsound-session:nativeAgentTest
+```
+
+The check programs play silence and write only this process's own mixer row, and
+the suites are the ones the other pages already describe.
+
+What to send back is every `reachability-metadata.json` written under
+`build/native-agent/`. Those files are the input to
+`tools/native-metadata/merge.py`, which is what puts the shapes into the jars.
+
+The image half needs the same machine and the Visual Studio build tools, and is
+worth having once the metadata is in: `gradlew.bat :libsound-audio:nativeCheck`
+builds the check program as an image and runs it, which is where a missing shape
+becomes a failure instead of a surprise.
+
 ## What to send back
 
 Whole terminal output rather than a summary, including anything that looks like

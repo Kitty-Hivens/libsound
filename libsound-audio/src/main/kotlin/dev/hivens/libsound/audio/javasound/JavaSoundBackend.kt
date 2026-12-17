@@ -130,6 +130,7 @@ internal class JavaSoundBackend private constructor(
          * once and the consumer treats as silence.
          */
         fun createOrNull(bufferNanos: Long? = null): AudioBackend? {
+            ensureJavaHome()
             val probe = JavaAudioFormat(48_000f, 16, 2, true, false)
             val supported = runCatching {
                 AudioSystem.isLineSupported(DataLine.Info(SourceDataLine::class.java, probe))
@@ -139,6 +140,33 @@ internal class JavaSoundBackend private constructor(
                 return null
             }
             return JavaSoundBackend(bufferNanos)
+        }
+
+        /**
+         * Give the JDK's audio code a `java.home`, because without one it
+         * raises an Error rather than opening a line.
+         *
+         * It reads `conf/sound.properties` from there to find out which mixer
+         * provider is the default, and the lookup starts with
+         * `System.getProperty("java.home")` and throws when that is null. On
+         * any JVM it is never null. In a GraalVM native image there is no JDK
+         * to point at and the property is unset, so the fallback failed at the
+         * first open with a message about java.home, on the one backend that
+         * exists to be the thing that always works. Measured in an image of the
+         * native check: every other call on the fallback succeeded and `open`
+         * threw.
+         *
+         * Set only when nobody else has, so a consumer or a launcher that names
+         * a real JDK keeps it, and set to empty rather than to an invented path:
+         * what the JDK does with it is look for a file that is not there and
+         * carry on with its defaults, which is the behaviour wanted, and a
+         * plausible-looking path would be a lie to anything else that reads the
+         * property.
+         */
+        private fun ensureJavaHome() {
+            if (System.getProperty("java.home") != null) return
+            System.setProperty("java.home", "")
+            log.info("java.home was unset, which is a native image: set to empty so JavaSound can open a line")
         }
     }
 }

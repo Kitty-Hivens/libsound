@@ -1,0 +1,55 @@
+name: Native metadata
+
+# The GraalVM reachability metadata for the platform whose calls no Linux runner
+# makes.
+#
+# It records rather than checks, and the difference is what the platform allows:
+# a check needs metadata in the jar, and the only machine that can produce the
+# CoreAudio and now-playing shapes is a macOS one. So this runs the check
+# programs and the suites on the JVM under the tracing agent and uploads what
+# they recorded, which is what tools/native-metadata/merge.py takes as its
+# --agent argument. docs/TESTING.md says what to do with the artifact.
+#
+# Not part of CI, and for two reasons. A recording is wanted when the surface
+# changes rather than on every push, and a macOS runner costs ten times what a
+# Linux one does. The third reason arrived by itself: CI already asks for two
+# macOS runners, a third was not always granted, and the row that starved was
+# the one that tests the CoreAudio backend for real.
+on:
+  workflow_dispatch:
+  schedule:
+    # Monthly. A JDK update changes the entries the agent records for the
+    # platform's own frameworks, and nothing else here moves that often.
+    - cron: '0 4 1 * *'
+
+env:
+  GRAALVM_VERSION: '25'
+  GRAALVM_DISTRIBUTION: 'graalvm-community'
+
+jobs:
+  macos:
+    name: GraalVM metadata (macOS, recorded not checked)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: ${{ env.GRAALVM_VERSION }}
+          distribution: ${{ env.GRAALVM_DISTRIBUTION }}
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Record what the check programs and the suites touch
+        env:
+          LIBSOUND_REQUIRE: coreaudio,nowplaying
+        run: |
+          ./gradlew --no-daemon --stacktrace \
+            :libsound-audio:nativeAgentRun :libsound-audio:nativeAgentTest \
+            :libsound-session:nativeAgentRun :libsound-session:nativeAgentTest
+
+      - name: Upload the recording
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-agent-macos
+          path: '*/build/native-agent/**/reachability-metadata.json'
+          retention-days: 30
