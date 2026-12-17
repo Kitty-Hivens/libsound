@@ -7,6 +7,7 @@ import dev.hivens.libsound.PlaybackState
 import dev.hivens.libsound.SessionCommand
 import dev.hivens.libsound.SessionConfig
 import dev.hivens.libsound.SessionState
+import dev.hivens.libsound.session.UpcallTarget
 import dev.hivens.libsound.session.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -210,7 +211,7 @@ internal class SmtcSession private constructor(
             }
             // Nothing reaches the screen until this runs. The setters above only
             // stage it.
-            rt.method(updater, SmtcAbi.UPDATER_UPDATE, FunctionDescriptor.of(I32, ADDR))
+            rt.method(updater, SmtcAbi.UPDATER_UPDATE, SmtcAbi.HRESULT_OF_ONE)
                 .invokeExact(updater) as Int
         } finally {
             rt.release(updater)
@@ -240,7 +241,7 @@ internal class SmtcSession private constructor(
             invoke(timeline, SmtcAbi.TIMELINE_PUT_POSITION, ValueLayout.JAVA_LONG, positionMicros * TICKS_PER_MICRO)
             rt.method(
                 controls2, SmtcAbi.CONTROLS2_UPDATE_TIMELINE_PROPERTIES,
-                FunctionDescriptor.of(I32, ADDR, ADDR),
+                SmtcAbi.HRESULT_OF_TWO,
             ).invokeExact(controls2, timeline) as Int
         } finally {
             rt.release(timeline)
@@ -257,7 +258,7 @@ internal class SmtcSession private constructor(
                 val out = call.allocate(ADDR)
                 val hr = rt.method(
                     factory, SmtcAbi.ACTIVATION_FACTORY_ACTIVATE_INSTANCE,
-                    FunctionDescriptor.of(I32, ADDR, ADDR),
+                    SmtcAbi.HRESULT_OF_TWO,
                 ).invokeExact(factory, out) as Int
                 if (hr != WinRt.S_OK) return null
                 val instance = out.get(ADDR, 0)
@@ -307,7 +308,7 @@ internal class SmtcSession private constructor(
         val button = runCatching {
             Arena.ofConfined().use { call ->
                 val out = call.allocate(I32)
-                val hr = rt.method(args, SmtcAbi.BUTTON_ARGS_GET_BUTTON, FunctionDescriptor.of(I32, ADDR, ADDR))
+                val hr = rt.method(args, SmtcAbi.BUTTON_ARGS_GET_BUTTON, SmtcAbi.HRESULT_OF_TWO)
                     .invokeExact(args, out) as Int
                 if (hr == WinRt.S_OK) out.get(I32, 0) else null
             }
@@ -343,36 +344,8 @@ internal class SmtcSession private constructor(
         val lookup = MethodHandles.lookup()
         val arena = rt.arena
 
-        fun stub(name: String, type: MethodType, descriptor: FunctionDescriptor): MemorySegment =
-            linker.upcallStub(lookup.findVirtual(SmtcSession::class.java, name, type).bindTo(this), descriptor, arena)
-
         val slots = arrayOfNulls<MemorySegment>(SmtcAbi.HANDLER_VTABLE_SLOTS)
-        slots[SmtcAbi.QUERY_INTERFACE] = stub(
-            "onQueryInterface",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java,
-                MemorySegment::class.java, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(I32, ADDR, ADDR, ADDR),
-        )
-        slots[SmtcAbi.ADD_REF] = stub(
-            "onAddRef",
-            MethodType.methodType(Int::class.javaPrimitiveType, MemorySegment::class.java),
-            FunctionDescriptor.of(I32, ADDR),
-        )
-        slots[SmtcAbi.RELEASE] = stub(
-            "onRelease",
-            MethodType.methodType(Int::class.javaPrimitiveType, MemorySegment::class.java),
-            FunctionDescriptor.of(I32, ADDR),
-        )
-        slots[SmtcAbi.HANDLER_INVOKE] = stub(
-            "onButtonPressed",
-            MethodType.methodType(
-                Int::class.javaPrimitiveType, MemorySegment::class.java,
-                MemorySegment::class.java, MemorySegment::class.java,
-            ),
-            FunctionDescriptor.of(I32, ADDR, ADDR, ADDR),
-        )
+        UPCALL_SLOTS.forEach { (slot, target) -> slots[slot] = target.stub(this, arena) }
 
         // Every slot filled: a short vtable means the runtime calls through
         // whatever memory happens to follow it.
@@ -388,7 +361,7 @@ internal class SmtcSession private constructor(
             val token = call.allocate(ValueLayout.JAVA_LONG)
             val hr = rt.method(
                 controls, SmtcAbi.CONTROLS_ADD_BUTTON_PRESSED,
-                FunctionDescriptor.of(I32, ADDR, ADDR, ADDR),
+                SmtcAbi.HRESULT_OF_THREE,
             ).invokeExact(controls, instance, token) as Int
             if (hr != WinRt.S_OK) {
                 log.info("media keys unavailable: 0x{}", Integer.toHexString(hr))
@@ -404,7 +377,7 @@ internal class SmtcSession private constructor(
         handlerObject = MemorySegment.NULL
         rt.method(
             controls, SmtcAbi.CONTROLS_REMOVE_BUTTON_PRESSED,
-            FunctionDescriptor.of(I32, ADDR, ValueLayout.JAVA_LONG),
+            SmtcAbi.HRESULT_OF_LONG,
         ).invokeExact(controls, handlerToken) as Int
     }
 
@@ -415,7 +388,14 @@ internal class SmtcSession private constructor(
     }
 
     private fun invoke(iface: MemorySegment, slot: Int, layout: ValueLayout, value: Any) {
-        val handle = rt.method(iface, slot, FunctionDescriptor.of(I32, ADDR, layout))
+        // Named rather than built here, so the shape is one of the module's
+        // declared set and reaches the shipped metadata.
+        val shape = when (layout) {
+            ValueLayout.JAVA_INT -> SmtcAbi.HRESULT_OF_INT
+            ValueLayout.JAVA_LONG -> SmtcAbi.HRESULT_OF_LONG
+            else -> error("no declared shape for a setter taking $layout")
+        }
+        val handle = rt.method(iface, slot, shape)
         when (value) {
             is Int -> handle.invokeExact(iface, value) as Int
             is Long -> handle.invokeExact(iface, value) as Int
@@ -425,18 +405,38 @@ internal class SmtcSession private constructor(
 
     private fun putString(arena: Arena, iface: MemorySegment, slot: Int, text: String) {
         rt.withHString(arena, text) { string ->
-            rt.method(iface, slot, FunctionDescriptor.of(I32, ADDR, ADDR)).invokeExact(iface, string) as Int
+            rt.method(iface, slot, SmtcAbi.HRESULT_OF_TWO).invokeExact(iface, string) as Int
         }
     }
 
     private fun query(iface: MemorySegment, slot: Int): MemorySegment? = Arena.ofConfined().use { call ->
         val out = call.allocate(ADDR)
-        val hr = rt.method(iface, slot, FunctionDescriptor.of(I32, ADDR, ADDR)).invokeExact(iface, out) as Int
+        val hr = rt.method(iface, slot, SmtcAbi.HRESULT_OF_TWO).invokeExact(iface, out) as Int
         if (hr != WinRt.S_OK) null else out.get(ADDR, 0).takeIf { it.address() != 0L }
     }
 
     internal companion object {
         private val log = LoggerFactory.getLogger("libsound.Session")
+
+        /**
+         * The event handler this backend implements, slot by slot.
+         *
+         * A vtable the runtime calls into, so every slot is a pointer to one of
+         * our own methods and each is resolved reflectively in a native image.
+         * Declared here rather than at the call site so `ForeignSurface` can
+         * list them from a machine that will never run them.
+         */
+        private val UPCALL_SLOTS: List<Pair<Int, UpcallTarget>> = listOf(
+            SmtcAbi.QUERY_INTERFACE to
+                UpcallTarget(SmtcSession::class.java, "onQueryInterface", SmtcAbi.HRESULT_OF_THREE),
+            SmtcAbi.ADD_REF to UpcallTarget(SmtcSession::class.java, "onAddRef", SmtcAbi.HRESULT_OF_ONE),
+            SmtcAbi.RELEASE to UpcallTarget(SmtcSession::class.java, "onRelease", SmtcAbi.HRESULT_OF_ONE),
+            SmtcAbi.HANDLER_INVOKE to
+                UpcallTarget(SmtcSession::class.java, "onButtonPressed", SmtcAbi.HRESULT_OF_THREE),
+        )
+
+        /** What the module's declared surface lists. */
+        val UPCALL_TARGETS: List<UpcallTarget> = UPCALL_SLOTS.map { (_, target) -> target }
 
         private val ADDR = ValueLayout.ADDRESS
         private val I32 = ValueLayout.JAVA_INT
@@ -474,7 +474,7 @@ internal class SmtcSession private constructor(
                         val out = call.allocate(ADDR)
                         val hr = rt.method(
                             interop, SmtcAbi.INTEROP_GET_FOR_WINDOW,
-                            FunctionDescriptor.of(I32, ADDR, ADDR, ADDR, ADDR),
+                            SmtcAbi.HRESULT_OF_FOUR,
                         ).invokeExact(interop, window, WinRt.guid(call, SmtcAbi.IID_CONTROLS), out) as Int
                         if (hr != WinRt.S_OK) {
                             throw IllegalStateException("GetForWindow: 0x" + Integer.toHexString(hr))

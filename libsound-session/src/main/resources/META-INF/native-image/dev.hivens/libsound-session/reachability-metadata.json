@@ -1,26 +1,34 @@
 {
+  "reflection": [
+    {"type": "dev.hivens.libsound.session.macos.MpNowPlayingSession", "methods": [{"name": "onNext", "parameterTypes": ["java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment"]}, {"name": "onPause", "parameterTypes": ["java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment"]}, {"name": "onPlay", "parameterTypes": ["java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment"]}, {"name": "onPrevious", "parameterTypes": ["java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment"]}, {"name": "onStop", "parameterTypes": ["java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment"]}]},
+    {"type": "dev.hivens.libsound.session.smtc.SmtcSession", "methods": [{"name": "onAddRef", "parameterTypes": ["java.lang.foreign.MemorySegment"]}, {"name": "onButtonPressed", "parameterTypes": ["java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment"]}, {"name": "onQueryInterface", "parameterTypes": ["java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment", "java.lang.foreign.MemorySegment"]}, {"name": "onRelease", "parameterTypes": ["java.lang.foreign.MemorySegment"]}]}
+  ],
   "foreign": {
     "downcalls": [
-      {"returnType": "jint", "parameterTypes": ["jint", "jint"]},
-      {"returnType": "jlong", "parameterTypes": ["jint", "void*", "jlong"]},
-      {"returnType": "void*", "parameterTypes": ["jint", "void*"]},
+      {"returnType": "jbyte", "parameterTypes": ["void*", "void*", "void*"]},
       {"returnType": "jint", "parameterTypes": ["jint"]},
-      {"returnType": "jint", "parameterTypes": ["void*", "jint", "void*", "void*"]},
       {"returnType": "jint", "parameterTypes": ["void*", "jint", "void*"]},
       {"returnType": "jint", "parameterTypes": ["void*", "jint"]},
-      {"returnType": "void", "parameterTypes": ["void*", "jint"]},
-      {"returnType": "jint", "parameterTypes": ["void*", "jlong", "jint"]},
-      {"returnType": "jint", "parameterTypes": ["void*", "void*", "jint", "void*"]},
-      {"returnType": "void*", "parameterTypes": ["void*", "void*", "jint", "void*"]},
-      {"returnType": "void*", "parameterTypes": ["void*", "void*", "void*", "void*"]},
+      {"returnType": "jint", "parameterTypes": ["void*", "jlong"]},
+      {"returnType": "jint", "parameterTypes": ["void*", "void*", "void*", "void*"]},
       {"returnType": "jint", "parameterTypes": ["void*", "void*", "void*"]},
-      {"returnType": "void", "parameterTypes": ["void*", "void*", "void*"]},
-      {"returnType": "void*", "parameterTypes": ["void*", "void*", "void*"]},
       {"returnType": "jint", "parameterTypes": ["void*", "void*"]},
-      {"returnType": "void", "parameterTypes": ["void*", "void*"]},
       {"returnType": "jint", "parameterTypes": ["void*"]},
-      {"returnType": "void", "parameterTypes": ["void*"]},
+      {"returnType": "jshort", "parameterTypes": ["void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "void*", "jlong"]},
+      {"returnType": "void", "parameterTypes": ["void*", "void*", "void*", "void*"]},
+      {"returnType": "void", "parameterTypes": ["void*", "void*", "void*"]},
+      {"returnType": "void", "parameterTypes": []},
+      {"returnType": "void*", "parameterTypes": ["jint", "void*", "void*", "jint", "jint", "jint", "jint", "jint", "void*", "void*", "void*", "void*"]},
+      {"returnType": "void*", "parameterTypes": ["void*", "void*", "jdouble"]},
+      {"returnType": "void*", "parameterTypes": ["void*", "void*", "void*"]},
+      {"returnType": "void*", "parameterTypes": ["void*", "void*"]},
       {"returnType": "void*", "parameterTypes": ["void*"]}
+    ],
+    "upcalls": [
+      {"returnType": "jint", "parameterTypes": ["void*", "void*", "void*"]},
+      {"returnType": "jint", "parameterTypes": ["void*"]},
+      {"returnType": "jlong", "parameterTypes": ["void*", "void*"]}
     ]
   }
 }

@@ -1,5 +1,8 @@
 package dev.hivens.libsound.session.smtc
 
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.ValueLayout
+
 /**
  * Slots, identifiers and constants for the SMTC subset this backend binds.
  *
@@ -85,6 +88,45 @@ internal object SmtcAbi {
 
     /** Four, and a vtable shorter means the runtime calls past the end of it. */
     const val HANDLER_VTABLE_SLOTS = 4
+
+    // -- the shapes a vtable call is linked at ---------------------------------
+
+    /**
+     * Every shape this backend calls a COM method at, named once.
+     *
+     * A vtable slot is an address read at runtime, so each call links a handle
+     * from one of these rather than from anything an image's analysis can see.
+     * Declared here so `ForeignSurface` can list them without a Windows machine
+     * and the shipped metadata carries them wherever it was rendered.
+     *
+     * Every one answers `HRESULT`, which is why they are named for their
+     * arguments alone.
+     */
+    val HRESULT_OF_ONE: FunctionDescriptor = FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
+
+    val HRESULT_OF_TWO: FunctionDescriptor =
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+
+    val HRESULT_OF_THREE: FunctionDescriptor = FunctionDescriptor.of(
+        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+    )
+
+    val HRESULT_OF_FOUR: FunctionDescriptor = FunctionDescriptor.of(
+        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+    )
+
+    /** A setter taking an enum or a count. */
+    val HRESULT_OF_INT: FunctionDescriptor =
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
+
+    /** A setter taking a token or a duration. */
+    val HRESULT_OF_LONG: FunctionDescriptor =
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
+
+    /** The lot, for the module's declared surface. */
+    val CALL_SHAPES: List<FunctionDescriptor> = listOf(
+        HRESULT_OF_ONE, HRESULT_OF_TWO, HRESULT_OF_THREE, HRESULT_OF_FOUR, HRESULT_OF_INT, HRESULT_OF_LONG,
+    )
 
     // -- enums -----------------------------------------------------------------
 

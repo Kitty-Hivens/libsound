@@ -164,7 +164,7 @@ internal class Objc private constructor(
          * `objc_msgSend` appears several times because its ABI is the ABI of
          * whatever method is being sent, so there is one entry per shape this backend uses.
          */
-        private val LOAD_SET: List<Triple<String, String, FunctionDescriptor>> = listOf(
+        internal val LOAD_SET: List<Triple<String, String, FunctionDescriptor>> = listOf(
             Triple("objc_getClass", "objc_getClass", FunctionDescriptor.of(ADDR, ADDR)),
             Triple("sel_registerName", "sel_registerName", FunctionDescriptor.of(ADDR, ADDR)),
 
@@ -179,6 +179,13 @@ internal class Objc private constructor(
             // read as a byte and compared rather than mapped to a Java boolean.
             Triple("msgSend_bool_sel", "objc_msgSend", FunctionDescriptor.of(I8, ADDR, ADDR, ADDR)),
         )
+
+        /**
+         * The shape of each call above, which is what a native image registers.
+         * Read by `ForeignSurface` on any platform, so the shipped metadata
+         * carries the macOS calls whatever machine rendered it.
+         */
+        internal val DOWNCALL_DESCRIPTORS: List<FunctionDescriptor> = LOAD_SET.map { (_, _, descriptor) -> descriptor }
 
         private val FRAMEWORKS = listOf(
             "/usr/lib/libobjc.A.dylib",

@@ -7,6 +7,7 @@ import dev.hivens.libsound.PlaybackState
 import dev.hivens.libsound.SessionCommand
 import dev.hivens.libsound.SessionConfig
 import dev.hivens.libsound.SessionState
+import dev.hivens.libsound.session.UpcallTarget
 import dev.hivens.libsound.session.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -254,41 +255,54 @@ internal class MpNowPlayingSession private constructor(
     }
 
     private fun installHandlers() {
-        val linker = Linker.nativeLinker()
-        val lookup = MethodHandles.lookup()
-        val type = MethodType.methodType(
-            Long::class.javaPrimitiveType, MemorySegment::class.java, MemorySegment::class.java,
-        )
-        val descriptor = FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
-
-        fun attach(commandSelector: String, method: String) {
+        fun attach(commandSelector: String, target: UpcallTarget) {
             val command = objc.send(commands, commandSelector)
             if (command.address() == 0L) {
                 log.debug("no {} on this system", commandSelector)
                 return
             }
-            val stub = linker.upcallStub(
-                lookup.findVirtual(MpNowPlayingSession::class.java, method, type).bindTo(this),
-                descriptor, objc.arena,
-            )
+            val stub = target.stub(this, objc.arena)
             // The token the framework hands back is the only way to take the
             // handler off again, and taking it off is what [detachHandlers]
             // needs before this session's arena goes.
-            val target = objc.send(command, MediaPlayerAbi.SEL_ADD_TARGET_WITH_HANDLER, objc.globalBlock(stub))
-            if (target.address() != 0L) attached.add(command to target)
+            val token = objc.send(command, MediaPlayerAbi.SEL_ADD_TARGET_WITH_HANDLER, objc.globalBlock(stub))
+            if (token.address() != 0L) attached.add(command to token)
         }
 
-        attach(MediaPlayerAbi.SEL_PLAY_COMMAND, "onPlay")
-        attach(MediaPlayerAbi.SEL_PAUSE_COMMAND, "onPause")
-        attach(MediaPlayerAbi.SEL_STOP_COMMAND, "onStop")
-        attach(MediaPlayerAbi.SEL_NEXT_COMMAND, "onNext")
-        attach(MediaPlayerAbi.SEL_PREVIOUS_COMMAND, "onPrevious")
+        COMMAND_HANDLERS.forEach { (selector, target) -> attach(selector, target) }
     }
 
     internal companion object {
         private val log = LoggerFactory.getLogger("libsound.Session")
 
         private const val MICROS_PER_SECOND = 1_000_000.0
+
+        /**
+         * The shape of a remote command handler block: it takes the block and
+         * the event and answers a status.
+         */
+        private val HANDLER_SHAPE: FunctionDescriptor =
+            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+
+        /**
+         * Each command the command centre offers and the method that answers
+         * it. Declared here rather than at the call site so `ForeignSurface`
+         * can list them from a machine that will never run them, which is every
+         * machine but a Mac.
+         */
+        private val COMMAND_HANDLERS: List<Pair<String, UpcallTarget>> = listOf(
+            MediaPlayerAbi.SEL_PLAY_COMMAND to target("onPlay"),
+            MediaPlayerAbi.SEL_PAUSE_COMMAND to target("onPause"),
+            MediaPlayerAbi.SEL_STOP_COMMAND to target("onStop"),
+            MediaPlayerAbi.SEL_NEXT_COMMAND to target("onNext"),
+            MediaPlayerAbi.SEL_PREVIOUS_COMMAND to target("onPrevious"),
+        )
+
+        private fun target(method: String): UpcallTarget =
+            UpcallTarget(MpNowPlayingSession::class.java, method, HANDLER_SHAPE)
+
+        /** What the module's declared surface lists. */
+        val UPCALL_TARGETS: List<UpcallTarget> = COMMAND_HANDLERS.map { (_, target) -> target }
 
         /**
          * Open a session, or null where macOS will not give one.
