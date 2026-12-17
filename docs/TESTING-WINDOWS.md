@@ -101,37 +101,44 @@ machine. `tools/wasapi-oracle.c` prints the vtable slots of
 `IAudioCaptureClient` and its interface identifier, and wine gives those
 correctly because matching the ABI is what wine is for.
 
-## 5. The GraalVM metadata for WASAPI and SMTC
+## 5. A GraalVM native image, and what the JDK needs on Windows
 
 Each jar carries the reachability metadata a consumer's native image needs, and
-every downcall in this library is linked from a descriptor built at runtime, so
-nothing in it can be inferred by an image's static analysis: a shape the metadata
-is missing aborts the call that needs it in a consumer's binary while working on
-the JVM. The Linux shapes are recorded and checked on every push. The Windows
-ones cannot be: `native-image` needs MSVC, which the wine row has not got, and
-WASAPI needs an endpoint, which no hosted runner has.
+the Windows shapes are already in it: the backends declare what they bind, and a
+test renders the file from those declarations, so no Windows machine was needed
+to write them down. What no machine here can do is build an image and run it.
+`native-image` needs the Visual Studio build tools, and WASAPI needs an audio
+endpoint, which no hosted runner has.
 
-So this machine is what records them. It needs
-[GraalVM](https://www.graalvm.org/downloads/) for JDK 25 rather than an ordinary
-JDK, because the tracing agent ships with that and with nothing else:
+So this is the half that needs you, and it is the half that matters: an image is
+the only place a missing shape shows up, because on the JVM every one of them
+links. With [GraalVM](https://www.graalvm.org/downloads/) for JDK 25 and the
+build tools installed:
 
 ```
 set GRAALVM_HOME=C:\path\to\graalvm
-gradlew.bat :libsound-audio:nativeAgentRun :libsound-session:nativeAgentRun
+gradlew.bat :libsound-audio:nativeCheck
+gradlew.bat :libsound-session:nativeCheck
+```
+
+Each builds a check program as a native image and runs it. The programs play
+silence, write only this process's own mixer row, and print a pass or a failure
+per line, the way the smoke check above does.
+
+A failure that names a leaf type, something like "Cannot perform upcall with
+leaf type", is the finding this is for: it means the jar is missing an entry
+that only a Windows run reveals. Send the whole transcript.
+
+Worth one more run with the tracing agent, which records what the JDK itself
+reaches on this platform:
+
+```
 gradlew.bat :libsound-audio:nativeAgentTest :libsound-session:nativeAgentTest
 ```
 
-The check programs play silence and write only this process's own mixer row, and
-the suites are the ones the other pages already describe.
-
-What to send back is every `reachability-metadata.json` written under
-`build/native-agent/`. Those files are the input to
-`tools/native-metadata/merge.py`, which is what puts the shapes into the jars.
-
-The image half needs the same machine and the Visual Studio build tools, and is
-worth having once the metadata is in: `gradlew.bat :libsound-audio:nativeCheck`
-builds the check program as an image and runs it, which is where a missing shape
-becomes a failure instead of a surprise.
+and then every `reachability-metadata.json` under `build/native-agent/`. Those
+say what the JDK's own audio and WinRT code needs, which the library's
+declarations cannot describe.
 
 ## What to send back
 

@@ -8,31 +8,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 - GraalVM native-image metadata in the jars, under
   `META-INF/native-image/dev.hivens/<artifact>/reachability-metadata.json`:
-  every downcall shape the Linux backends and the bus use, the upcalls whose
-  targets live in that jar, and the JDK entries the JavaSound fallback needs,
-  the last behind a condition so a consumer that never reaches the fallback
-  never pulls the JDK's audio stack into its image.
+  every downcall shape each module links, every method it hands the platform a
+  pointer to, and the JDK entries the JavaSound fallback needs, the last behind
+  a condition so a consumer that never reaches the fallback never pulls the
+  JDK's audio stack into its image. `native-image.properties` beside each,
+  enabling `SharedArenaSupport`, because `close()` here releases shared arenas.
 
-  It is not optional for this library. Every downcall here is linked from a
+  It is not optional for this library. Every downcall is linked from a
   descriptor built at runtime, which is what makes one handle serve every
-  function of a shape, so an image's static analysis can infer none of them: a
-  shape the metadata is missing aborts the call that needs it in a consumer's
-  binary, on a path that works on the JVM.
+  function of a shape, and every callback is found by name, so an image's
+  analysis can infer none of it: a shape or a method the file is missing aborts
+  the call that needs it in a consumer's binary, on a path that works on the
+  JVM.
 
-  Recorded by the tracing agent off check programs that exercise the published
-  surface, and off the suites, which is where the breadth comes from. The
-  programs are then built as images and run, because on the JVM every shape
-  links and an image is the only place a gap appears. CI does both on Linux on
-  every push: the native PipeWire path, libpulse, both mixers, the fallback,
-  MPRIS and the bus. macOS is recorded by a workflow of its own, on demand and
-  monthly, and not yet checked; Windows has neither half yet; so those jars carry
-  the Linux calls alone.
+  The files are rendered from the code rather than recorded from a run. Each
+  module declares what it binds, the backends bind from those same
+  declarations, and a test renders the file and fails when the committed one
+  differs, with guards beside it: no stub is built outside a declared target,
+  no handle is linked outside the loaders, and every target is a public method
+  of the signature it is declared at. So the jars carry what a module can call
+  rather than what one machine happened to reach, which is how the Windows and
+  macOS shapes got in without a Windows or a macOS machine.
+
+  CI then builds the check programs as images on Linux on every push and runs
+  them, because on the JVM every shape links and an image is the only place a
+  gap appears: the native PipeWire path, libpulse, both mixers, the fallback,
+  MPRIS and the bus. It found two while this was written. No image has been
+  built on macOS or Windows yet.
 - `nativeAgentRun`, `nativeAgentTest`, `nativeCheckBuild` and `nativeCheck` on
-  the modules that reach a platform library, and `tools/native-metadata/merge.py`,
-  which turns what the agent recorded into one jar's metadata. The agent records
-  the harness beside the library, so the merge keeps what the jar is answerable
-  for and reads ownership out of the jar rather than guessing it from package
-  names.
+  the modules that reach a platform library. The agent tasks are what the JDK
+  side still needs, since nothing in this code can describe what the JDK's own
+  audio stack reaches through JNI, and `tools/native-metadata/merge.py` filters
+  a recording down to those entries.
 
 ### Changed
 - Kotlin 2.5.0, and what its new unused return value checker found. The checker
