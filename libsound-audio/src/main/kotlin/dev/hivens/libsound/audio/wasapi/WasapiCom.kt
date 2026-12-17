@@ -1,6 +1,7 @@
 package dev.hivens.libsound.audio.wasapi
 
 import dev.hivens.libsound.audio.Downcalls
+import dev.hivens.libsound.audio.ignoringFailure
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -125,7 +126,7 @@ internal class WasapiCom private constructor(
     /** `IUnknown::Release`. Safe on a null pointer, so teardown paths stay flat. */
     fun release(iface: MemorySegment?) {
         if (iface == null || iface.address() == 0L) return
-        runCatching {
+        ignoringFailure {
             method(iface, WasapiAbi.RELEASE, RELEASE_SHAPE).invokeExact(iface) as Int
         }
     }
@@ -133,11 +134,11 @@ internal class WasapiCom private constructor(
     /** Release memory the shell allocated for us -- device ids, mix formats. */
     fun coTaskMemFree(pointer: MemorySegment?) {
         if (pointer == null || pointer.address() == 0L) return
-        runCatching { handle("CoTaskMemFree").invokeExact(pointer) as Unit }
+        ignoringFailure { handle("CoTaskMemFree").invokeExact(pointer) as Unit }
     }
 
     override fun close() {
-        runCatching { arena.close() }
+        ignoringFailure { arena.close() }
     }
 
     internal companion object {

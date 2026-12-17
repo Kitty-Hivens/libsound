@@ -13,6 +13,7 @@ import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.StreamEvent
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.VolumeMixer
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -588,7 +589,7 @@ internal class PulseMixer private constructor(
         val meter = PulseMeter.openOrNull(
             pulse, monitor, index,
             onPeak = { peak ->
-                runCatching { dispatch.execute { runCatching { handler(peak) } } }
+                ignoringFailure { dispatch.execute { ignoringFailure { handler(peak) } } }
             },
             onFailure = { log.debug("meter for {} failed: {}", index, it) },
         ) ?: return {}
@@ -649,10 +650,10 @@ internal class PulseMixer private constructor(
         // enumeration in flight holds the round-trip lock the restore needs.
         // Its work stops quickly because streams() answers empty once closed.
         dispatch.shutdown()
-        runCatching { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
-        meters.forEach { runCatching { it.close() } }
+        ignoringFailure { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        meters.forEach { ignoringFailure { it.close() } }
         meters.clear()
-        runCatching { restoreOnClose() }
+        ignoringFailure { restoreOnClose() }
         // Under the round-trip lock, because closing frees the mainloop and the
         // arena holding every upcall stub. A caller that passed the closed check
         // a moment earlier is inside a round trip right now, and the flag alone
@@ -1110,8 +1111,8 @@ internal class PulseMixer private constructor(
 
     /** The module index a load produced, or PA_INVALID_INDEX when it failed. */
     fun onModuleIndex(unusedContext: MemorySegment, index: Int, userData: MemorySegment) {
-        runCatching {
-            if (!ours(userData)) return@runCatching
+        ignoringFailure {
+            if (!ours(userData)) return@ignoringFailure
             loadedModuleIndex = index
             loadPending = false
             pulse.signal()
@@ -1119,8 +1120,8 @@ internal class PulseMixer private constructor(
     }
 
     fun onControlSuccess(unusedContext: MemorySegment, success: Int, userData: MemorySegment) {
-        runCatching {
-            if (!ours(userData)) return@runCatching
+        ignoringFailure {
+            if (!ours(userData)) return@ignoringFailure
             controlSuccess = success != 0
             controlPending = false
             pulse.signal()

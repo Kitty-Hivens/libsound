@@ -17,6 +17,7 @@ import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -412,7 +413,7 @@ internal class PulseBackend private constructor(
         // Tearing the context down underneath it would free what it is reading.
         // Its work ends quickly regardless: devices() answers empty once closed.
         eventDispatch.shutdown()
-        runCatching { eventDispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { eventDispatch.awaitTermination(2, TimeUnit.SECONDS) }
         // Under the round-trip lock: closing frees the mainloop and the arena
         // holding the upcall stubs, and a caller that passed the closed check a
         // moment ago is inside a round trip now.
@@ -487,7 +488,7 @@ internal class PulseBackend private constructor(
 
     fun onControlSuccess(unusedContext: MemorySegment, success: Int, userData: MemorySegment) {
         if (!ours(userData)) return
-        runCatching {
+        ignoringFailure {
             controlSuccess = success != 0
             controlPending = false
             pulse.signal()
@@ -599,7 +600,7 @@ internal class PulseBackend private constructor(
             } finally {
                 lib.handle("pa_stream_set_state_callback")
                     .invokeExact(stream, MemorySegment.NULL, MemorySegment.NULL) as Unit
-                if (!finished) runCatching { lib.handle("pa_stream_disconnect").invokeExact(stream) as Int }
+                if (!finished) ignoringFailure { lib.handle("pa_stream_disconnect").invokeExact(stream) as Int }
                 lib.handle("pa_stream_unref").invokeExact(stream) as Unit
             }
         }
@@ -680,7 +681,7 @@ internal class PulseBackend private constructor(
             return
         }
         sampleCacheWorks = lookUpSample(SAMPLE_PROBE_NAME)
-        runCatching {
+        ignoringFailure {
             awaitSuccess { call ->
                 lib.handle("pa_context_remove_sample").invokeExact(
                     pulse.context, call.allocateUtf8(SAMPLE_PROBE_NAME), successStub, beginRoundTrip(),

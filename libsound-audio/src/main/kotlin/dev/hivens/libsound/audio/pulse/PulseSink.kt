@@ -7,6 +7,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -340,7 +341,7 @@ internal class PulseSink(
         val granted = grantedTlengthBytes() ?: tlength
         grantedNanos = format.nanosFor(format.framesIn(granted.toLong()))
         val arena = Arena.ofShared()
-        scratchArena?.let { runCatching { it.close() } }
+        scratchArena?.let { ignoringFailure { it.close() } }
         scratchArena = arena
         // Sized from what the server granted rather than what was asked for,
         // and floored: at five milliseconds the request is under a kilobyte,
@@ -498,12 +499,12 @@ internal class PulseSink(
         // Free a producer parked in write() before tearing anything down: the
         // signal costs nothing and the alternative is joining a thread that is
         // waiting on a stream we are about to destroy.
-        runCatching { pulse.locked { pulse.signal() } }
+        ignoringFailure { pulse.locked { pulse.signal() } }
         disconnectStream()
         if (overflows.get() > 0) {
             log.debug("the server refused audio {} time(s): a producer wrote past what write returned", overflows.get())
         }
-        scratchArena?.let { runCatching { it.close() } }
+        scratchArena?.let { ignoringFailure { it.close() } }
         scratchArena = null
         scratch = MemorySegment.NULL
         openFormat = null

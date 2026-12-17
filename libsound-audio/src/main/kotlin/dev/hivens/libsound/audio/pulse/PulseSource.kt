@@ -7,6 +7,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SourceConfig
+import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -438,7 +439,7 @@ internal class PulseSource(
         // Free a reader parked waiting for a fragment before tearing anything
         // down: the signal costs nothing, and the alternative is destroying a
         // stream a thread is still waiting on.
-        runCatching { pulse.locked { pulse.signal() } }
+        ignoringFailure { pulse.locked { pulse.signal() } }
         disconnectStream()
         leftover = ByteArray(0)
         leftoverOffset = 0

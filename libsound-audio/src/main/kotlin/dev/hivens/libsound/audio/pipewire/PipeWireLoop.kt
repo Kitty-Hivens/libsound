@@ -1,5 +1,6 @@
 package dev.hivens.libsound.audio.pipewire
 
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.MemorySegment
@@ -139,8 +140,8 @@ internal class PipeWireLoop private constructor(
                 // Unwind in the reverse order of construction, arena last, for
                 // the reason close() does.
                 if (threadLoop.address() != 0L) {
-                    runCatching { lib.handle("pw_thread_loop_stop").invokeExact(threadLoop) as Unit }
-                    runCatching { lib.handle("pw_thread_loop_destroy").invokeExact(threadLoop) as Unit }
+                    ignoringFailure { lib.handle("pw_thread_loop_stop").invokeExact(threadLoop) as Unit }
+                    ignoringFailure { lib.handle("pw_thread_loop_destroy").invokeExact(threadLoop) as Unit }
                 }
                 lib.close()
                 null

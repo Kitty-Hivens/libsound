@@ -14,6 +14,7 @@ import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -134,11 +135,11 @@ internal class CoreAudioBackend private constructor(
         if (!channels.claim()) return
         channels.closeAll()
         deviceListeners.clear()
-        runCatching { removeListeners() }
+        ignoringFailure { removeListeners() }
         // Drained, not killed: a handler re-reading the device list is calling
         // into the HAL, and shutdownNow cannot interrupt a native call anyway.
         eventDispatch.shutdown()
-        runCatching { eventDispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { eventDispatch.awaitTermination(2, TimeUnit.SECONDS) }
         lib.close()
     }
 
@@ -271,7 +272,6 @@ internal class CoreAudioBackend private constructor(
                 CoreAudioAbi.SYSTEM_OBJECT, address, listenerStub, MemorySegment.NULL,
             ) as Int
             if (rc == CoreAudioAbi.NO_ERROR) installed++ else log.info("property listener refused: {}", rc)
-            rc
         }
         // Both properties or neither: a backend that learns about new devices
         // but not about the default moving would report events it half has.
@@ -290,7 +290,7 @@ internal class CoreAudioBackend private constructor(
     }
 
     /** Devices appearing or leaving, and the default moving between them. */
-    private inline fun forEachWatchedProperty(body: (MemorySegment) -> Int) {
+    private inline fun forEachWatchedProperty(body: (MemorySegment) -> Unit) {
         Arena.ofConfined().use { call ->
             val address = call.allocate(CoreAudioAbi.ADDRESS_SIZE, 4)
             for (selector in WATCHED_PROPERTIES) {

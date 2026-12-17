@@ -7,6 +7,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.PcmRingBuffer
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -302,7 +303,7 @@ internal class CoreAudioSink(
             }
             checkStatus("AudioUnitInitialize", lib.handle("AudioUnitInitialize").invokeExact(fresh) as Int)
         } catch (e: Throwable) {
-            runCatching { lib.handle("AudioComponentInstanceDispose").invokeExact(fresh) as Int }
+            ignoringFailure { lib.handle("AudioComponentInstanceDispose").invokeExact(fresh) as Int }
             throw e
         }
 
@@ -416,7 +417,7 @@ internal class CoreAudioSink(
         renderFailure?.let { log.warn("the render callback failed at least once: {}", it) }
         // Only here. The unit is disposed, so no render callback can be in
         // flight and nothing native still holds a pointer into this arena.
-        runCatching { stubArena.close() }
+        ignoringFailure { stubArena.close() }
     }
 
     // -- the render callback, on a real-time thread ---------------------------
@@ -480,7 +481,7 @@ internal class CoreAudioSink(
         } catch (e: Throwable) {
             // A throw crossing an upcall boundary is undefined. Nothing here is
             // worth risking that for, and a period of silence is survivable.
-            runCatching { zero(ioData.reinterpret(CoreAudioAbi.BUFFER_LIST_BUFFERS + CoreAudioAbi.BUFFER_SIZE), 0) }
+            ignoringFailure { zero(ioData.reinterpret(CoreAudioAbi.BUFFER_LIST_BUFFERS + CoreAudioAbi.BUFFER_SIZE), 0) }
             renderFailure = e.message
         }
         return CoreAudioAbi.NO_ERROR

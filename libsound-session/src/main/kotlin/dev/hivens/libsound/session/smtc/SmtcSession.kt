@@ -7,6 +7,7 @@ import dev.hivens.libsound.PlaybackState
 import dev.hivens.libsound.SessionCommand
 import dev.hivens.libsound.SessionConfig
 import dev.hivens.libsound.SessionState
+import dev.hivens.libsound.session.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -134,16 +135,16 @@ internal class SmtcSession private constructor(
         // The apartment is per thread, and close may well be the first call this
         // thread makes -- a shutdown hook has published nothing. Without this the
         // COM calls below run outside any apartment.
-        runCatching { rt.ensureApartment() }
+        ignoringFailure { rt.ensureApartment() }
         handlers.clear()
         lastPublished = null
         dispatch.shutdown()
-        runCatching { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
-        runCatching { removeButtonHandler() }
+        ignoringFailure { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { removeButtonHandler() }
         // Disabled before release: the controls outlive this object in the
         // shell, and one left enabled is a player the desktop still offers to
         // drive after the application stopped answering.
-        runCatching { putEnabled(false) }
+        ignoringFailure { putEnabled(false) }
         // Under the publish lock: rt.close() frees the arena holding the
         // handler vtable, and a publish in flight is calling through controls.
         updating.withLock {

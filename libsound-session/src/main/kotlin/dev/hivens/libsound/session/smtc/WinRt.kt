@@ -1,5 +1,6 @@
 package dev.hivens.libsound.session.smtc
 
+import dev.hivens.libsound.session.ignoringFailure
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -89,7 +90,7 @@ internal class WinRt private constructor(
 
     fun release(iface: MemorySegment?) {
         if (iface == null || iface.address() == 0L) return
-        runCatching {
+        ignoringFailure {
             method(iface, SmtcAbi.RELEASE, FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
                 .invokeExact(iface) as Int
         }
@@ -122,7 +123,7 @@ internal class WinRt private constructor(
         try {
             return body(string)
         } finally {
-            runCatching { handle("WindowsDeleteString").invokeExact(string) as Int }
+            ignoringFailure { handle("WindowsDeleteString").invokeExact(string) as Int }
         }
     }
 
@@ -157,7 +158,7 @@ internal class WinRt private constructor(
 
     fun destroyWindow(window: MemorySegment) {
         if (window.address() == 0L) return
-        runCatching { handle("DestroyWindow").invokeExact(window) as Int }
+        ignoringFailure { handle("DestroyWindow").invokeExact(window) as Int }
     }
 
     private fun moduleHandle(): MemorySegment =
@@ -169,7 +170,7 @@ internal class WinRt private constructor(
     private lateinit var user32: SymbolLookup
 
     override fun close() {
-        runCatching { arena.close() }
+        ignoringFailure { arena.close() }
     }
 
     internal companion object {

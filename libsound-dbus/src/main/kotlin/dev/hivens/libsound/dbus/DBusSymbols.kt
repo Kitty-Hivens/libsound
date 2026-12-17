@@ -41,7 +41,7 @@ class DBusSymbols private constructor(
         handles[name] ?: error("libdbus handle not loaded: $name. Add it to LOAD_SET.")
 
     fun close() {
-        runCatching { arena.close() }
+        ignoringFailure { arena.close() }
     }
 
     companion object {

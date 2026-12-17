@@ -1,5 +1,6 @@
 package dev.hivens.libsound.audio.realtime
 
+import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.dbus.DBusAbi
 import dev.hivens.libsound.dbus.DBusConnection
 import dev.hivens.libsound.dbus.appendString
@@ -72,7 +73,7 @@ internal object RealtimeThreads {
             if (applied != null) return applied
             makeRealtime(bus, tid, priority.coerceIn(1, limits.maxPriority))
         } finally {
-            runCatching { bus.close() }
+            ignoringFailure { bus.close() }
         }
     }
 
@@ -112,7 +113,7 @@ internal object RealtimeThreads {
             if (bus.symbols.argType(replyIter) != DBusAbi.TYPE_VARIANT) return null
             read(call, bus.symbols.recurse(call, replyIter))
         } finally {
-            runCatching { bus.symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+            ignoringFailure { bus.symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
         }
     }
 
@@ -151,7 +152,7 @@ internal object RealtimeThreads {
             var refusal: String? = null
             val reply = bus.call(message) { refusal = it }
             if (reply == null) return refusal ?: "RealtimeKit did not answer"
-            runCatching { bus.symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+            ignoringFailure { bus.symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
             log.debug("thread {} promoted at priority {}", tid, priority)
             null
         }

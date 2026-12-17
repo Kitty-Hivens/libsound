@@ -1,5 +1,6 @@
 package dev.hivens.libsound.audio.pulse
 
+import dev.hivens.libsound.audio.ignoringFailure
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -35,7 +36,7 @@ internal class PulseLibrary private constructor(
         handles[name] ?: error("libpulse handle not loaded: $name. Add it to LOAD_SET.")
 
     fun close() {
-        runCatching { arena.close() }
+        ignoringFailure { arena.close() }
     }
 
     companion object {

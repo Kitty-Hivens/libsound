@@ -1,5 +1,6 @@
 package dev.hivens.libsound.audio.coreaudio
 
+import dev.hivens.libsound.audio.ignoringFailure
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -32,7 +33,7 @@ internal class CoreAudioLibrary private constructor(
         handles[name] ?: error("CoreAudio handle not loaded: $name. Add it to LOAD_SET.")
 
     fun close() {
-        runCatching { arena.close() }
+        ignoringFailure { arena.close() }
     }
 
     companion object {
@@ -141,7 +142,7 @@ internal class CoreAudioLibrary private constructor(
                 return if (ok.toInt() == 0) null else buffer.getString(0).ifBlank { null }
             }
         } finally {
-            runCatching { handle("CFRelease").invokeExact(cf) as Unit }
+            ignoringFailure { handle("CFRelease").invokeExact(cf) as Unit }
         }
     }
 }

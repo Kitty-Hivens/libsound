@@ -6,6 +6,7 @@ import dev.hivens.libsound.AudioSource
 import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.FloatControl
@@ -80,9 +81,9 @@ internal class JavaSoundSource(
             ?: throw AudioException("JavaSound has no encoding for ${format.encoding}")
         if (!accepts(format)) throw AudioException("no JavaSound capture line takes $format")
         line?.let { old ->
-            runCatching { old.stop() }
-            runCatching { old.flush() }
-            runCatching { old.close() }
+            ignoringFailure { old.stop() }
+            ignoringFailure { old.flush() }
+            ignoringFailure { old.close() }
         }
         // Cleared before the new line is built, not after: a failure below must
         // not leave isOpen answering true against a closed line.
@@ -181,9 +182,9 @@ internal class JavaSoundSource(
             // stop before close so a read parked inside the line comes back;
             // this is the only lever JavaSound offers, because the wait belongs
             // to the JDK rather than to us.
-            runCatching { current.stop() }
-            runCatching { current.flush() }
-            runCatching { current.close() }
+            ignoringFailure { current.stop() }
+            ignoringFailure { current.flush() }
+            ignoringFailure { current.close() }
         }
     }
 
