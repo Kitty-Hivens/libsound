@@ -3,6 +3,45 @@
 All notable changes to libsound will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Added
+- GraalVM native-image metadata in the jars, under
+  `META-INF/native-image/dev.hivens/<artifact>/reachability-metadata.json`:
+  every downcall shape the Linux backends and the bus use, the upcalls whose
+  targets live in that jar, and the JDK entries the JavaSound fallback needs,
+  the last behind a condition so a consumer that never reaches the fallback
+  never pulls the JDK's audio stack into its image.
+
+  It is not optional for this library. Every downcall here is linked from a
+  descriptor built at runtime, which is what makes one handle serve every
+  function of a shape, so an image's static analysis can infer none of them: a
+  shape the metadata is missing aborts the call that needs it in a consumer's
+  binary, on a path that works on the JVM.
+
+  Recorded by the tracing agent off check programs that exercise the published
+  surface, and off the suites, which is where the breadth comes from. The
+  programs are then built as images and run, because on the JVM every shape
+  links and an image is the only place a gap appears. CI does both on Linux on
+  every push: the native PipeWire path, libpulse, both mixers, the fallback,
+  MPRIS and the bus. macOS is recorded and not yet checked, and Windows has
+  neither half yet, so those jars carry the Linux calls alone.
+- `nativeAgentRun`, `nativeAgentTest`, `nativeCheckBuild` and `nativeCheck` on
+  the modules that reach a platform library, and `tools/native-metadata/merge.py`,
+  which turns what the agent recorded into one jar's metadata. The agent records
+  the harness beside the library, so the merge keeps what the jar is answerable
+  for and reads ownership out of the jar rather than guessing it from package
+  names.
+
+### Fixed
+- The JavaSound fallback opens a line in a native image. The JDK's audio code
+  reads `conf/sound.properties` out of `java.home` and raises an `Error` when
+  that property is unset, which is the state an image starts in, so the one
+  backend whose purpose is to always work failed at the first `open` with a
+  message about `java.home`. `JavaSoundBackend` now sets the property when
+  nothing else has, to empty rather than to an invented path: the JDK then looks
+  for a file that is not there and carries on with its defaults.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

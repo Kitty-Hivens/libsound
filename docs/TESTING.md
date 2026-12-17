@@ -162,6 +162,10 @@ pipewire &
 wireplumber -p libsound-test &      # a profile with hardware.audio disabled
 pipewire-pulse &
 pactl load-module module-null-sink sink_name=libsound_test
+# An input as well, for the capture suites: a monitor is not offered as the
+# graph's default source, and a suite that asks for the default input on a graph
+# that has none fails rather than recording silence.
+pactl load-module module-null-sink media.class=Audio/Source/Virtual sink_name=libsound_test_input
 ```
 
 Two details are load-bearing. `XDG_RUNTIME_DIR` rather than only
@@ -206,6 +210,68 @@ there when the wait ends. A suite cannot set that up: one that closes a session
 takes the process with it a moment later, and no runner has a keyboard. On macOS
 it is also the pointed version of the question, because what the command centre
 was holding is a block that lived in memory the close has just released.
+
+## The GraalVM metadata, and how to record it again
+
+Each published jar carries its own reachability metadata under
+`src/main/resources/META-INF/native-image/dev.hivens/<artifact>/`. It is not
+optional decoration: every downcall in this library is linked from a descriptor
+built at runtime, so a native image's static analysis can infer none of them, and
+a shape the metadata is missing aborts the call that needs it in a consumer's
+binary while working perfectly on the JVM.
+
+Four tasks, and two of them answer different questions:
+
+```
+./gradlew :libsound-audio:nativeAgentRun      # the check program, recorded
+./gradlew :libsound-audio:nativeAgentTest     # this module's suites, recorded
+./gradlew :libsound-audio:nativeCheckBuild    # the check program as an image
+./gradlew :libsound-audio:nativeCheck         # that image, run
+```
+
+`:libsound-session:nativeCheck` is the session's, and
+`:libsound-session:dbusNativeCheck` is the bus module's, whose check program
+lives in the session module because the bus module has no test source set.
+
+The agent tasks record and the check tasks prove: on the JVM every shape links,
+so an image is the only place a gap shows up. Both halves need `GRAALVM_HOME`, or
+a GraalVM as `JAVA_HOME`.
+
+**Recording is a run against a server, so it goes against a server of its own.**
+The section above applies in full, and with one addition: give the run its own
+`XDG_STATE_HOME` as well, or the session manager writes the defaults it decides
+on into the ones your desktop is using. The recording run plays silence rather
+than a tone and touches no row but its own, and the suites it also runs are the
+ones that create and remove devices.
+
+Then merge what the agent wrote into the jars:
+
+```
+tools/native-metadata/merge.py \
+    --jar libsound-audio/build/libs/libsound-audio-<version>.jar \
+    --agent libsound-audio/build/native-agent/libsound-audio-check \
+    --agent libsound-audio/build/native-agent/libsound-audio-suites \
+    --javasound \
+    --out libsound-audio/src/main/resources/META-INF/native-image/dev.hivens/libsound-audio/reachability-metadata.json
+```
+
+The agent records the harness as well as the library, so the merge keeps what the
+jar is answerable for: types the jar itself contains, every downcall shape, the
+upcalls whose target is in that jar, and for the audio module the JDK entries the
+JavaSound fallback needs, each behind a condition so a consumer that never
+reaches the fallback never pulls in the JDK's audio stack. Two jars recording the
+same shape both keep it, deliberately: a shape is erased to its parameter kinds,
+so the common ones belong to several modules at once, and handing each to one jar
+would make every image depend on another jar's file.
+
+**macOS and Windows are recorded and not yet checked.** The CoreAudio, SMTC and
+now-playing shapes can only be recorded on those platforms. CI runs the agent on
+a macOS runner and uploads what it recorded as `native-agent-macos`, which is
+what `merge.py` takes as its `--agent` argument. Windows has no row at all for
+it: `native-image` needs MSVC, which the wine row has not got, and a Windows
+machine running the tasks above is what will produce it. Until each lands, those
+jars describe the Linux calls and nothing more, and an image on those platforms
+is untested rather than known broken.
 
 ## How long the session takes to answer
 

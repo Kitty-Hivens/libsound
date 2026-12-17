@@ -107,6 +107,19 @@ discipline, pure `java.lang.foreign`, no JNI, no JNA, no GLib on Linux. Unlike
 skinema it ships no natives at all -- it binds to the libpulse and libdbus the
 system already has.
 
+**GraalVM native image.** Each jar carries its own reachability metadata under
+`META-INF/native-image/dev.hivens/<artifact>/`, which `native-image` picks up off
+the classpath, and it has to: every downcall here is linked from a descriptor
+built at runtime, so an image's static analysis can infer none of them, and a
+shape the metadata is missing aborts the call that needs it instead of failing
+the build. Pass `--enable-native-access=ALL-UNNAMED` to `native-image` as well.
+CI builds the Linux check programs as images on every push, against the jars and
+their metadata, using GraalVM for JDK 25: the native PipeWire path, libpulse,
+both mixers, the JavaSound fallback, MPRIS and the bus. macOS and Windows are
+recorded and not yet checked, so an image on those platforms is untested.
+[docs/TESTING.md](docs/TESTING.md) says how the metadata is recorded and
+refreshed.
+
 **[Read the guide](docs/GUIDE.md)** -- playing audio, quieting everybody else,
 and being a player the desktop knows about. Every example in it is compiled, and
 the build fails if the page and the code drift apart.
@@ -285,6 +298,7 @@ something to depend on directly.
 | Capture (Windows, macOS)               | Absent. `IAudioCaptureClient`'s vtable slots have not come from an oracle yet, and macOS capture needs a bundle, a signature and a live user session, which no runner can provide.                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Device and card control                | Done on Linux and exercised. Devices carry their own volume, mute, suspended state and ports; the mixer sets all of it, moves the default, switches card profiles, and creates virtual and combined sinks that it removes again.                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Sample cache                           | Done on the libpulse backend, and probed rather than assumed: a silent frame is uploaded, looked up and removed at connect, because whether a server keeps a cache at all is a fact about the server. It is a feature of the PulseAudio protocol with nothing behind it in the graph, so the native backend has none and says so, and a consumer that needs one names it in `AudioBackends.open`.                                                                                                                                                                                                                                                        |
+| GraalVM native image                   | Done on Linux and exercised. Each jar carries its own reachability metadata, recorded by the tracing agent off the check programs and the suites, and CI builds those programs as images on every push and runs them: a shape the metadata is missing aborts there rather than in a consumer's binary. The fallback needed one thing besides metadata, which it now does for itself: the JDK's audio code reads `conf/sound.properties` out of `java.home`, and an image has no such directory. macOS and Windows have the recording half and not the checking half, so the metadata in those jars covers the Linux calls and nothing else yet.                                                                                                        |
 | macOS mixer                            | Will not exist: the platform has no per-application volume in any public API, so [`VolumeMixers.open`](libsound-audio/src/main/kotlin/dev/hivens/libsound/audio/VolumeMixers.kt) answers null there rather than pretending.                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 Verified against a live PipeWire server through `pipewire-pulse`: both Linux
