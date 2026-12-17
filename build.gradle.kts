@@ -41,6 +41,13 @@ val graalHome = providers.environmentVariable("GRAALVM_HOME").orElse(providers.e
 
 val onWindows = System.getProperty("os.name", "").lowercase().contains("windows")
 
+/**
+ * What the image builder is allowed to take. Enough for the images here, which
+ * were built in a quarter of it, and little enough that whatever the check then
+ * needs to talk to is still alive.
+ */
+val NATIVE_IMAGE_HEAP = "4g"
+
 // The check programs, by the module whose test source set holds them and the
 // jar whose reachability metadata each one records.
 //
@@ -192,6 +199,15 @@ subprojects {
                         (this as Exec).commandLine(
                             nativeImage.absolutePath,
                             "--enable-native-access=ALL-UNNAMED",
+                            // Left to itself the builder takes about three
+                            // quarters of the machine's memory: 12.66 GB on a
+                            // hosted runner, measured, which left nothing for
+                            // the sound server and the bus the check then needs
+                            // and killed both without a word. The run after it
+                            // reported every backend as absent, which is what a
+                            // machine with no server looks like. A cap also
+                            // keeps a build off a workstation's own watchdog.
+                            "-J-Xmx$NATIVE_IMAGE_HEAP",
                             "-cp", classpath.asPath,
                             "-o", target.get().asFile.absolutePath,
                             main,

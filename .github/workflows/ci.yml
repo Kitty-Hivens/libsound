@@ -361,12 +361,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pipewire pipewire-pulse wireplumber \
-            pulseaudio-utils dbus-x11 libglib2.0-bin
+            pulseaudio-utils dbus-x11 libglib2.0-bin libasound2-plugins
+          # ALSA's default into the graph, so the JavaSound fallback is
+          # exercised against what it reaches on a desktop rather than skipped
+          # for want of a card. The image is where that path needed checking:
+          # the JDK's audio code wants a java.home an image has not got.
+          printf 'pcm.!default pulse\nctl.!default pulse\n' | sudo tee /etc/asound.conf
+
+      # Before the graph exists, and deliberately. The builder takes gigabytes
+      # and the daemons would be what the kernel reclaimed them from: the first
+      # cut of this row started the graph first, and the three builds killed it
+      # so quietly that the run after them reported every backend as absent.
+      - name: Build the images
+        run: |
+          ./gradlew --no-daemon --stacktrace \
+            :libsound-audio:nativeCheckBuild \
+            :libsound-session:nativeCheckBuild \
+            :libsound-session:dbusNativeCheckBuild
 
       # The graph, the bus and the images in one step, for the reason the
       # PipeWire row gives: pipewire has no daemonise flag, so the session that
       # owns the graph has to be the session that runs the checks.
-      - name: Build the images and run them
+      - name: Start the graph and run the images
         env:
           # Named for the same reason every other row names them: an image that
           # reported "pipewire: not available here" would be as green as one
