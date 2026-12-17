@@ -34,6 +34,44 @@ val appVersion: String = providers.gradleProperty("appVersion").orNull
 // block below.
 val inMemoryKey = providers.gradleProperty("signingInMemoryKey")
 
+// Where native-image and the tracing agent come from. GRAALVM_HOME first, so a
+// machine whose JAVA_HOME is an ordinary JDK can still run these by naming the
+// GraalVM it also has.
+val graalHome = providers.environmentVariable("GRAALVM_HOME").orElse(providers.environmentVariable("JAVA_HOME"))
+
+val onWindows = System.getProperty("os.name", "").lowercase().contains("windows")
+
+// The check programs, by the module whose test source set holds them and the
+// jar whose reachability metadata each one records.
+//
+// Every downcall in this library is linked from a descriptor built at runtime,
+// so a native image's static analysis can infer none of them: what the jars
+// carry under META-INF/native-image is what a consumer's image has, and a shape
+// missing from it aborts the call that needs it. These tasks are how the
+// metadata is recorded and how it is proved to be complete.
+//
+// The bus module's program lives in the session module because that module has
+// no test source set of its own, which its build file explains. What matters is
+// that each program reaches one jar's calls and no other's, so the recorded
+// shapes can be attributed to the jar that makes them.
+data class NativeCheckProgram(
+    /** The task name prefix, empty for the module's own check. */
+    val prefix: String,
+    val mainClass: String,
+    /** Which module's resources the recorded metadata belongs in. */
+    val records: String,
+)
+
+val nativeCheckPrograms: Map<String, List<NativeCheckProgram>> = mapOf(
+    "libsound-audio" to listOf(
+        NativeCheckProgram("", "dev.hivens.libsound.audio.nativecheck.NativeCheckKt", "libsound-audio"),
+    ),
+    "libsound-session" to listOf(
+        NativeCheckProgram("", "dev.hivens.libsound.session.nativecheck.SessionNativeCheckKt", "libsound-session"),
+        NativeCheckProgram("dbus", "dev.hivens.libsound.dbus.nativecheck.DBusNativeCheckKt", "libsound-dbus"),
+    ),
+)
+
 allprojects {
     group = "dev.hivens"
     version = appVersion
@@ -90,6 +128,134 @@ subprojects {
                 "Implementation-Version" to project.version,
                 "Implementation-Vendor" to "Kitty-Hivens",
             )
+        }
+    }
+
+    // The GraalVM tasks, for the modules that carry a check program. Three per
+    // program and one per module:
+    //
+    //   nativeCheckBuild  the program as a native image, against the jars
+    //   nativeCheck       that image, run
+    //   nativeAgentRun    the same program on the JVM under the tracing agent
+    //   nativeAgentTest   the module's own suites under the agent
+    //
+    // The agent tasks are how the metadata in the jars is recorded and the check
+    // tasks are how it is proved complete: an image is where a missing shape
+    // becomes a failure, since on the JVM every one of them links.
+    //
+    // None of them is part of `check`. An image takes minutes to build, and both
+    // halves need a server and a bus the way the hardware suites do.
+    nativeCheckPrograms[name]?.let { programs ->
+        plugins.withId("org.jetbrains.kotlin.jvm") {
+            // The library and the check program, without the test frameworks:
+            // JUnit and kotest carry native-image metadata of their own, and an
+            // image built with theirs on the classpath proves nothing about what
+            // a consumer's image gets from ours.
+            val checkRuntime = configurations.create("nativeCheckRuntime") {
+                extendsFrom(configurations.getByName("runtimeClasspath"))
+            }
+            dependencies.add(checkRuntime.name, libs.slf4j.simple.get())
+
+            val testOutput = the<SourceSetContainer>()["test"].output
+            val testRuntime = the<SourceSetContainer>()["test"].runtimeClasspath
+
+            programs.forEach { program ->
+                val prefix = program.prefix
+                fun taskName(base: String): String =
+                    if (prefix.isEmpty()) base else prefix + base.replaceFirstChar { it.uppercase() }
+
+                val image = layout.buildDirectory.file("native-check/${program.records}-check")
+
+                val build = tasks.register<Exec>(taskName("nativeCheckBuild")) {
+                    group = "verification"
+                    description = "Build ${program.records}'s check program as a GraalVM native image."
+                    dependsOn(tasks.named("testClasses"), tasks.named("jar"))
+                    // Locals rather than script references, so the task action
+                    // carries values instead of the build script object.
+                    val classpath = files(tasks.named("jar"), testOutput, checkRuntime)
+                    val home = graalHome
+                    val main = program.mainClass
+                    val windows = onWindows
+                    val target = image
+                    inputs.files(classpath)
+                    inputs.property("graalvmHome", home.orElse(""))
+                    // The whole directory, because the build writes more than the
+                    // executable into it and a missing companion has to rebuild.
+                    outputs.dir(layout.buildDirectory.dir("native-check"))
+                    doFirst {
+                        val homeDir = home.orNull
+                            ?: throw GradleException(
+                                "neither GRAALVM_HOME nor JAVA_HOME is set, point GRAALVM_HOME at a GraalVM",
+                            )
+                        val nativeImage = File(homeDir, if (windows) "bin/native-image.cmd" else "bin/native-image")
+                        check(nativeImage.exists()) { "no native-image at $nativeImage, set GRAALVM_HOME to a GraalVM" }
+                        (this as Exec).commandLine(
+                            nativeImage.absolutePath,
+                            "--enable-native-access=ALL-UNNAMED",
+                            "-cp", classpath.asPath,
+                            "-o", target.get().asFile.absolutePath,
+                            main,
+                        )
+                    }
+                }
+
+                tasks.register<Exec>(taskName("nativeCheck")) {
+                    group = "verification"
+                    description = "Run ${program.records}'s check program as a GraalVM native image."
+                    dependsOn(build)
+                    val target = image
+                    val windows = onWindows
+                    doFirst {
+                        val binary = target.get().asFile.absolutePath + if (windows) ".exe" else ""
+                        (this as Exec).commandLine(binary)
+                    }
+                }
+
+                tasks.register<JavaExec>(taskName("nativeAgentRun")) {
+                    group = "verification"
+                    description = "Run ${program.records}'s check program on the JVM under the native-image agent."
+                    classpath = testRuntime
+                    mainClass.set(program.mainClass)
+                    val output = layout.buildDirectory.dir("native-agent/${program.records}-check")
+                        .get().asFile.absolutePath
+                    jvmArgs("--enable-native-access=ALL-UNNAMED", "-agentlib:native-image-agent=config-output-dir=$output")
+                    // The agent ships with GraalVM and with nothing else, so the
+                    // run goes to that JVM rather than to Gradle's. A build whose
+                    // own JVM is an ordinary JDK can still record.
+                    val home = graalHome
+                    doFirst {
+                        val homeDir = home.orNull
+                            ?: throw GradleException(
+                                "neither GRAALVM_HOME nor JAVA_HOME is set, point GRAALVM_HOME at a GraalVM",
+                            )
+                        (this as JavaExec).setExecutable(File(homeDir, "bin/java").absolutePath)
+                    }
+                }
+            }
+
+            // The suites under the agent, which is where the breadth comes from.
+            // A check program walks the paths a consumer is most likely to take
+            // and the suites walk the rest: capture, per-stream recording,
+            // virtual devices, every channel layout and every encoding. Running
+            // them under the agent is the only way the shapes behind those end up
+            // in the jar.
+            tasks.register<Test>("nativeAgentTest") {
+                group = "verification"
+                description = "Run this module's suites on the JVM under the native-image agent."
+                testClassesDirs = testOutput.classesDirs
+                classpath = testRuntime
+                val output = layout.buildDirectory.dir("native-agent/${project.name}-suites")
+                    .get().asFile.absolutePath
+                jvmArgs("--enable-native-access=ALL-UNNAMED", "-agentlib:native-image-agent=config-output-dir=$output")
+                val home = graalHome
+                doFirst {
+                    val homeDir = home.orNull
+                        ?: throw GradleException(
+                            "neither GRAALVM_HOME nor JAVA_HOME is set, point GRAALVM_HOME at a GraalVM",
+                        )
+                    (this as Test).setExecutable(File(homeDir, "bin/java").absolutePath)
+                }
+            }
         }
     }
 
