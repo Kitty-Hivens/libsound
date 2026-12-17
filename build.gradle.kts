@@ -223,7 +223,15 @@ subprojects {
                     val windows = onWindows
                     doFirst {
                         val binary = target.get().asFile.absolutePath + if (windows) ".exe" else ""
-                        (this as Exec).commandLine(binary)
+                        // At debug, because the backends report a library that
+                        // would not open or a symbol that was not there on that
+                        // level and say only "not available here" above it. On a
+                        // row whose whole output is a transcript somebody reads
+                        // after a failure, the reason is the point: the first
+                        // runs of this one said two backends were absent on a
+                        // machine whose graph was up and answering, and the log
+                        // could not say why.
+                        (this as Exec).commandLine(binary, "-Dorg.slf4j.simpleLogger.defaultLogLevel=debug")
                     }
                 }
 
