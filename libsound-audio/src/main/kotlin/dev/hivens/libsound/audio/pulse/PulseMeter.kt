@@ -93,6 +93,10 @@ internal class PulseMeter private constructor(
 
     private fun installStub() {
         readStub = PulseShapes.METER_READ.stub(this, lib.arena)
+        pulse.locked {
+            lib.handle("pa_stream_set_read_callback")
+                .invokeExact(stream, readStub, MemorySegment.NULL) as Unit
+        }
     }
 
     internal companion object {
