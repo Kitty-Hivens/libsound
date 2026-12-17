@@ -12,6 +12,11 @@ concurrency:
 env:
   JAVA_VERSION: '22'
   JAVA_DISTRIBUTION: 'temurin'
+  # For the rows that build or record for a native image. Above the library's
+  # own floor of 22, which is where the metadata in the jars was recorded and
+  # checked. Older GraalVM releases are untested rather than unsupported.
+  GRAALVM_VERSION: '25'
+  GRAALVM_DISTRIBUTION: 'graalvm-community'
 
 jobs:
   # What audio exists on each runner, before anything is built on the answer.
@@ -325,6 +330,111 @@ jobs:
           name: test-results-pipewire
           path: '**/build/reports/tests/test'
           retention-days: 7
+
+  # What a consumer's GraalVM native image sees.
+  #
+  # Every downcall in this library is linked from a descriptor built at runtime,
+  # so an image's static analysis can infer none of them: what the jars carry
+  # under META-INF/native-image is what a consumer's image has to go on, and a
+  # shape missing from it aborts the call that needs it rather than failing the
+  # build. None of the rows above can see that, because on the JVM every shape
+  # links. This one builds the check programs as images against the jars and
+  # their metadata, and runs them.
+  #
+  # Linux only, and the two reasons are different. macOS has a row of its own
+  # below, which records rather than gates, because the metadata for CoreAudio
+  # and the now-playing centre has to come off a runner before it can be checked
+  # against one. Windows has none: native-image needs MSVC and a real endpoint,
+  # and the wine row below has neither, so what it does instead is record.
+  native-image:
+    name: GraalVM native image (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: ${{ env.GRAALVM_VERSION }}
+          distribution: ${{ env.GRAALVM_DISTRIBUTION }}
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: A PipeWire graph and the clients that read it
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pipewire pipewire-pulse wireplumber \
+            pulseaudio-utils dbus-x11 libglib2.0-bin
+
+      # The graph, the bus and the images in one step, for the reason the
+      # PipeWire row gives: pipewire has no daemonise flag, so the session that
+      # owns the graph has to be the session that runs the checks.
+      - name: Build the images and run them
+        env:
+          # Named for the same reason every other row names them: an image that
+          # reported "pipewire: not available here" would be as green as one
+          # that exercised every call the graph answers.
+          LIBSOUND_REQUIRE: pipewire,pulse,javasound,session,session-read,dbus
+        run: |
+          export XDG_RUNTIME_DIR=/tmp/libsound-runtime
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          cat > /tmp/native-run.sh <<'SH'
+          set -eu
+          pipewire &
+          sleep 1
+          wireplumber &
+          pipewire-pulse &
+          sleep 3
+          pactl load-module module-null-sink sink_name=libsound_test
+          pactl info
+          pactl info | grep -q "on PipeWire" || {
+            echo "FAIL: this row is talking to a PulseAudio, not a PipeWire"
+            exit 1
+          }
+          ./gradlew --no-daemon --stacktrace \
+            :libsound-audio:nativeCheck \
+            :libsound-session:nativeCheck \
+            :libsound-session:dbusNativeCheck
+          SH
+          dbus-run-session -- bash /tmp/native-run.sh
+
+  # The metadata for the platforms whose calls no Linux runner makes.
+  #
+  # It records rather than checks, and the difference is the point: a check
+  # needs metadata in the jar, and the only machine that can produce macOS
+  # metadata is a macOS one. So this runs the same check programs on the JVM
+  # under the tracing agent and uploads what they recorded, which is what gets
+  # merged into the jars by tools/native-metadata/merge.py. Once the CoreAudio
+  # and now-playing shapes are in, this row gains the image half the Linux row
+  # already has.
+  #
+  # continue-on-error because nothing here is a promise yet. docs/TESTING.md
+  # says what to do with the artifact.
+  native-metadata-macos:
+    name: GraalVM metadata (macOS, recorded not checked)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: ${{ env.GRAALVM_VERSION }}
+          distribution: ${{ env.GRAALVM_DISTRIBUTION }}
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Record what the check programs and the suites touch
+        env:
+          LIBSOUND_REQUIRE: coreaudio,nowplaying
+        run: |
+          ./gradlew --no-daemon --stacktrace \
+            :libsound-audio:nativeAgentRun :libsound-audio:nativeAgentTest \
+            :libsound-session:nativeAgentRun :libsound-session:nativeAgentTest
+
+      - name: Upload the recording
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-agent-macos
+          path: '*/build/native-agent/**/reachability-metadata.json'
+          retention-days: 30
 
   # NixOS conditions, and the dev shell that answers them.
   #
