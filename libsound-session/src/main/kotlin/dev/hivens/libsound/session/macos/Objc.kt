@@ -1,5 +1,6 @@
 package dev.hivens.libsound.session.macos
 
+import dev.hivens.libsound.session.ignoringFailure
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -148,7 +149,7 @@ internal class Objc private constructor(
             ?: error("libSystem has no ${MediaPlayerAbi.CONCRETE_GLOBAL_BLOCK}")
 
     override fun close() {
-        runCatching { arena.close() }
+        ignoringFailure { arena.close() }
     }
 
     internal companion object {

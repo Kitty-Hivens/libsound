@@ -14,6 +14,7 @@ import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.StreamEvent
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.VolumeMixer
+import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.pulse.PulseStreamHandle
 import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentHashMap
@@ -171,7 +172,7 @@ internal class PipeWireMixer private constructor(
             // The flag first, so the reader stops rather than reporting the
             // closed stream as a meter that failed.
             running.set(false)
-            runCatching { source.close() }
+            ignoringFailure { source.close() }
         }
     }
 
@@ -419,21 +420,21 @@ internal class PipeWireMixer private constructor(
         // order: a volume put back onto a sink that is about to vanish is
         // applied to nothing.
         val made = registry.createdSinkNames()
-        made.forEach { runCatching { registry.removeNullSink(it) } }
+        made.forEach { ignoringFailure { registry.removeNullSink(it) } }
         val total = made.size + streamVolumes.size + streamMutes.size + deviceVolumes.size + deviceMutes.size
         if (total == 0) return
         log.info("restoring {} setting(s) this process changed", total)
         streamVolumes.forEach { (serial, volume) ->
-            runCatching { registry.setStreamProps(serial, volume, null) }
+            ignoringFailure { registry.setStreamProps(serial, volume, null) }
         }
         streamMutes.forEach { (serial, muted) ->
-            runCatching { registry.setStreamProps(serial, null, muted) }
+            ignoringFailure { registry.setStreamProps(serial, null, muted) }
         }
         deviceVolumes.forEach { (name, volume) ->
-            runCatching { registry.setDeviceProps(name, volume, null) }
+            ignoringFailure { registry.setDeviceProps(name, volume, null) }
         }
         deviceMutes.forEach { (name, muted) ->
-            runCatching { registry.setDeviceProps(name, null, muted) }
+            ignoringFailure { registry.setDeviceProps(name, null, muted) }
         }
     }
 
@@ -548,7 +549,7 @@ internal class PipeWireMixer private constructor(
                 cancel
             }.getOrElse { failure ->
                 log.debug("no meter on {}: {}", id, failure.message)
-                runCatching { source.close() }
+                ignoringFailure { source.close() }
                 none
             }
         }
@@ -608,12 +609,12 @@ internal class PipeWireMixer private constructor(
         // checked through it, and destroying the loop while a stream on it is
         // still open leaves that stream on the graph for good.
         meterLock.withLock {
-            meters.forEach { runCatching { it.close() } }
+            meters.forEach { ignoringFailure { it.close() } }
             meters.clear()
-            meterLoop?.let { runCatching { it.close() } }
+            meterLoop?.let { ignoringFailure { it.close() } }
             meterLoop = null
         }
-        runCatching { registry.close() }
+        ignoringFailure { registry.close() }
     }
 
     // -- internals ---------------------------------------------------------------
@@ -704,7 +705,7 @@ internal class PipeWireMixer private constructor(
             val registry = PipeWireRegistry.openOrNull("$applicationName mixer") ?: return null
             return runCatching { PipeWireMixer(applicationName, registry) }.getOrElse {
                 log.debug("no PipeWire mixer: {}", it.message)
-                runCatching { registry.close() }
+                ignoringFailure { registry.close() }
                 null
             }
         }

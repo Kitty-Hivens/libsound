@@ -9,6 +9,7 @@ import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.StreamEvent
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.VolumeMixer
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -258,9 +259,9 @@ internal class WasapiMixer private constructor(
         if (!closed.compareAndSet(false, true)) return
         listeners.clear()
         dispatch.shutdown()
-        runCatching { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
-        runCatching { restoreAll() }
-        runCatching { unregisterAll() }
+        ignoringFailure { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { restoreAll() }
+        ignoringFailure { unregisterAll() }
         // Under the walk lock. com.close() frees the arena holding the vtables
         // the audio service calls through, and a walk in flight is holding
         // interfaces from it.
@@ -417,7 +418,7 @@ internal class WasapiMixer private constructor(
      */
     private inline fun withVolumeOf(id: String, body: (MemorySegment) -> Boolean): Boolean {
         val watch = watched[id] ?: run {
-            runCatching { walkSessions() }
+            ignoringFailure { walkSessions() }
             watched[id]
         } ?: return false
         val simple = com.queryInterface(watch.control, WasapiAbi.IID_SIMPLE_AUDIO_VOLUME) ?: return false
@@ -535,7 +536,7 @@ internal class WasapiMixer private constructor(
     private fun unwatch(id: String) = roundTrip.withLock {
         val watch = watched.remove(id) ?: return@withLock
         tokens.remove(watch.token)
-        runCatching {
+        ignoringFailure {
             com.method(watch.control, WasapiAbi.SESSION_CONTROL_UNREGISTER_NOTIFICATION, SHAPE_OUT)
                 .invokeExact(watch.control, watch.events) as Int
         }
@@ -549,7 +550,7 @@ internal class WasapiMixer private constructor(
         val manager = registeredManager
         registeredManager = MemorySegment.NULL
         if (manager.address() == 0L) return
-        runCatching {
+        ignoringFailure {
             com.method(
                 manager, WasapiAbi.SESSION_MANAGER_UNREGISTER_NOTIFICATION,
                 SHAPE_OUT,
@@ -825,7 +826,7 @@ internal class WasapiMixer private constructor(
                     if (ok == 0) return null
                     WasapiCom.readWide(buffer)?.substringAfterLast('\\')?.removeSuffix(".exe")?.ifBlank { null }
                 } finally {
-                    runCatching { kernel32("CloseHandle", SHAPE_SELF).invokeExact(handle) as Int }
+                    ignoringFailure { kernel32("CloseHandle", SHAPE_SELF).invokeExact(handle) as Int }
                 }
             }
         }.getOrNull()

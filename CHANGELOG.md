@@ -33,6 +33,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   for and reads ownership out of the jar rather than guessing it from package
   names.
 
+### Changed
+- Kotlin 2.5.0, and what its new unused return value checker found. The checker
+  is on for the published code and off for the suites and the fixtures, which is
+  what the Kotlin documentation's own example does: a test calls a thing to see
+  that it does not throw and has no use for what came back.
+
+  The cleanup paths say `ignoringFailure` now where they said `runCatching` and
+  threw the `Result` away. The two read as the same thing and are not: a `Result`
+  nobody looks at is also what a forgotten answer looks like, which is the whole
+  point of the checker, and one word says the intent that a hundred and thirty
+  discarded `Result`s only implied. One per module rather than one shared, for
+  the reason the bus module exists at all.
+
+  Two things the checker found that were not spelling. A CoreAudio helper asked
+  its caller for a status code and dropped it, so it now asks for nothing and the
+  install path counts for itself. And a reader created an empty bucket with
+  `getOrPut` for the value it threw away, which now says what it means.
+
 ### Fixed
 - The JavaSound fallback opens a line in a native image. The JDK's audio code
   reads `conf/sound.properties` out of `java.home` and raises an `Error` when

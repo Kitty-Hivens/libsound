@@ -7,6 +7,7 @@ import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.AudioStream
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.audio.Downcalls
+import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.pulse.PulseStreamHandle
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -526,7 +527,7 @@ internal class PipeWireRegistry private constructor(
         // touches nothing native, but it may still be running when the arena
         // holding the stubs goes.
         dispatch.shutdown()
-        runCatching { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
         calls.withLock {
             runCatching {
                 loop.locked {
@@ -535,7 +536,7 @@ internal class PipeWireRegistry private constructor(
                     // would be destroyed by the connection going, which works
                     // and says nothing about whether this remembered to.
                     createdSinks.values.forEach { proxy ->
-                        runCatching { lib.handle("pw_proxy_destroy").invokeExact(proxy) as Unit }
+                        ignoringFailure { lib.handle("pw_proxy_destroy").invokeExact(proxy) as Unit }
                     }
                     createdSinks.clear()
                     // And the modules, which make a device the same way from
@@ -543,7 +544,7 @@ internal class PipeWireRegistry private constructor(
                     // Copied first: destroying one calls back into here and
                     // takes its own entry out of the map being walked.
                     createdModules.values.toList().forEach { module ->
-                        runCatching { lib.handle("pw_impl_module_destroy").invokeExact(module) as Unit }
+                        ignoringFailure { lib.handle("pw_impl_module_destroy").invokeExact(module) as Unit }
                     }
                     createdModules.clear()
                     moduleNames.clear()
@@ -793,7 +794,7 @@ internal class PipeWireRegistry private constructor(
      * what a connect waits on instead of a clock.
      */
     fun onCoreDone(unusedData: MemorySegment, id: Int, seq: Int) {
-        runCatching {
+        ignoringFailure {
             if (id != SpaAbi.ID_CORE || seq != pendingSeq) return
             syncDone = true
             loop.signal()
@@ -814,7 +815,7 @@ internal class PipeWireRegistry private constructor(
         result: Int,
         message: MemorySegment,
     ) {
-        runCatching {
+        ignoringFailure {
             log.debug("the graph refused id {}: {} ({})", id, message.readCString(), result)
             // A refusal of the write a setter is waiting on, which is how that
             // setter answers false rather than reporting the request it sent.
@@ -965,7 +966,7 @@ internal class PipeWireRegistry private constructor(
         val gave = interfaceType(proxy)
         if (gave != SpaAbi.INTERFACE_NODE) {
             log.debug("bind of node {} answered a {}", id, gave)
-            runCatching { lib.handle("pw_proxy_destroy").invokeExact(proxy) as Unit }
+            ignoringFailure { lib.handle("pw_proxy_destroy").invokeExact(proxy) as Unit }
             return
         }
         val hook = spareHooks.removeLastOrNull() ?: stubArena.allocate(SpaAbi.HOOK_SIZE, 8)
@@ -1397,7 +1398,7 @@ internal class PipeWireRegistry private constructor(
         val gave = interfaceType(proxy)
         if (gave != SpaAbi.INTERFACE_METADATA) {
             log.debug("bind of the default metadata answered a {}", gave)
-            runCatching { lib.handle("pw_proxy_destroy").invokeExact(proxy) as Unit }
+            ignoringFailure { lib.handle("pw_proxy_destroy").invokeExact(proxy) as Unit }
             return
         }
         metadata = proxy
@@ -1428,7 +1429,7 @@ internal class PipeWireRegistry private constructor(
         val gave = interfaceType(proxy)
         if (gave != SpaAbi.INTERFACE_PROFILER) {
             log.debug("bind of the profiler answered a {}", gave)
-            runCatching { lib.handle("pw_proxy_destroy").invokeExact(proxy) as Unit }
+            ignoringFailure { lib.handle("pw_proxy_destroy").invokeExact(proxy) as Unit }
             return
         }
         profiler = proxy
@@ -1829,7 +1830,7 @@ internal class PipeWireRegistry private constructor(
                 instance
             }.getOrElse {
                 log.debug("no PipeWire registry: {}", it.message)
-                runCatching {
+                ignoringFailure {
                     loop.locked {
                         if (core.address() != 0L) lib.handle("pw_core_disconnect").invokeExact(core) as Int
                         if (context.address() != 0L) lib.handle("pw_context_destroy").invokeExact(context) as Unit

@@ -52,7 +52,7 @@ internal class LoopWakeup private constructor(
      * to call when nothing is waiting: the counter keeps until it is read.
      */
     fun wake() {
-        runCatching { Libc.write.invokeExact(wakeFd, one, java.lang.Long.BYTES.toLong()) as Long }
+        ignoringFailure { Libc.write.invokeExact(wakeFd, one, java.lang.Long.BYTES.toLong()) as Long }
     }
 
     /**
@@ -69,14 +69,14 @@ internal class LoopWakeup private constructor(
         // Anything at all on our own descriptor, not only readability: a
         // counter left unread would make every later wait return at once.
         if (revents != 0) {
-            runCatching { Libc.read.invokeExact(wakeFd, counter, java.lang.Long.BYTES.toLong()) as Long }
+            ignoringFailure { Libc.read.invokeExact(wakeFd, counter, java.lang.Long.BYTES.toLong()) as Long }
         }
     }
 
     /** Give the descriptor back. The loop thread must have stopped. */
     fun close() {
-        runCatching { Libc.close.invokeExact(wakeFd) as Int }
-        runCatching { arena.close() }
+        ignoringFailure { Libc.close.invokeExact(wakeFd) as Int }
+        ignoringFailure { arena.close() }
     }
 
     companion object {
@@ -136,8 +136,8 @@ internal class LoopWakeup private constructor(
                 one.set(ValueLayout.JAVA_LONG, 0, 1L)
                 LoopWakeup(arena, fds, counter, one, wakeFd)
             }.getOrElse {
-                runCatching { Libc.close.invokeExact(wakeFd) as Int }
-                runCatching { arena.close() }
+                ignoringFailure { Libc.close.invokeExact(wakeFd) as Int }
+                ignoringFailure { arena.close() }
                 null
             }
         }

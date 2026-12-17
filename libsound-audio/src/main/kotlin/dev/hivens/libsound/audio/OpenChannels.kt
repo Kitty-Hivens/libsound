@@ -52,7 +52,7 @@ internal class OpenChannels {
             if (closed.get()) false else channels.add(channel)
         }
         if (!accepted) {
-            runCatching { channel.close() }
+            ignoringFailure { channel.close() }
             throw AudioException("backend is closed")
         }
         return channel
@@ -73,7 +73,7 @@ internal class OpenChannels {
         // Let a register that is already past its own check land on the list, so
         // what follows walks a list nothing is still adding to.
         synchronized(lifecycle) { }
-        channels.forEach { runCatching { it.close() } }
+        channels.forEach { ignoringFailure { it.close() } }
         channels.clear()
     }
 }

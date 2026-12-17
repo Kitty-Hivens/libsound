@@ -296,7 +296,7 @@ class DBusConnection private constructor(
         }
 
     private fun release(message: MemorySegment) {
-        runCatching { symbols.handle("dbus_message_unref").invokeExact(message) as Unit }
+        ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(message) as Unit }
     }
 
     /**
@@ -335,7 +335,7 @@ class DBusConnection private constructor(
                 timeoutMillis = timeout,
                 onError = onError,
             )
-            runCatching { symbols.handle("dbus_connection_flush").invokeExact(connection) as Unit }
+            ignoringFailure { symbols.handle("dbus_connection_flush").invokeExact(connection) as Unit }
         } finally {
             release(message)
         }
@@ -360,7 +360,7 @@ class DBusConnection private constructor(
             // future: a refusal that cannot be read is still a refusal.
             val refusal = runCatching { errorOf(message) }.getOrDefault("an error reply that could not be read")
             log.debug("round trip answered with an error: {}", refusal)
-            waiting.onError?.let { report -> runCatching { report(refusal) } }
+            waiting.onError?.let { report -> ignoringFailure { report(refusal) } }
             waiting.future.complete(null)
             release(message)
         } else if (!waiting.future.complete(message)) {
@@ -376,7 +376,7 @@ class DBusConnection private constructor(
     private fun errorOf(message: MemorySegment): String = Arena.ofConfined().use { call ->
         val error = call.allocate(DBusAbi.ERROR_LAYOUT)
         symbols.handle("dbus_error_init").invokeExact(error) as Unit
-        runCatching { symbols.handle("dbus_set_error_from_message").invokeExact(error, message) as Int }
+        ignoringFailure { symbols.handle("dbus_set_error_from_message").invokeExact(error, message) as Int }
         takeError(symbols, error) ?: "an error reply with no name"
     }
 
@@ -409,7 +409,7 @@ class DBusConnection private constructor(
     }
 
     private fun fail(waiting: PendingReply, why: String) {
-        waiting.onError?.let { report -> runCatching { report(why) } }
+        waiting.onError?.let { report -> ignoringFailure { report(why) } }
         waiting.future.complete(null)
     }
 
@@ -438,7 +438,7 @@ class DBusConnection private constructor(
                 }
                 if (reply.address() == 0L) null else reply
             } finally {
-                runCatching { symbols.handle("dbus_message_unref").invokeExact(message) as Unit }
+                ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(message) as Unit }
             }
         }
 
@@ -643,7 +643,7 @@ class DBusConnection private constructor(
                     } catch (t: Throwable) {
                         log.warn("handler threw, dropping message: {}", t.message)
                     } finally {
-                        runCatching { unref.invokeExact(message) as Unit }
+                        ignoringFailure { unref.invokeExact(message) as Unit }
                     }
                 }
                 val nextDueNanos = expireOverdue(System.nanoTime())
@@ -665,7 +665,7 @@ class DBusConnection private constructor(
         // Final drain, so nothing queued during shutdown is leaked to libdbus.
         while (true) {
             val leftover = outgoing.poll() ?: break
-            runCatching { unref.invokeExact(leftover) as Unit }
+            ignoringFailure { unref.invokeExact(leftover) as Unit }
         }
         // And every round trip still on the wire, here rather than in close,
         // because the table belongs to this thread.
@@ -701,13 +701,13 @@ class DBusConnection private constructor(
             } catch (t: Throwable) {
                 log.warn("send failed, dropping message: {}", t.message)
             } finally {
-                runCatching { unref.invokeExact(message) as Unit }
+                ignoringFailure { unref.invokeExact(message) as Unit }
             }
         }
         // One flush for the whole batch rather than one per message: the flush
         // is the expensive half, and a burst of property changes is the normal
         // case for a media session.
-        if (sentAny) runCatching { flush.invokeExact(connection) as Unit }
+        if (sentAny) ignoringFailure { flush.invokeExact(connection) as Unit }
     }
 
     private fun dispatch(message: MemorySegment) {
@@ -769,7 +769,7 @@ class DBusConnection private constructor(
             if ((symbols.handle("dbus_error_is_set").invokeExact(error) as Int) == 0) return null
             val name = error.get(ValueLayout.ADDRESS, 0).readCString()
             val message = error.get(ValueLayout.ADDRESS, 8).readCString()
-            runCatching { symbols.handle("dbus_error_free").invokeExact(error) as Unit }
+            ignoringFailure { symbols.handle("dbus_error_free").invokeExact(error) as Unit }
             return listOfNotNull(name, message).joinToString(": ").ifEmpty { null }
         }
 
@@ -777,7 +777,7 @@ class DBusConnection private constructor(
             if ((symbols.handle("dbus_error_is_set").invokeExact(error) as Int) != 0) {
                 // libdbus heap-allocates the name and message, and a confined arena
                 // does not own them.
-                runCatching { symbols.handle("dbus_error_free").invokeExact(error) as Unit }
+                ignoringFailure { symbols.handle("dbus_error_free").invokeExact(error) as Unit }
             }
         }
 
@@ -812,8 +812,8 @@ class DBusConnection private constructor(
             }.getOrElse {
                 log.debug("{} unavailable: {}", busName, it.message)
                 if (connection.address() != 0L) {
-                    runCatching { symbols.handle("dbus_connection_close").invokeExact(connection) as Unit }
-                    runCatching { symbols.handle("dbus_connection_unref").invokeExact(connection) as Unit }
+                    ignoringFailure { symbols.handle("dbus_connection_close").invokeExact(connection) as Unit }
+                    ignoringFailure { symbols.handle("dbus_connection_unref").invokeExact(connection) as Unit }
                 }
                 symbols.close()
                 null

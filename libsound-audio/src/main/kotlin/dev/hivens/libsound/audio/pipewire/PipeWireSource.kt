@@ -11,6 +11,7 @@ import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.StreamId
+import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.pulse.PulseStreamHandle
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -309,7 +310,7 @@ internal class PipeWireSource(
         disconnectStream()
         openFormat = null
         captureFailure?.let { log.warn("the capture callback failed at least once: {}", it) }
-        runCatching { stubArena.close() }
+        ignoringFailure { stubArena.close() }
     }
 
     /**
@@ -430,7 +431,7 @@ internal class PipeWireSource(
         unusedState: Int,
         unusedError: MemorySegment,
     ) {
-        runCatching { loop.signal() }
+        ignoringFailure { loop.signal() }
     }
 
     fun onParamChanged(unusedData: MemorySegment, unusedId: Int, unusedParam: MemorySegment) = Unit

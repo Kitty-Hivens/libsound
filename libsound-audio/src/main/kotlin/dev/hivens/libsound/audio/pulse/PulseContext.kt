@@ -1,6 +1,7 @@
 package dev.hivens.libsound.audio.pulse
 
 import dev.hivens.libsound.AudioException
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -101,11 +102,11 @@ internal class PulseContext private constructor(
 
     /** Invoked on the mainloop thread, with its lock already held. */
     fun onNotify(unusedObject: MemorySegment, unusedUserData: MemorySegment) {
-        runCatching { signal() }
+        ignoringFailure { signal() }
     }
 
     fun onDataRequest(unusedStream: MemorySegment, unusedBytes: Long, unusedUserData: MemorySegment) {
-        runCatching { signal() }
+        ignoringFailure { signal() }
     }
 
     /**
@@ -261,7 +262,7 @@ internal class PulseContext private constructor(
                 log.debug("PulseAudio unavailable: {}", e.message)
                 // Unwind in the reverse order of construction. The arena goes
                 // last for the same reason it does in close().
-                runCatching {
+                ignoringFailure {
                     if (context.address() != 0L) {
                         // Under the lock, for the same reason as close(): the
                         // mainloop is already running by this point.
@@ -274,7 +275,7 @@ internal class PulseContext private constructor(
                         }
                     }
                 }
-                runCatching {
+                ignoringFailure {
                     if (mainloop.address() != 0L) {
                         lib.handle("pa_threaded_mainloop_stop").invokeExact(mainloop) as Unit
                         lib.handle("pa_threaded_mainloop_free").invokeExact(mainloop) as Unit
