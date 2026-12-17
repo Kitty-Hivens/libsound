@@ -7,6 +7,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -458,7 +459,7 @@ internal class WasapiSink(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        runCatching {
+        ignoringFailure {
             com.ensureComOnThisThread()
             synchronized(interfaceLock) {
                 if (running && client.address() != 0L) callClient(WasapiAbi.CLIENT_STOP)

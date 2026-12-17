@@ -109,7 +109,7 @@ public object VolumeMixers {
                 "a mixer was passed over: it does not offer {}",
                 missing.joinToString(", ") { it.name },
             )
-            runCatching { candidate.close() }
+            ignoringFailure { candidate.close() }
             null
         }
         when {

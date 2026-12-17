@@ -4,6 +4,9 @@ import com.vanniktech.maven.publish.JavadocJar
 import com.vanniktech.maven.publish.KotlinJvm
 import com.vanniktech.maven.publish.MavenPublishBaseExtension
 import com.vanniktech.maven.publish.SourcesJar
+import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
+import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
+import org.jetbrains.kotlin.gradle.dsl.ReturnValueCheckerMode
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
@@ -55,6 +58,23 @@ subprojects {
     // errors none of them ever caches green.
     tasks.withType<KotlinCompile>().configureEach {
         compilerOptions.allWarningsAsErrors.set(true)
+    }
+
+    // Kotlin 2.5's unused return value checker stays on for the published code,
+    // where a dropped answer is a defect somebody else gets to find, and is off
+    // for everything else, which is what the Kotlin documentation's own example
+    // does. A suite calls a thing to see that it does not throw and has no use
+    // for what it returned, and a fixture asserts on the call rather than on the
+    // value: holding those to the rule would mean writing the discard out by
+    // hand a hundred times in code no consumer compiles against.
+    //
+    // What the main source sets say instead is ignoringFailure, one per module,
+    // which is the cleanup paths saying plainly what they always meant.
+    plugins.withId("org.jetbrains.kotlin.jvm") {
+        extensions.configure<KotlinJvmProjectExtension> {
+            @OptIn(ExperimentalKotlinGradlePluginApi::class)
+            returnValueCheckerModeForTests.set(ReturnValueCheckerMode.Disabled)
+        }
     }
 
     // A public symbol with no documentation is a gap a reader finds instead of

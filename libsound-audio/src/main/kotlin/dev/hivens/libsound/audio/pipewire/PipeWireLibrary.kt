@@ -1,5 +1,6 @@
 package dev.hivens.libsound.audio.pipewire
 
+import dev.hivens.libsound.audio.ignoringFailure
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -43,7 +44,7 @@ internal class PipeWireLibrary private constructor(
         handles[name] ?: error("libpipewire handle not loaded: $name. Add it to LOAD_SET.")
 
     fun close() {
-        runCatching { arena.close() }
+        ignoringFailure { arena.close() }
     }
 
     companion object {
@@ -192,7 +193,7 @@ internal class PipeWireLibrary private constructor(
             val library = PipeWireLibrary(arena, lookup, handles)
             // Once per process. Calling it twice is documented as harmless and
             // this is the only path that reaches it.
-            runCatching {
+            ignoringFailure {
                 library.handle("pw_init").invokeExact(MemorySegment.NULL, MemorySegment.NULL) as Unit
             }
             return library

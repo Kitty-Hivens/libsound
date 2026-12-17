@@ -7,6 +7,7 @@ import dev.hivens.libsound.PlaybackState
 import dev.hivens.libsound.SessionCommand
 import dev.hivens.libsound.SessionConfig
 import dev.hivens.libsound.SessionState
+import dev.hivens.libsound.session.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -142,11 +143,11 @@ internal class MpNowPlayingSession private constructor(
         handlers.clear()
         lastPublished = null
         dispatch.shutdown()
-        runCatching { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
         updating.withLock {
             // Clearing first: a session left published is a player the desktop
             // still offers to drive after this process stopped answering.
-            runCatching {
+            ignoringFailure {
                 objc.send(centre, MediaPlayerAbi.SEL_SET_NOW_PLAYING_INFO, MemorySegment.NULL)
                 objc.sendLong(centre, MediaPlayerAbi.SEL_SET_PLAYBACK_STATE, MediaPlayerAbi.PLAYBACK_STATE_STOPPED)
             }

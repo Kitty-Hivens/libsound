@@ -121,7 +121,7 @@ public object AudioBackends {
             )
             // Closed rather than left attached. A backend that opened is a
             // connection the server is holding and a row in somebody's mixer.
-            runCatching { candidate.close() }
+            ignoringFailure { candidate.close() }
             null
         }
         if (backend == null) {

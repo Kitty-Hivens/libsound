@@ -14,6 +14,7 @@ import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -153,7 +154,7 @@ internal class WasapiBackend private constructor(
         channels.closeAll()
         deviceListeners.clear()
         eventDispatch.shutdownNow()
-        runCatching { unregisterNotifications() }
+        ignoringFailure { unregisterNotifications() }
         com.release(enumerator)
         com.close()
     }

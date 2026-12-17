@@ -27,6 +27,7 @@ import dev.hivens.libsound.dbus.readString
 import dev.hivens.libsound.dbus.readStringArray
 import dev.hivens.libsound.dbus.recurse
 import dev.hivens.libsound.dbus.recurseOrNull
+import dev.hivens.libsound.session.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.MemorySegment
@@ -197,7 +198,10 @@ internal class MprisReader private constructor(
             unseen.forEachIndexed { at, name ->
                 val owner = first[held.size + at] as String? ?: return@forEachIndexed
                 owners[owner] = name
-                listing.getOrPut(owner) { mutableListOf() }
+                // The bucket rather than what is in it: a row nobody has an
+                // answer for yet still needs somewhere for the changes arriving
+                // meanwhile to land.
+                if (owner !in listing) listing[owner] = mutableListOf()
                 owned[name] = owner
             }
         }
@@ -334,7 +338,7 @@ internal class MprisReader private constructor(
                 symbols.appendInt64(call, iter, argument)
             }
             val reply = ask(message) ?: return@use false
-            runCatching { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+            ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
             true
         }
     }
@@ -353,8 +357,8 @@ internal class MprisReader private constructor(
         // player that is never going to answer.
         appearances.shutdownNow()
         dispatch.shutdown()
-        runCatching { appearances.awaitTermination(2, TimeUnit.SECONDS) }
-        runCatching { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { appearances.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
         bus.close()
     }
 
@@ -582,7 +586,7 @@ internal class MprisReader private constructor(
             }
             symbols.readStringArray(call, iter)
         } finally {
-            runCatching { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+            ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
         }
     }
 
@@ -665,7 +669,7 @@ internal class MprisReader private constructor(
             try {
                 runCatching { question.read(reply) }.getOrNull()
             } finally {
-                runCatching { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+                ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
             }
         }
     }
@@ -883,7 +887,7 @@ internal class MprisReader private constructor(
         symbols.appendString(call, iter, DBusAbi.TYPE_STRING, property)
         value(iter)
         val reply = ask(message) ?: return false
-        runCatching { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+        ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
         return true
     }
 

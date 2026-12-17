@@ -6,6 +6,7 @@ import dev.hivens.libsound.AudioSink
 import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.FloatControl
@@ -109,9 +110,9 @@ internal class JavaSoundSink(
         // A reopen drops the old line first. Without this the previous line
         // keeps the device and its buffered tail.
         line?.let { old ->
-            runCatching { old.stop() }
-            runCatching { old.flush() }
-            runCatching { old.close() }
+            ignoringFailure { old.stop() }
+            ignoringFailure { old.flush() }
+            ignoringFailure { old.close() }
         }
         // Cleared before the new line is built, not after: a failure below must
         // not leave isOpen answering true and format handing back the previous
@@ -252,9 +253,9 @@ internal class JavaSoundSink(
             // stop before close so a write parked inside the line returns. This
             // is the only lever JavaSound offers, because the wait belongs to
             // the JDK rather than to us.
-            runCatching { current.stop() }
-            runCatching { current.flush() }
-            runCatching { current.close() }
+            ignoringFailure { current.stop() }
+            ignoringFailure { current.flush() }
+            ignoringFailure { current.close() }
         }
     }
 

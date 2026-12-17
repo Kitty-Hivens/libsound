@@ -30,6 +30,7 @@ import dev.hivens.libsound.dbus.readInt64
 import dev.hivens.libsound.dbus.readString
 import dev.hivens.libsound.dbus.recurseOrNull
 import dev.hivens.libsound.dbus.variant
+import dev.hivens.libsound.session.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.MemorySegment
@@ -174,8 +175,8 @@ internal class MprisSession private constructor(
         // Before the bus goes: a command in flight calls back into this object,
         // and the arena the bus frees is the one those calls go through.
         dispatch.shutdown()
-        runCatching { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
-        runCatching { bus.releaseName(busName) }
+        ignoringFailure { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
+        ignoringFailure { bus.releaseName(busName) }
         bus.close()
     }
 
@@ -326,7 +327,7 @@ internal class MprisSession private constructor(
             val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
             symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
             if (!appendProperty(call, replyIter, iface, property, state)) {
-                runCatching { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+                ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
                 replyError(message, ERROR_UNKNOWN_PROPERTY, "No such property $iface.$property")
                 return
             }

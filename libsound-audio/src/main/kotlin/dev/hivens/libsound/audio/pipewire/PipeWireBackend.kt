@@ -14,6 +14,7 @@ import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.audio.BufferRequests
 import dev.hivens.libsound.audio.OpenChannels
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 
 /**
@@ -134,7 +135,7 @@ internal class PipeWireBackend private constructor(
     override fun close() {
         if (!channels.claim()) return
         channels.closeAll()
-        runCatching { registry.close() }
+        ignoringFailure { registry.close() }
         // Every stream is destroyed before the loop is stopped, and the loop is
         // stopped before the arena holding the upcall stubs is freed.
         loop.close()
@@ -222,7 +223,7 @@ internal class PipeWireBackend private constructor(
                 // throw after it opened has to unwind that too. Closing only
                 // the streams' loop would leave a second one running for the
                 // life of the process.
-                opened?.let { registry -> runCatching { registry.close() } }
+                opened?.let { registry -> ignoringFailure { registry.close() } }
                 loop.close()
                 null
             }

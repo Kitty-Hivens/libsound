@@ -9,6 +9,7 @@ import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.PcmRingBuffer
 import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -528,7 +529,7 @@ internal class PipeWireSink(
         renderFailure?.let { log.warn("the process callback failed at least once: {}", it) }
         // Only here. The stream is destroyed, so no callback can be in flight
         // and nothing native still holds a pointer into this arena.
-        runCatching { stubArena.close() }
+        ignoringFailure { stubArena.close() }
     }
 
     /**
@@ -642,7 +643,7 @@ internal class PipeWireSink(
         unusedState: Int,
         unusedError: MemorySegment,
     ) {
-        runCatching {
+        ignoringFailure {
             // On the loop's own thread with its lock held, which is the only
             // place the stream pointer may be read, and by the time a state has
             // changed at all the node it asks about exists.
