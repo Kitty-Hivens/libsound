@@ -412,46 +412,6 @@ jobs:
           SH
           dbus-run-session -- bash /tmp/native-run.sh
 
-  # The metadata for the platforms whose calls no Linux runner makes.
-  #
-  # It records rather than checks, and the difference is the point: a check
-  # needs metadata in the jar, and the only machine that can produce macOS
-  # metadata is a macOS one. So this runs the same check programs on the JVM
-  # under the tracing agent and uploads what they recorded, which is what gets
-  # merged into the jars by tools/native-metadata/merge.py. Once the CoreAudio
-  # and now-playing shapes are in, this row gains the image half the Linux row
-  # already has.
-  #
-  # continue-on-error because nothing here is a promise yet. docs/TESTING.md
-  # says what to do with the artifact.
-  native-metadata-macos:
-    name: GraalVM metadata (macOS, recorded not checked)
-    runs-on: macos-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - uses: graalvm/setup-graalvm@v1
-        with:
-          java-version: ${{ env.GRAALVM_VERSION }}
-          distribution: ${{ env.GRAALVM_DISTRIBUTION }}
-      - uses: gradle/actions/setup-gradle@v6
-
-      - name: Record what the check programs and the suites touch
-        env:
-          LIBSOUND_REQUIRE: coreaudio,nowplaying
-        run: |
-          ./gradlew --no-daemon --stacktrace \
-            :libsound-audio:nativeAgentRun :libsound-audio:nativeAgentTest \
-            :libsound-session:nativeAgentRun :libsound-session:nativeAgentTest
-
-      - name: Upload the recording
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-agent-macos
-          path: '*/build/native-agent/**/reachability-metadata.json'
-          retention-days: 30
-
   # NixOS conditions, and the dev shell that answers them.
   #
   # Two things in one row. The nix image has no libpulse outside the store, so

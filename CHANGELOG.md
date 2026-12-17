@@ -24,8 +24,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   programs are then built as images and run, because on the JVM every shape
   links and an image is the only place a gap appears. CI does both on Linux on
   every push: the native PipeWire path, libpulse, both mixers, the fallback,
-  MPRIS and the bus. macOS is recorded and not yet checked, and Windows has
-  neither half yet, so those jars carry the Linux calls alone.
+  MPRIS and the bus. macOS is recorded by a workflow of its own, on demand and
+  monthly, and not yet checked; Windows has neither half yet; so those jars carry
+  the Linux calls alone.
 - `nativeAgentRun`, `nativeAgentTest`, `nativeCheckBuild` and `nativeCheck` on
   the modules that reach a platform library, and `tools/native-metadata/merge.py`,
   which turns what the agent recorded into one jar's metadata. The agent records

@@ -265,9 +265,13 @@ so the common ones belong to several modules at once, and handing each to one ja
 would make every image depend on another jar's file.
 
 **macOS and Windows are recorded and not yet checked.** The CoreAudio, SMTC and
-now-playing shapes can only be recorded on those platforms. CI runs the agent on
-a macOS runner and uploads what it recorded as `native-agent-macos`, which is
-what `merge.py` takes as its `--agent` argument. Windows has no row at all for
+now-playing shapes can only be recorded on those platforms. A workflow of its
+own, `native-metadata.yml`, runs the agent on a macOS runner and uploads what it
+recorded as `native-agent-macos`, which is what `merge.py` takes as its `--agent`
+argument. It runs on demand and once a month rather than on every push: a
+recording is wanted when the surface changes, a macOS runner costs ten times what
+a Linux one does, and a third macOS job in CI was not always granted a runner,
+which starved the row that tests the CoreAudio backend for real. Windows has no row at all for
 it: `native-image` needs MSVC, which the wine row has not got, and a Windows
 machine running the tasks above is what will produce it. Until each lands, those
 jars describe the Linux calls and nothing more, and an image on those platforms
