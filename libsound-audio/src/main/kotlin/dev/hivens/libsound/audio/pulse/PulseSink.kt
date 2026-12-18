@@ -163,18 +163,11 @@ internal class PulseSink(
      * The arena is the library's, which outlives the mainloop thread, and a
      * stub allocated per open would leave one behind on every track change.
      */
-    private val underflowStub: MemorySegment by lazy { notifyStub("onUnderflow") }
+    private val underflowStub: MemorySegment by lazy { PulseShapes.SINK_UNDERFLOW.stub(this, lib.arena) }
 
-    private val overflowStub: MemorySegment by lazy { notifyStub("onOverflow") }
+    private val overflowStub: MemorySegment by lazy { PulseShapes.SINK_OVERFLOW.stub(this, lib.arena) }
 
-    private fun notifyStub(method: String): MemorySegment = Linker.nativeLinker().upcallStub(
-        MethodHandles.lookup().findVirtual(
-            PulseSink::class.java, method,
-            MethodType.methodType(Void.TYPE, MemorySegment::class.java, MemorySegment::class.java),
-        ).bindTo(this),
-        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-        lib.arena,
-    )
+
 
     // Public rather than internal although nothing outside calls them: Kotlin
     // mangles an internal name and findVirtual looks up what is written.

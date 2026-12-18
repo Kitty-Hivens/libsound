@@ -681,43 +681,15 @@ internal class PipeWireSink(
         struct.set(ValueLayout.JAVA_INT, SpaAbi.STREAM_EVENTS_VERSION, SpaAbi.VERSION_STREAM_EVENTS)
         struct.set(
             addr, SpaAbi.STREAM_EVENTS_PROCESS,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireSink::class.java, "onProcess",
-                    MethodType.methodType(Void.TYPE, MemorySegment::class.java),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr),
-                stubArena,
-            ),
+            PipeWireShapes.SINK_PROCESS.stub(this, stubArena),
         )
         struct.set(
             addr, SpaAbi.STREAM_EVENTS_STATE_CHANGED,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireSink::class.java, "onStateChanged",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java,
-                        Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                        MemorySegment::class.java,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr, i32, i32, addr),
-                stubArena,
-            ),
+            PipeWireShapes.SINK_STATE_CHANGED.stub(this, stubArena),
         )
         struct.set(
             addr, SpaAbi.STREAM_EVENTS_PARAM_CHANGED,
-            linker.upcallStub(
-                lookup.findVirtual(
-                    PipeWireSink::class.java, "onParamChanged",
-                    MethodType.methodType(
-                        Void.TYPE, MemorySegment::class.java,
-                        Int::class.javaPrimitiveType, MemorySegment::class.java,
-                    ),
-                ).bindTo(this),
-                FunctionDescriptor.ofVoid(addr, i32, addr),
-                stubArena,
-            ),
+            PipeWireShapes.SINK_PARAM_CHANGED.stub(this, stubArena),
         )
         struct
     }

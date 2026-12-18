@@ -478,17 +478,12 @@ internal class WasapiSink(
         val result = if (requested == null) {
             com.method(
                 enumerator, WasapiAbi.GET_DEFAULT_AUDIO_ENDPOINT,
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                ),
+                WasapiShapes.TWO_INTS_OUT,
             ).invokeExact(enumerator, WasapiAbi.E_RENDER, WasapiAbi.E_CONSOLE, out) as Int
         } else {
             com.method(
                 enumerator, WasapiAbi.GET_DEVICE,
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                ),
+                WasapiShapes.IN_OUT,
             ).invokeExact(enumerator, WasapiCom.wide(call, requested.value), out) as Int
         }
         hr(result, "IMMDeviceEnumerator::GetDevice")
@@ -499,10 +494,7 @@ internal class WasapiSink(
         val out = call.allocate(ValueLayout.ADDRESS)
         val result = com.method(
             target, WasapiAbi.DEVICE_ACTIVATE,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-            ),
+            WasapiShapes.ACTIVATE,
         ).invokeExact(
             target, WasapiCom.guid(call, WasapiAbi.IID_AUDIO_CLIENT),
             WasapiAbi.CLSCTX_ALL, MemorySegment.NULL, out,
@@ -584,10 +576,7 @@ internal class WasapiSink(
             WasapiAbi.STREAMFLAGS_NOPERSIST
         val result = com.method(
             audioClient, WasapiAbi.CLIENT_INITIALIZE,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-            ),
+            WasapiShapes.CLIENT_INITIALIZE,
         ).invokeExact(
             audioClient, WasapiAbi.SHAREMODE_SHARED, flags,
             duration, 0L, wfx, MemorySegment.NULL,
@@ -612,9 +601,7 @@ internal class WasapiSink(
         val out = call.allocate(ValueLayout.ADDRESS)
         val result = com.method(
             audioClient, WasapiAbi.CLIENT_GET_SERVICE,
-            FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-            ),
+            WasapiShapes.IN_OUT,
         ).invokeExact(audioClient, WasapiCom.guid(call, iid), out) as Int
         if (result != WasapiAbi.S_OK) return null
         val pointer = out.get(ValueLayout.ADDRESS, 0)
@@ -637,14 +624,14 @@ internal class WasapiSink(
         runCatching {
             com.method(
                 session, WasapiAbi.SESSION_CONTROL_SET_DISPLAY_NAME,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+                WasapiShapes.IN_OUT,
             ).invokeExact(session, WasapiCom.wide(call, config.applicationName), MemorySegment.NULL) as Int
         }.onFailure { log.debug("SetDisplayName failed: {}", it.message) }
         val icon = config.iconName ?: return
         runCatching {
             com.method(
                 session, WasapiAbi.SESSION_CONTROL_SET_ICON_PATH,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+                WasapiShapes.IN_OUT,
             ).invokeExact(session, WasapiCom.wide(call, icon), MemorySegment.NULL) as Int
         }.onFailure { log.debug("SetIconPath failed: {}", it.message) }
     }
@@ -656,7 +643,7 @@ internal class WasapiSink(
         hr(
             com.method(
                 audioClient, WasapiAbi.CLIENT_GET_BUFFER_SIZE,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+                WasapiShapes.OUT,
             ).invokeExact(audioClient, out) as Int,
             "IAudioClient::GetBufferSize",
         )
@@ -679,7 +666,7 @@ internal class WasapiSink(
         hr(
             com.method(
                 audioClock, WasapiAbi.CLOCK_GET_FREQUENCY,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+                WasapiShapes.OUT,
             ).invokeExact(audioClock, out) as Int,
             "IAudioClock::GetFrequency",
         )
@@ -709,7 +696,7 @@ internal class WasapiSink(
         if (audioClient.address() == 0L) return WasapiAbi.S_OK
         return com.method(
             audioClient, slot,
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
+            WasapiShapes.SELF,
         ).invokeExact(audioClient) as Int
     }
 
@@ -724,7 +711,7 @@ internal class WasapiSink(
         runCatching {
             com.method(
                 volume, WasapiAbi.VOLUME_SET_MASTER,
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT, ValueLayout.ADDRESS),
+                WasapiShapes.FLOAT_CONTEXT,
             ).invokeExact(volume, volumeValue, MemorySegment.NULL) as Int
         }.onFailure { log.debug("SetMasterVolume failed: {}", it.message) }
     }
@@ -769,19 +756,19 @@ internal class WasapiSink(
 
         /** `HRESULT f(this, out)`: GetCurrentPadding, GetStreamLatency. */
         val HR_OUT: FunctionDescriptor =
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+            WasapiShapes.OUT
 
         /** `IAudioRenderClient::GetBuffer(this, frames, out)`. */
         val GET_BUFFER: FunctionDescriptor =
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
+            WasapiShapes.INT_OUT
 
         /** `IAudioRenderClient::ReleaseBuffer(this, frames, flags)`. */
         val RELEASE_BUFFER: FunctionDescriptor =
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+            WasapiShapes.TWO_INTS
 
         /** `IAudioClock::GetPosition(this, position, qpc)`. */
         val GET_POSITION: FunctionDescriptor =
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+            WasapiShapes.IN_OUT
 
         /** Below this every platform agrees, so there is nothing to place and nothing to refuse. */
         const val UNIVERSAL_CHANNELS = 2

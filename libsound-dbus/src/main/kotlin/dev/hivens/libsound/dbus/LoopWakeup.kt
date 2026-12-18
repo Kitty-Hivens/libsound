@@ -151,28 +151,34 @@ internal class LoopWakeup private constructor(
  * loaded before anything here runs, and naming it would mean choosing between
  * glibc's soname and musl's.
  */
-private object Libc {
+internal object Libc {
 
     private val linker = Linker.nativeLinker()
     private val lookup = linker.defaultLookup()
 
+    /**
+     * The five calls and their shapes, declared rather than discovered, so the
+     * native image metadata can be rendered from them on a machine that never
+     * loads them. `NativeImageMetadataTest` reads this.
+     */
+    internal val DESCRIPTORS: Map<String, FunctionDescriptor> = mapOf(
+        // nfds_t is an unsigned long and ssize_t a long, so both cross as
+        // a Java long rather than as the int they resemble.
+        "poll" to FunctionDescriptor.of(
+            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+        ),
+        "eventfd" to FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+        "read" to FunctionDescriptor.of(
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+        ),
+        "write" to FunctionDescriptor.of(
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+        ),
+        "close" to FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
+    )
+
     private val handles: Map<String, MethodHandle> = buildMap {
-        val descriptors = mapOf(
-            // nfds_t is an unsigned long and ssize_t a long, so both cross as
-            // a Java long rather than as the int they resemble.
-            "poll" to FunctionDescriptor.of(
-                ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
-            ),
-            "eventfd" to FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
-            "read" to FunctionDescriptor.of(
-                ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
-            ),
-            "write" to FunctionDescriptor.of(
-                ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
-            ),
-            "close" to FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT),
-        )
-        descriptors.forEach { (name, descriptor) ->
+        DESCRIPTORS.forEach { (name, descriptor) ->
             lookup.find(name).ifPresent { symbol -> put(name, linker.downcallHandle(symbol, descriptor)) }
         }
     }

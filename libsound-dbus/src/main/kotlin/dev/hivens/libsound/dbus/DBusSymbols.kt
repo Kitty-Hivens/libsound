@@ -48,7 +48,16 @@ class DBusSymbols private constructor(
         private val ADDR = ValueLayout.ADDRESS
         private val I32 = ValueLayout.JAVA_INT
 
-        private val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
+        /**
+         * Every symbol this module binds, with the shape it is bound at.
+         *
+         * Declared rather than discovered, and that is what lets the native
+         * image metadata be rendered from the code on any machine:
+         * `NativeImageMetadataTest` reads [DOWNCALL_DESCRIPTORS] below without
+         * loading libdbus, so a shape added here reaches the shipped file
+         * whatever the test ran on.
+         */
+        internal val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
             // Connection lifecycle. Private, never the process-shared one: this
             // backend drains the bus with its own pop_message loop, and a shared
             // connection's single incoming queue would let another libdbus user
@@ -119,6 +128,17 @@ class DBusSymbols private constructor(
             Triple("dbus_set_error_from_message", I32, listOf(ADDR, ADDR)),
         )
 
+        /** The shape of each symbol above, which is what a native image registers. */
+        internal val DOWNCALL_DESCRIPTORS: List<FunctionDescriptor> =
+            LOAD_SET.map { (_, ret, args) -> descriptorOf(ret, args) }
+
+        private fun descriptorOf(ret: MemoryLayout?, args: List<MemoryLayout>): FunctionDescriptor =
+            if (ret == null) {
+                FunctionDescriptor.ofVoid(*args.toTypedArray())
+            } else {
+                FunctionDescriptor.of(ret, *args.toTypedArray())
+            }
+
         /**
          * Load libdbus and bind every symbol.
          *
@@ -146,12 +166,7 @@ class DBusSymbols private constructor(
                     arena.close()
                     return null
                 }
-                val descriptor = if (ret == null) {
-                    FunctionDescriptor.ofVoid(*args.toTypedArray())
-                } else {
-                    FunctionDescriptor.of(ret, *args.toTypedArray())
-                }
-                handles[name] = linker.downcallHandle(symbol, descriptor)
+                handles[name] = linker.downcallHandle(symbol, descriptorOf(ret, args))
             }
             return DBusSymbols(arena, handles)
         }

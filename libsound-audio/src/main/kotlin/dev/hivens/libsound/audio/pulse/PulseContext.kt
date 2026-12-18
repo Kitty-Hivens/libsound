@@ -70,28 +70,8 @@ internal class PulseContext private constructor(
      * the failure would look like a random stall rather than a wiring mistake.
      */
     private fun installStubs() {
-        val linker = Linker.nativeLinker()
-        val lookup = MethodHandles.lookup()
-        val notify = lookup.findVirtual(
-            PulseContext::class.java, "onNotify",
-            MethodType.methodType(Void.TYPE, MemorySegment::class.java, MemorySegment::class.java),
-        ).bindTo(this)
-        val writeRequest = lookup.findVirtual(
-            PulseContext::class.java, "onDataRequest",
-            MethodType.methodType(
-                Void.TYPE, MemorySegment::class.java, Long::class.javaPrimitiveType, MemorySegment::class.java,
-            ),
-        ).bindTo(this)
-        notifyStub = linker.upcallStub(
-            notify,
-            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-            lib.arena,
-        )
-        requestStub = linker.upcallStub(
-            writeRequest,
-            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS),
-            lib.arena,
-        )
+        notifyStub = PulseShapes.CONTEXT_NOTIFY.stub(this, lib.arena)
+        requestStub = PulseShapes.CONTEXT_DATA_REQUEST.stub(this, lib.arena)
     }
 
     // Public, not internal, although the class is internal and nothing outside

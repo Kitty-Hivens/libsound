@@ -80,10 +80,8 @@ internal class WinRt private constructor(
      */
     fun queryInterface(iface: MemorySegment, iid: String): MemorySegment? = Arena.ofConfined().use { call ->
         val out = call.allocate(ValueLayout.ADDRESS)
-        val hr = method(
-            iface, SmtcAbi.QUERY_INTERFACE,
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-        ).invokeExact(iface, guid(call, iid), out) as Int
+        val hr = method(iface, SmtcAbi.QUERY_INTERFACE, SmtcAbi.HRESULT_OF_THREE)
+            .invokeExact(iface, guid(call, iid), out) as Int
         if (hr != S_OK) return null
         out.get(ValueLayout.ADDRESS, 0).takeIf { it.address() != 0L }
     }
@@ -91,8 +89,7 @@ internal class WinRt private constructor(
     fun release(iface: MemorySegment?) {
         if (iface == null || iface.address() == 0L) return
         ignoringFailure {
-            method(iface, SmtcAbi.RELEASE, FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
-                .invokeExact(iface) as Int
+            method(iface, SmtcAbi.RELEASE, SmtcAbi.HRESULT_OF_ONE).invokeExact(iface) as Int
         }
     }
 
@@ -245,7 +242,7 @@ internal class WinRt private constructor(
         private val I32 = ValueLayout.JAVA_INT
         private val I16 = ValueLayout.JAVA_SHORT
 
-        private val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
+        internal val LOAD_SET: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
             // combase: the WinRT runtime itself.
             Triple("RoInitialize", I32, listOf(I32)),
             Triple("RoUninitialize", null, emptyList()),
@@ -259,6 +256,21 @@ internal class WinRt private constructor(
             Triple("DestroyWindow", I32, listOf(ADDR)),
             Triple("GetModuleHandleW", ADDR, listOf(ADDR)),
         )
+
+        /**
+         * The shape of each symbol above, read by `ForeignSurface` on any
+         * platform so the shipped metadata carries the Windows calls whatever
+         * machine rendered it.
+         */
+        internal val DOWNCALL_DESCRIPTORS: List<FunctionDescriptor> =
+            LOAD_SET.map { (_, ret, args) -> descriptorOf(ret, args) }
+
+        private fun descriptorOf(ret: MemoryLayout?, args: List<MemoryLayout>): FunctionDescriptor =
+            if (ret == null) {
+                FunctionDescriptor.ofVoid(*args.toTypedArray())
+            } else {
+                FunctionDescriptor.of(ret, *args.toTypedArray())
+            }
 
         private val LIBRARIES = listOf("combase.dll", "user32.dll", "kernel32.dll")
 
@@ -280,12 +292,7 @@ internal class WinRt private constructor(
                     arena.close()
                     return null
                 }
-                val descriptor = if (ret == null) {
-                    FunctionDescriptor.ofVoid(*args.toTypedArray())
-                } else {
-                    FunctionDescriptor.of(ret, *args.toTypedArray())
-                }
-                handles[name] = linker.downcallHandle(symbol, descriptor)
+                handles[name] = linker.downcallHandle(symbol, descriptorOf(ret, args))
             }
             val runtime = WinRt(arena, handles)
             runtime.user32 = lookups.first { it.find("DefWindowProcW").isPresent }
