@@ -183,8 +183,8 @@ internal class PulseContext private constructor(
          * a reason is logged once at that point rather than thrown.
          */
         fun connectOrNull(applicationName: String): PulseContext? {
-            // Not logged here: solibfinder has said where it looked and which
-            // property points it at the library.
+            // Not logged here: solibfinder says where it looked for a missing
+            // library, and loadOrNull names a missing symbol.
             val lib = PulseLibrary.loadOrNull() ?: return null
             var mainloop = MemorySegment.NULL
             var context = MemorySegment.NULL

@@ -18,8 +18,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   is a new runtime dependency of `libsound-audio` and `libsound-dbus`, and
   `libsound-core` stays without one.
 
-  The line logged when a library is found nowhere now comes from solibfinder,
-  still at info, and names the property that would point at it.
+  The line logged when a library is found nowhere now comes from solibfinder at
+  info, and names the property that would point at it. For libdbus that is new,
+  where nothing above debug said so before.
   `DBusAbi.LIB_CANDIDATES` is gone, as nothing reads it.
 - The `libsound-dbus` and `libsound-session` jars carry their
   `native-image.properties`. 0.4.0 shipped it in `libsound-audio` only, though

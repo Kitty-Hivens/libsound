@@ -3,6 +3,7 @@ package dev.hivens.libsound.audio.pulse
 import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.solibfinder.SoLibFinder
 import dev.hivens.solibfinder.SystemLibrary
+import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -224,6 +225,9 @@ internal class PulseLibrary private constructor(
             val handles = HashMap<String, MethodHandle>(LOAD_SET.size * 2)
             for ((name, ret, args) in LOAD_SET) {
                 val symbol = lookup.find(name).orElse(null) ?: run {
+                    // The library opened, so solibfinder has nothing to say,
+                    // and without this line the backend is passed over silently.
+                    LoggerFactory.getLogger("libsound.Pulse").info("libpulse has no {}, so it is too old for this backend", name)
                     arena.close()
                     return null
                 }
