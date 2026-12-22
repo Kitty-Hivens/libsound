@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- An unwrapped JVM on NixOS reaches libdbus, libpulse and libpipewire. Each was
+  opened by name alone, which is a `dlopen` that searches only what the dynamic
+  linker knows, and NixOS has no system library directory and no cache its
+  glibc reads, so a plain jar there had no bus, no sound server and fell to
+  JavaSound. They are now opened through `dev.hivens:solibfinder`, which asks by
+  name first and, where that finds nothing, tries the library's property
+  (`dev.hivens.libdbus`, `dev.hivens.libpulse`, `dev.hivens.libpipewire`),
+  `java.library.path`, `NIX_LD_LIBRARY_PATH` and the copy other processes of
+  the session have mapped. Nothing changes where the name already worked. It
+  is a new runtime dependency of `libsound-audio` and `libsound-dbus`, and
+  `libsound-core` stays without one.
+
+  The line logged when a library is found nowhere now comes from solibfinder,
+  still at info, and names the property that would point at it.
+  `DBusAbi.LIB_CANDIDATES` is gone, as nothing reads it.
 - The `libsound-dbus` and `libsound-session` jars carry their
   `native-image.properties`. 0.4.0 shipped it in `libsound-audio` only, though
   both modules close shared arenas as well. An image built from

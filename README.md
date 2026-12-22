@@ -218,20 +218,25 @@ Nothing checks a slot index at runtime.
 <details>
   <summary>Distributions: musl, NixOS, and anything else with no /usr/lib</summary>
 
-Every Linux library is opened by **soname** -- `libpulse.so.0`, `libdbus-1.so.3`
--- and never by absolute path. That is what lets a distribution which keeps no
-`/usr/lib` satisfy them through the search path its wrapper sets; a hardcoded
-`/usr/lib/...` would be permanently broken there. The cost is that an unwrapped
-process on such a system finds nothing, so the failure is logged at info and
-names the cause rather than passing a silent null upward.
+Every Linux library is asked for by **soname** first (`libpulse.so.0`,
+`libdbus-1.so.3`, `libpipewire-0.3.so.0`) and never by a hardcoded
+`/usr/lib/...`, which a distribution that keeps no `/usr/lib` could never
+satisfy. Where no name reaches the library,
+[`solibfinder`](https://github.com/Kitty-Hivens/solibfinder) looks further: the
+path in `-Ddev.hivens.libpulse`, `-Ddev.hivens.libdbus` or
+`-Ddev.hivens.libpipewire`, the directories in `java.library.path` and
+`NIX_LD_LIBRARY_PATH`, and the copy other processes of the session have open,
+read from their `/proc/<pid>/maps`. A library found nowhere is logged at info
+with the property that would point at it, and the backend falls back.
 
 **NixOS, measured rather than reasoned about.** On a filesystem where
 `/usr/lib` and `/lib` carry no libpulse at all and the only copy is in the
-store, an unwrapped JVM finds nothing: `dlopen` on a bare soname searches
-`LD_LIBRARY_PATH`, then a cache and a `/usr/lib` that are not there. The library
-says exactly that at info and falls back. Point the search path at the store and
-the same tree runs every Pulse suite -- backend, mixer and contract -- without a
-failure.
+store, `dlopen` on a bare soname finds nothing: it searches `LD_LIBRARY_PATH`,
+then a cache and a `/usr/lib` that are not there. Point the search path at the
+store and the same tree runs every Pulse suite -- backend, mixer and contract --
+without a failure. That stays the dependable answer for a packaged application,
+because the copy another process has open is there only while some process has
+it open.
 
 None of which is particular to this library: it is what any JVM program that
 opens a system library at runtime meets there, and packaging is where it is

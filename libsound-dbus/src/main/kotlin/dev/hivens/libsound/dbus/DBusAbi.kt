@@ -113,7 +113,4 @@ object DBusAbi {
     // -- timeouts --------------------------------------------------------------
 
     const val TIMEOUT_USE_DEFAULT = -1
-
-    /** Library names, in the order the JDK's lookup should try them. */
-    val LIB_CANDIDATES: List<String> = listOf("libdbus-1.so.3", "dbus-1.so.3", "dbus-1")
 }

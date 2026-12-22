@@ -1,11 +1,12 @@
 package dev.hivens.libsound.dbus
 
+import dev.hivens.solibfinder.SoLibFinder
+import dev.hivens.solibfinder.SystemLibrary
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
 import java.lang.foreign.MemoryLayout
 import java.lang.foreign.MemorySegment
-import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
 
@@ -142,6 +143,10 @@ class DBusSymbols private constructor(
         /**
          * Load libdbus and bind every symbol.
          *
+         * Opened through [SoLibFinder], which asks the dynamic linker by name
+         * first and, where that finds nothing, as on NixOS, looks for the
+         * library in the places it lists, and logs why when it finds none.
+         *
          * Returns null when the library is absent or any symbol is missing.
          * Never a partially-bound set: discovering a gap at the call site is how
          * a backend half-works, and half a media session is worse than none.
@@ -153,9 +158,7 @@ class DBusSymbols private constructor(
          */
         fun loadOrNull(): DBusSymbols? {
             val arena = Arena.ofShared()
-            val lookup = DBusAbi.LIB_CANDIDATES.firstNotNullOfOrNull { name ->
-                runCatching { SymbolLookup.libraryLookup(name, arena) }.getOrNull()
-            } ?: run {
+            val lookup = SoLibFinder.open(SystemLibrary.DBUS, arena) ?: run {
                 arena.close()
                 return null
             }

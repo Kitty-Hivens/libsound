@@ -1,6 +1,8 @@
 package dev.hivens.libsound.audio.pipewire
 
 import dev.hivens.libsound.audio.ignoringFailure
+import dev.hivens.solibfinder.SoLibFinder
+import dev.hivens.solibfinder.SystemLibrary
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -15,9 +17,11 @@ import java.lang.invoke.MethodHandle
  * backend needs and no others, no generator, small enough to read in one
  * sitting.
  *
- * The library is loaded by exact soname, for the reason libpulse is: the
- * unversioned `libpipewire-0.3.so` symlink belongs to the development package
- * and is absent on most machines that run the graph perfectly well.
+ * The library is asked for by exact soname first, for the reason libpulse is:
+ * the unversioned `libpipewire-0.3.so` symlink belongs to the development
+ * package and is absent on most machines that run the graph perfectly well.
+ * Where no name reaches it, [SoLibFinder] looks further, as it does for
+ * libpulse.
  *
  * ## Why the surface is this small
  *
@@ -48,9 +52,6 @@ internal class PipeWireLibrary private constructor(
     }
 
     companion object {
-        /** Exact soname first, the bare name only as a development courtesy. */
-        val LIB_CANDIDATES: List<String> = listOf("libpipewire-0.3.so.0", "libpipewire-0.3.so")
-
         /** Everything past the fourth argument of pw_stream_set_control is variadic. */
         const val VARIADIC_FROM = 4
 
@@ -196,9 +197,7 @@ internal class PipeWireLibrary private constructor(
          */
         fun loadOrNull(): PipeWireLibrary? {
             val arena = Arena.ofShared()
-            val lookup = LIB_CANDIDATES.firstNotNullOfOrNull { name ->
-                runCatching { SymbolLookup.libraryLookup(name, arena) }.getOrNull()
-            } ?: run {
+            val lookup = SoLibFinder.open(SystemLibrary.PIPEWIRE, arena) ?: run {
                 arena.close()
                 return null
             }
