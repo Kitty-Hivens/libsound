@@ -6,7 +6,7 @@ slf4j  = "2.0.20"
 
 # Opens libdbus, libpulse and libpipewire where dlopen by name finds nothing,
 # as on NixOS. Shared with libtray, libnotify and libvault.
-solibfinder = "0.1.1"
+solibfinder = "0.1.2"
 
 # The backends' floor: Java 22 is where `java.lang.foreign` (Project Panama)
 # was finalized as JEP 454. Earlier LTSes carry FFM only in preview, which a
