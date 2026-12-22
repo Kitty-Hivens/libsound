@@ -38,6 +38,7 @@ dependencies {
     // the system bus and the difference between asking for low latency and
     // having it.
     implementation(project(":libsound-dbus"))
+    implementation(libs.solibfinder)
     // SLF4J only -- consumers wire their own binding. Backends log at
     // DEBUG/INFO/WARN. Nothing fires at ERROR in normal operation, because
     // failures degrade through the capability query rather than throwing.

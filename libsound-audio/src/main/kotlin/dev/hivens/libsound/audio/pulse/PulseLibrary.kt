@@ -1,12 +1,13 @@
 package dev.hivens.libsound.audio.pulse
 
 import dev.hivens.libsound.audio.ignoringFailure
+import dev.hivens.solibfinder.SoLibFinder
+import dev.hivens.solibfinder.SystemLibrary
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
 import java.lang.foreign.MemoryLayout
 import java.lang.foreign.MemorySegment
-import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
 
@@ -19,10 +20,11 @@ import java.lang.invoke.MethodHandle
  * neither per-stream volume nor device selection, which are two of the three
  * reasons this backend exists.
  *
- * The library is loaded by exact soname. The unversioned `libpulse.so` symlink
- * belongs to the `-dev` package and is absent on most machines that can play
- * audio perfectly well, and loading it by the name a developer sees would make the
- * backend unavailable exactly where it should work.
+ * The library is asked for by exact soname first. The unversioned `libpulse.so`
+ * symlink belongs to the `-dev` package and is absent on most machines that can
+ * play audio perfectly well, and loading it by the name a developer sees would
+ * make the backend unavailable exactly where it should work. Where no name
+ * reaches it, as on NixOS, [SoLibFinder] looks further and logs what it tried.
  */
 internal class PulseLibrary private constructor(
     val arena: Arena,
@@ -40,20 +42,8 @@ internal class PulseLibrary private constructor(
     }
 
     companion object {
-        /**
-         * Loaded by soname, never by absolute path. Exact soname first, the
-         * bare name only as a development courtesy.
-         *
-         * Not only a style choice: a distribution that keeps no `/usr/lib` --
-         * NixOS and its kin -- can satisfy a soname through the search path its
-         * wrapper sets, and could never satisfy a hardcoded one. The cost is
-         * that an unwrapped process there finds nothing, which is why the
-         * failure says so rather than passing a silent null upward.
-         */
         /** Longer than any libpulse error string. A ceiling, not an expectation. */
         private const val STRERROR_MAX_BYTES = 4096L
-
-        val LIB_CANDIDATES = listOf("libpulse.so.0", "libpulse.so", "libpulse.0.dylib")
 
         private val ADDR = ValueLayout.ADDRESS
         private val I32 = ValueLayout.JAVA_INT
@@ -226,9 +216,7 @@ internal class PulseLibrary private constructor(
          */
         fun loadOrNull(): PulseLibrary? {
             val arena = Arena.ofShared()
-            val lookup = LIB_CANDIDATES.firstNotNullOfOrNull { name ->
-                runCatching { SymbolLookup.libraryLookup(name, arena) }.getOrNull()
-            } ?: run {
+            val lookup = SoLibFinder.open(SystemLibrary.PULSE, arena) ?: run {
                 arena.close()
                 return null
             }

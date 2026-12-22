@@ -117,14 +117,8 @@ internal class PipeWireLoop private constructor(
          * and so does one with no sound server at all.
          */
         fun startOrNull(name: String): PipeWireLoop? {
-            val lib = PipeWireLibrary.loadOrNull() ?: run {
-                log.info(
-                    "libpipewire could not be loaded by soname ({}). Either it is not installed, " +
-                        "or it is not on this process's library search path.",
-                    PipeWireLibrary.LIB_CANDIDATES.joinToString(", "),
-                )
-                return null
-            }
+            // Not logged here, for the reason PulseContext gives.
+            val lib = PipeWireLibrary.loadOrNull() ?: return null
             var threadLoop = MemorySegment.NULL
             return runCatching {
                 threadLoop = Arena.ofConfined().use { setup ->
