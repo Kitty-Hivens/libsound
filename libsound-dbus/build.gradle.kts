@@ -45,6 +45,7 @@ dokka {
 
 dependencies {
     api(libs.slf4j.api)
+    implementation(libs.solibfinder)
 
     // No test source set of its own. The suites that exercise this code need a
     // session bus and the gate that turns a missing one into a failure rather
