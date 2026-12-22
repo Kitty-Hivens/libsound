@@ -3,6 +3,16 @@
 All notable changes to libsound will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Fixed
+- The `libsound-dbus` and `libsound-session` jars carry their
+  `native-image.properties`. 0.4.0 shipped it in `libsound-audio` only, though
+  both modules close shared arenas as well. An image built from
+  `libsound-session` without `libsound-audio` on its classpath was therefore
+  built without `SharedArenaSupport`, which GraalVM before JDK 25 leaves off,
+  and a `close()` there could not release its arena.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added
