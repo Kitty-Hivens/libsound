@@ -3,7 +3,7 @@
 All notable changes to libsound will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-23
 
 ### Fixed
 - An unwrapped JVM on NixOS reaches libdbus, libpulse and libpipewire. Each was
@@ -14,8 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   name first and, where that finds nothing, tries the library's property
   (`dev.hivens.libdbus`, `dev.hivens.libpulse`, `dev.hivens.libpipewire`),
   `java.library.path`, `NIX_LD_LIBRARY_PATH` and the copy other processes of
-  the session have mapped. Nothing changes where the name already worked. It
-  is a new runtime dependency of `libsound-audio` and `libsound-dbus`, and
+  the same user have mapped, when nobody else can write to it. Nothing changes
+  where the name already worked. solibfinder 0.1.2 is a new runtime dependency
+  of `libsound-audio` and `libsound-dbus`, and
   `libsound-core` stays without one.
 
   The line logged when a library is found nowhere now comes from solibfinder at
