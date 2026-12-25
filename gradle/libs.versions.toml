@@ -22,7 +22,7 @@ javaCoreTarget = "17"
 
 # Test stack -- light. JUnit Jupiter + Kotest assertions for readable test code.
 junit  = "6.1.3"
-kotest = "6.2.7"
+kotest = "6.3.0"
 
 # Maven Central publishing (signing + Central Portal upload).
 mavenPublish = "0.37.0"
