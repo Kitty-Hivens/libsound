@@ -374,10 +374,16 @@ internal class PulseMixer private constructor(
     /** How many stream events it has queued for an answer, for the same test. */
     internal fun eventsSoFar(): Long = eventsTaken.get()
 
+    /**
+     * One change on the server, or false where the mixer closed while it waited
+     * its turn. After that nothing would put it back.
+     */
+    private inline fun change(body: () -> Boolean): Boolean = roundTrip.withLock { !closed.get() && body() }
+
     override fun setVolume(id: StreamId, volume: Float): Boolean {
         val handle = PulseStreamHandle.parse(id) ?: return false
         if (closed.get()) return false
-        return roundTrip.withLock {
+        return change {
             rememberVolume(handle)
             applyVolume(handle, volume)
         }
@@ -386,7 +392,7 @@ internal class PulseMixer private constructor(
     override fun setMuted(id: StreamId, muted: Boolean): Boolean {
         val handle = PulseStreamHandle.parse(id) ?: return false
         if (closed.get()) return false
-        return roundTrip.withLock {
+        return change {
             rememberMute(handle)
             applyMute(handle, muted)
         }
@@ -400,18 +406,20 @@ internal class PulseMixer private constructor(
             StreamDirection.PLAYBACK -> "pa_context_move_sink_input_by_name"
             StreamDirection.CAPTURE -> "pa_context_move_source_output_by_name"
         }
-        return awaitControl { call, token ->
-            lib.handle(symbol).invokeExact(
-                pulse.context, handle.index, call.allocateUtf8(device.value),
-                successStub, token,
-            ) as MemorySegment
+        return change {
+            awaitControl { call, token ->
+                lib.handle(symbol).invokeExact(
+                    pulse.context, handle.index, call.allocateUtf8(device.value),
+                    successStub, token,
+                ) as MemorySegment
+            }
         }
     }
 
     override fun setDeviceVolume(device: DeviceId, volume: Float): Boolean {
         if (closed.get()) return false
         val row = deviceRow(device) ?: return false
-        return roundTrip.withLock {
+        return change {
             rememberDeviceVolume(row)
             applyDeviceVolume(device, row, volume)
         }
@@ -420,7 +428,7 @@ internal class PulseMixer private constructor(
     override fun setDeviceMuted(device: DeviceId, muted: Boolean): Boolean {
         if (closed.get()) return false
         val row = deviceRow(device) ?: return false
-        return roundTrip.withLock {
+        return change {
             rememberDeviceMute(row)
             applyDeviceMute(device, row, muted)
         }
@@ -440,10 +448,12 @@ internal class PulseMixer private constructor(
             StreamDirection.PLAYBACK -> "pa_context_set_default_sink"
             StreamDirection.CAPTURE -> "pa_context_set_default_source"
         }
-        return awaitControl { call, token ->
-            lib.handle(symbol).invokeExact(
-                pulse.context, call.allocateUtf8(device.value), successStub, token,
-            ) as MemorySegment
+        return change {
+            awaitControl { call, token ->
+                lib.handle(symbol).invokeExact(
+                    pulse.context, call.allocateUtf8(device.value), successStub, token,
+                ) as MemorySegment
+            }
         }
     }
 
@@ -468,7 +478,7 @@ internal class PulseMixer private constructor(
         // What it was on, before it is not. Read from the card list rather than
         // remembered from a previous call, because the user may have changed it
         // themselves since this process last looked.
-        return roundTrip.withLock {
+        return change {
             rememberCardProfile(card)
             awaitControl { call, token ->
                 lib.handle("pa_context_set_card_profile_by_name").invokeExact(
@@ -486,7 +496,7 @@ internal class PulseMixer private constructor(
             StreamDirection.PLAYBACK -> "pa_context_set_sink_port_by_name"
             StreamDirection.CAPTURE -> "pa_context_set_source_port_by_name"
         }
-        return roundTrip.withLock {
+        return change {
             rememberDevicePort(row)
             awaitControl { call, token ->
                 lib.handle(symbol).invokeExact(
