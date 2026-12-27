@@ -1163,6 +1163,7 @@ internal class PipeWireRegistry private constructor(
                     // would end up naming two devices, and the call that takes
                     // one back would report success having removed the other.
                     if (createdSinks.containsKey(name) || createdModules.containsKey(name)) return@locked false
+                    if (isTaken(name)) return@locked false
                     val proxy = createObject(SpaAbi.FACTORY_ADAPTER, nodeType, SpaAbi.VERSION_NODE, entries)
                     if (proxy.address() == 0L) return@locked false
                     createdSinks[name] = proxy
@@ -1172,6 +1173,18 @@ internal class PipeWireRegistry private constructor(
                 .getOrDefault(false)
         }
     }
+
+    /**
+     * Whether some device on the graph already has this name.
+     *
+     * A device is acted on by its name, so a second one under the same name
+     * would hand out an id that reaches somebody else's. One this connection has
+     * just removed stays listed until the graph says it went, and the round trip
+     * brings that in. Both [calls] and the loop lock must be held.
+     */
+    private fun isTaken(name: String): Boolean = hasDevice(name) && (!roundTripLocked() || hasDevice(name))
+
+    private fun hasDevice(name: String): Boolean = nodes.values.any { !it.isStream && it.name == name }
 
     /**
      * Play the same audio to several devices at once, for as long as this
@@ -1207,6 +1220,7 @@ internal class PipeWireRegistry private constructor(
         runCatching {
             loop.locked {
                 if (createdModules.containsKey(name) || createdSinks.containsKey(name)) return@locked false
+                if (isTaken(name)) return@locked false
                 Arena.ofConfined().use { call ->
                     val module = lib.handle("pw_context_load_module").invokeExact(
                         context, call.allocateFrom(SpaAbi.MODULE_COMBINE_STREAM),

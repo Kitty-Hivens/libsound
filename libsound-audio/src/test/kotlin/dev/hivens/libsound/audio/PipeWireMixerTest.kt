@@ -528,6 +528,34 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a name another program's device has is refused, and one given back is free at once`() {
+        val mixer = checkNotNull(mixer)
+        val pid = ProcessHandle.current().pid()
+        val leg = checkNotNull(mixer.createVirtualSink("libsound_pw_leg_$pid"))
+        val taken = "libsound_pw_taken_$pid"
+        val module = pactl("load-module", "module-null-sink", "sink_name=$taken")
+        try {
+            eventually("the mixer to know the other program's device") {
+                mixer.setDeviceVolume(DeviceId(taken), 1f).takeIf { it }
+            }
+            mixer.createVirtualSink(taken) shouldBe null
+            mixer.combineSinks(taken, listOf(leg)) shouldBe null
+            pactl("list", "sinks", "short").lines().count { taken in it } shouldBe 1
+        } finally {
+            pactl("unload-module", module)
+        }
+
+        val own = "libsound_pw_again_$pid"
+        val made = checkNotNull(mixer.createVirtualSink(own))
+        mixer.removeVirtualSink(made) shouldBe true
+        mixer.createVirtualSink(own) shouldBe made
+
+        val both = checkNotNull(mixer.combineSinks("libsound_pw_both_again_$pid", listOf(leg)))
+        mixer.removeVirtualSink(both) shouldBe true
+        mixer.combineSinks(both.value, listOf(leg)) shouldBe both
+    }
+
+    @Test
     fun `a virtual device's volume and mute reach whoever listens to it`() {
         Assumptions.assumeTrue(
             AudioTestGate.isRequired("pipewire-capture"),

@@ -304,7 +304,8 @@ internal class PipeWireMixer private constructor(
      * when [restoreAll] runs without it having been removed.
      *
      * [channels] is honoured or the call is refused, never narrowed, and the
-     * positions travel with it wherever the graph has a name for every one.
+     * positions travel with it wherever the graph has a name for every one. A
+     * [name] some device already has is refused as well.
      */
     override fun createVirtualSink(name: String, channels: Int): DeviceId? {
         if (closed.get() || name.isBlank()) return null
@@ -354,7 +355,8 @@ internal class PipeWireMixer private constructor(
      * travel inside a rule and one with a quote in it would be read as more
      * rule than was meant. The length ceiling applies to the name this makes
      * and not to the devices it names, which the graph named already and which
-     * are routinely longer than any ceiling worth setting.
+     * are routinely longer than any ceiling worth setting. A [name] some device
+     * already has is refused as well, as it is in [createVirtualSink].
      */
     override fun combineSinks(name: String, devices: List<DeviceId>): DeviceId? {
         if (closed.get() || devices.isEmpty()) return null
