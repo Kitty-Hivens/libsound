@@ -6,6 +6,8 @@ import dev.hivens.libsound.AudioSink
 import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
+import dev.hivens.libsound.audio.GroupVolume
+import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem
@@ -37,6 +39,8 @@ import kotlin.math.max
  */
 internal class JavaSoundSink(
     private val bufferNanos: Long = DEFAULT_BUFFER_NANOS,
+    /** The volume and the mute, which are the group's for a sink in one. */
+    private val slider: GroupVolume = GroupVolume(),
 ) : AudioSink {
 
     private val log = LoggerFactory.getLogger("libsound.JavaSound")
@@ -52,10 +56,6 @@ internal class JavaSoundSink(
 
     @Volatile
     private var closed = false
-
-    // Written by whoever calls setVolume and read by the thread that writes.
-    @Volatile
-    private var volumeValue = 1f
 
     /**
      * Frames the device was credited with but never played.
@@ -167,7 +167,7 @@ internal class JavaSoundSink(
             // copies the whole of whatever array it is given at every call.
             val from = offset + written
             val slice = data.copyOfRange(from, from + minOf(length - written, SampleVolume.SLICE_FRAMES * format.bytesPerFrame))
-            SampleVolume.scale(slice, 0, slice.size, format.encoding, volumeValue)
+            SampleVolume.scale(slice, 0, slice.size, format.encoding, if (isMuted()) 0f else volume())
             val accepted = current.write(slice, 0, slice.size)
             if (accepted <= 0) {
                 if (closed || line == null) throw AudioException("sink closed while writing")
@@ -247,10 +247,15 @@ internal class JavaSoundSink(
     /** Applied to the samples as they are written, see [SampleVolume]. */
     override fun setVolume(volume: Float) {
         // Not a number is no volume, and no sample can be scaled by it.
-        if (!volume.isNaN()) volumeValue = volume.coerceIn(0f, 1f)
+        if (!volume.isNaN()) slider.set(volume.coerceIn(0f, 1f))
     }
 
-    override fun volume(): Float = volumeValue
+    override fun volume(): Float = slider.volume ?: 1f
+
+    /** Silent samples, for want of anything on the line that would be a mute. */
+    override fun setMuted(muted: Boolean) = slider.setMuted(muted)
+
+    override fun isMuted(): Boolean = slider.muted ?: false
 
     override fun close() {
         closed = true

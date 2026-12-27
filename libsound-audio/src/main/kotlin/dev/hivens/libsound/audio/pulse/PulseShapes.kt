@@ -79,6 +79,11 @@ internal object PulseShapes {
     val SINK_OVERFLOW: UpcallTarget = target(PulseSink::class.java, "onOverflow", NOTIFY)
     val METER_READ: UpcallTarget = target(PulseMeter::class.java, "onRead", STREAM_REQUEST)
 
+    // -- a volume group's -----------------------------------------------------
+
+    val SLIDER_SINK_INPUT: UpcallTarget = target(PulseSlider::class.java, "onSinkInput", INFO_LIST)
+    val SLIDER_CONTROL_SET: UpcallTarget = target(PulseSlider::class.java, "onControlSet", SUCCESS)
+
     /** Every one of them, for the module's declared surface. */
     val UPCALLS: List<UpcallTarget> = listOf(
         SINK_INFO, SOURCE_INFO, SERVER, MODULE_INFO, CONTROL_SUCCESS, SINK_INPUT, MONITOR_SINK, SAMPLE_INFO,
@@ -86,6 +91,7 @@ internal object PulseShapes {
         MIXER_SINK, MIXER_SOURCE, MIXER_SINK_INPUT, MIXER_SOURCE_OUTPUT, MIXER_CARD, MIXER_SUBSCRIBE,
         MIXER_MONITOR_SINK, MIXER_CONTROL_SUCCESS, MIXER_MODULE_INDEX,
         CONTEXT_NOTIFY, CONTEXT_DATA_REQUEST, SINK_UNDERFLOW, SINK_OVERFLOW, METER_READ,
+        SLIDER_SINK_INPUT, SLIDER_CONTROL_SET,
     )
 
     private fun target(owner: Class<*>, method: String, descriptor: FunctionDescriptor): UpcallTarget =

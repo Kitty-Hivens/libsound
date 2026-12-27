@@ -16,6 +16,7 @@ import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.audio.BufferRequests
+import dev.hivens.libsound.audio.GroupVolumes
 import dev.hivens.libsound.audio.OpenChannels
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
@@ -26,6 +27,7 @@ import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -70,6 +72,7 @@ internal class PulseBackend private constructor(
         Capabilities(
             buildSet {
                 add(Capability.STREAM_VOLUME)
+                add(Capability.VOLUME_GROUPS)
                 add(Capability.STREAM_IDENTITY)
                 add(Capability.DEVICE_ENUMERATION)
                 add(Capability.DEVICE_SELECTION)
@@ -102,6 +105,12 @@ internal class PulseBackend private constructor(
     }
 
     private val channels = OpenChannels()
+
+    private val volumes = GroupVolumes()
+
+    private val sinkInputs = PulseSinkInputEvents {
+        subscribeTo(DEVICE_EVENTS or PulseAbi.SUBSCRIPTION_MASK_SINK_INPUT)
+    }
 
     /**
      * Samples this process uploaded, removed on close.
@@ -214,7 +223,7 @@ internal class PulseBackend private constructor(
 
     override fun createSink(config: SinkConfig): AudioSink {
         BufferRequests.note(config)
-        return channels.register(PulseSink(pulse, config, SINK_CAPABILITIES))
+        return channels.register(PulseSink(pulse, config, SINK_CAPABILITIES, volumes, sinkInputs))
     }
 
     override fun devices(): List<AudioDevice> {
@@ -410,6 +419,7 @@ internal class PulseBackend private constructor(
         // off the server is a round trip, and it needs the connection up.
         removeOwnedSamples()
         channels.closeAll()
+        volumes.close()
         deviceListeners.clear()
         // Drained, not killed. A handler runs on this thread and its natural
         // first move is to re-read the device list, which parks on the mainloop
@@ -544,10 +554,15 @@ internal class PulseBackend private constructor(
 
     fun onSubscribe(
         unusedContext: MemorySegment,
-        unusedEvent: Int,
-        unusedIndex: Int,
+        event: Int,
+        index: Int,
         unusedUserData: MemorySegment,
     ) {
+        if ((event and PulseAbi.SUBSCRIPTION_EVENT_FACILITY_MASK) == PulseAbi.SUBSCRIPTION_EVENT_SINK_INPUT) {
+            runCatching { sinkInputs.changed(index) }
+                .onFailure { log.warn("sink input event threw: {}", it.message) }
+            return
+        }
         // Deliberately coarse: the event says which sink changed, but every
         // consumer of this signal re-reads the whole list anyway, and a
         // per-device diff would be state to keep correct for no gain.
@@ -816,22 +831,30 @@ internal class PulseBackend private constructor(
         pulse.locked {
             lib.handle("pa_context_set_subscribe_callback")
                 .invokeExact(pulse.context, subscribeStub, MemorySegment.NULL) as Unit
-            // Sources as well as sinks: onDevicesChanged covers both
-            // directions, and a microphone appearing is exactly the event a
-            // consumer that draws an input menu is waiting for.
-            val mask = PulseAbi.SUBSCRIPTION_MASK_SINK or
-                PulseAbi.SUBSCRIPTION_MASK_SOURCE or
-                PulseAbi.SUBSCRIPTION_MASK_SERVER
-            val op = lib.handle("pa_context_subscribe")
-                .invokeExact(pulse.context, mask, MemorySegment.NULL, MemorySegment.NULL) as MemorySegment
-            pulse.releaseOperation(op)
+            subscribeTo(DEVICE_EVENTS)
         }
+    }
+
+    /** A connection has one subscription, so this takes the place of the last. Caller holds the mainloop lock. */
+    private fun subscribeTo(mask: Int) {
+        val op = lib.handle("pa_context_subscribe")
+            .invokeExact(pulse.context, mask, MemorySegment.NULL, MemorySegment.NULL) as MemorySegment
+        pulse.releaseOperation(op)
     }
 
     internal companion object {
         private val log = LoggerFactory.getLogger("libsound.Pulse")
 
         private const val INTROSPECT_TIMEOUT_NANOS = 2_000_000_000L
+
+        /**
+         * Sources as well as sinks: onDevicesChanged covers both directions,
+         * and a microphone appearing is exactly the event a consumer that draws
+         * an input menu is waiting for.
+         */
+        private const val DEVICE_EVENTS = PulseAbi.SUBSCRIPTION_MASK_SINK or
+            PulseAbi.SUBSCRIPTION_MASK_SOURCE or
+            PulseAbi.SUBSCRIPTION_MASK_SERVER
 
         /** How long a listed stream may take to reach a sink before a capture of it is refused. */
         private const val ROUTING_TIMEOUT_NANOS = 2_000_000_000L
@@ -874,6 +897,7 @@ internal class PulseBackend private constructor(
          */
         private val SINK_CAPABILITIES = Capabilities.of(
             Capability.STREAM_VOLUME,
+            Capability.VOLUME_GROUPS,
             Capability.STREAM_IDENTITY,
             Capability.DEVICE_POSITION,
             // The two that make a latency profile mean something: the server
@@ -905,6 +929,36 @@ internal class PulseBackend private constructor(
                 null
             }
         }
+    }
+}
+
+/**
+ * Which of the server's sink inputs a sink of ours wants to hear about.
+ *
+ * Stream events join the backend's subscription when the first sink of a volume
+ * group opens and not before, because the server sends them for every stream on
+ * the machine. Called under the mainloop lock throughout.
+ */
+internal class PulseSinkInputEvents(private val subscribe: () -> Unit) {
+
+    private val listeners = ConcurrentHashMap<Int, () -> Unit>()
+
+    @Volatile
+    private var subscribed = false
+
+    fun listen(index: Int, onChange: () -> Unit) {
+        listeners[index] = onChange
+        if (subscribed) return
+        subscribed = true
+        subscribe()
+    }
+
+    fun forget(index: Int) {
+        listeners.remove(index)
+    }
+
+    fun changed(index: Int) {
+        listeners[index]?.invoke()
     }
 }
 

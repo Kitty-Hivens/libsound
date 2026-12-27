@@ -131,6 +131,18 @@ internal class WasapiCom private constructor(
         }
     }
 
+    /** `IMMDevice::GetId`, or null where the endpoint would not say. */
+    fun deviceId(device: MemorySegment): String? = Arena.ofConfined().use { call ->
+        val out = call.allocate(ValueLayout.ADDRESS)
+        val hr = method(device, WasapiAbi.DEVICE_GET_ID, WasapiShapes.OUT).invokeExact(device, out) as Int
+        if (hr < 0) return@use null
+        val pointer = out.get(ValueLayout.ADDRESS, 0)
+        val id = readWide(pointer)
+        // GetId hands over shell-allocated memory, and the caller owns it.
+        coTaskMemFree(pointer)
+        id
+    }
+
     /** Release memory the shell allocated for us -- device ids, mix formats. */
     fun coTaskMemFree(pointer: MemorySegment?) {
         if (pointer == null || pointer.address() == 0L) return
@@ -164,6 +176,16 @@ internal class WasapiCom private constructor(
                 segment.set(ValueLayout.JAVA_BYTE, 8L + i, byte)
             }
             return segment
+        }
+
+        /** A `GUID` back into the canonical text the ABI table stores. */
+        fun readGuid(iid: MemorySegment): String {
+            val g = iid.reinterpret(16)
+            val d1 = g.get(ValueLayout.JAVA_INT, 0).toUInt()
+            val d2 = g.get(ValueLayout.JAVA_SHORT, 4).toUShort()
+            val d3 = g.get(ValueLayout.JAVA_SHORT, 6).toUShort()
+            val tail = (0 until 8).joinToString("") { "%02X".format(g.get(ValueLayout.JAVA_BYTE, 8L + it).toInt() and 0xFF) }
+            return "%08X-%04X-%04X-%s-%s".format(d1.toInt(), d2.toInt(), d3.toInt(), tail.take(4), tail.drop(4))
         }
 
         // -- wide strings --------------------------------------------------------

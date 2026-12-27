@@ -88,6 +88,11 @@ internal object SpaAbi {
     const val STREAM_EVENTS_COMMAND = 80L
     const val STREAM_EVENTS_TRIGGER_DONE = 88L
 
+    /** `struct pw_stream_control`, which `control_info` hands over: a value for each channel. */
+    const val STREAM_CONTROL_SIZE = 40L
+    const val STREAM_CONTROL_VALUES = 24L
+    const val STREAM_CONTROL_N_VALUES = 32L
+
     /** The version the struct declares, which the library checks before calling anything. */
     const val VERSION_STREAM_EVENTS = 2
 

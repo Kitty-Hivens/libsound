@@ -156,14 +156,51 @@ class PipeWireSourceContractTest : AudioSourceContract() {
         val taken = ByteArray(4_800 * shape.bytesPerFrame)
         checkNotNull(PipeWireFixture.backend).createSource(SourceConfig(applicationName = name)).use { source ->
             source.setVolume(0.2f)
-            source.open(shape)
-            repeat(3) { source.read(taken, 0, taken.size) }
-            GraphVolume.shouldBe(name, 0.2f)
+            try {
+                source.open(shape)
+                repeat(3) { source.read(taken, 0, taken.size) }
+                GraphVolume.shouldBe(name, 0.2f)
 
-            GraphVolume.set(name, 0.6f)
+                GraphVolume.set(name, 0.6f)
+                source.open(shape)
+                repeat(3) { source.read(taken, 0, taken.size) }
+                GraphVolume.shouldBe(name, 0.2f)
+            } finally {
+                GraphNode.leaveAtFull(name)
+            }
+        }
+    }
+
+    @Test
+    fun `what was recorded before the server ended the stream is read out first`() {
+        val name = "$APP_NAME capture ended ${ProcessHandle.current().pid()}"
+        val shape = AudioFormat(48_000, 2)
+        checkNotNull(PipeWireFixture.backend).createSource(SourceConfig(applicationName = name)).use { source ->
             source.open(shape)
-            repeat(3) { source.read(taken, 0, taken.size) }
-            GraphVolume.shouldBe(name, 0.2f)
+            // Nobody reads until the end, so what is buffered then is a full
+            // ring, and frames that no longer fit are what says so.
+            until("the ring to fill") { source.overrunFrames() > 0L }
+            GraphVolume.endStream(name)
+            until("the stream to stand still") {
+                val before = source.framePosition()
+                Thread.sleep(200)
+                source.framePosition() == before
+            }
+
+            val kept = source.framePosition() - source.overrunFrames()
+            val frame = ByteArray(shape.bytesPerFrame)
+            var read = 0L
+            val failure = runCatching {
+                while (true) {
+                    source.read(frame, 0, frame.size)
+                    read++
+                }
+            }.exceptionOrNull()
+            withClue("$read of the $kept frames that were kept came out, and then $failure") {
+                read shouldBe kept
+                (failure is AudioException) shouldBe true
+                ("the server ended the stream" in failure?.message.orEmpty()) shouldBe true
+            }
         }
     }
 
@@ -530,15 +567,19 @@ class PipeWireBackendTest {
         // the whole of what STREAM_VOLUME distinguishes: the desktop's mixer
         // shows this one and follows it.
         checkNotNull(PipeWireFixture.backend).createSink(PipeWireFixture.config()).use { sink ->
-            sink.open(AudioFormat(48_000, 2))
-            (Capability.STREAM_VOLUME in sink.capabilities) shouldBe true
-            sink.setVolume(0.4f)
-            sink.volume() shouldBe 0.4f
-            // Clamped rather than refused, which the contract suite asserts for
-            // every backend and is restated here because this one applies it
-            // natively rather than remembering it.
-            sink.setVolume(4f)
-            sink.volume() shouldBe 1f
+            try {
+                sink.open(AudioFormat(48_000, 2))
+                (Capability.STREAM_VOLUME in sink.capabilities) shouldBe true
+                sink.setVolume(0.4f)
+                sink.volume() shouldBe 0.4f
+                // Clamped rather than refused, which the contract suite asserts
+                // for every backend and is restated here because this one applies
+                // it natively rather than remembering it.
+                sink.setVolume(4f)
+                sink.volume() shouldBe 1f
+            } finally {
+                GraphNode.leaveAtFull(APP_NAME)
+            }
         }
     }
 
@@ -549,16 +590,20 @@ class PipeWireBackendTest {
         val silence = ByteArray(4_800 * shape.bytesPerFrame)
         checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
             sink.setVolume(0.2f)
-            sink.open(shape)
-            repeat(5) { sink.write(silence, 0, silence.size) }
-            GraphVolume.shouldBe(name, 0.2f)
+            try {
+                sink.open(shape)
+                repeat(5) { sink.write(silence, 0, silence.size) }
+                GraphVolume.shouldBe(name, 0.2f)
 
-            // What the session manager remembers for the application from here
-            // on, and hands to the next stream that carries its name.
-            GraphVolume.set(name, 0.6f)
-            sink.open(shape)
-            repeat(5) { sink.write(silence, 0, silence.size) }
-            GraphVolume.shouldBe(name, 0.2f)
+                // What the session manager remembers for the application from
+                // here on, and hands to the next stream that carries its name.
+                GraphVolume.set(name, 0.6f)
+                sink.open(shape)
+                repeat(5) { sink.write(silence, 0, silence.size) }
+                GraphVolume.shouldBe(name, 0.2f)
+            } finally {
+                GraphNode.leaveAtFull(name)
+            }
         }
     }
 
@@ -569,13 +614,17 @@ class PipeWireBackendTest {
         val silence = ByteArray(4_800 * shape.bytesPerFrame)
         checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
             sink.setVolume(0.2f)
-            sink.open(shape)
-            repeat(5) { sink.write(silence, 0, silence.size) }
-            GraphVolume.set(name, 0.6f)
-            sink.stop()
-            sink.start()
-            repeat(5) { sink.write(silence, 0, silence.size) }
-            GraphVolume.shouldBe(name, 0.6f)
+            try {
+                sink.open(shape)
+                repeat(5) { sink.write(silence, 0, silence.size) }
+                GraphVolume.set(name, 0.6f)
+                sink.stop()
+                sink.start()
+                repeat(5) { sink.write(silence, 0, silence.size) }
+                GraphVolume.shouldBe(name, 0.6f)
+            } finally {
+                GraphNode.leaveAtFull(name)
+            }
         }
     }
 

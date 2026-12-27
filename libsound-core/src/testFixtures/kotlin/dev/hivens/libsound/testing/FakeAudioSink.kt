@@ -7,6 +7,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -28,6 +29,7 @@ public class FakeAudioSink(
     public val bufferFrames: Int = 4_800,
     override val capabilities: Capabilities = Capabilities.of(
         Capability.STREAM_VOLUME,
+        Capability.VOLUME_GROUPS,
         Capability.STREAM_IDENTITY,
         Capability.DEVICE_POSITION,
         Capability.UNDERRUN_COUNT,
@@ -53,6 +55,10 @@ public class FakeAudioSink(
     private var playedFrames = 0L
     private var underruns = 0L
     private var volumeValue = 1f
+    private var mutedValue = false
+
+    private val volumeHandlers = CopyOnWriteArrayList<(Float) -> Unit>()
+    private val mutedHandlers = CopyOnWriteArrayList<(Boolean) -> Unit>()
 
     private val captured = ByteArrayOutputStream()
 
@@ -101,6 +107,28 @@ public class FakeAudioSink(
     /** Play everything buffered. */
     public fun consumeAll() {
         lock.withLock { consume(bufferedFrames) }
+    }
+
+    /**
+     * A person moves this sink's slider in the system's mixer to [volume], where
+     * the sink is in a volume group.
+     *
+     * The handlers have been called by the time this returns, on the calling
+     * thread, so a test has nothing to wait for. A backend calls them on a
+     * thread of its own.
+     */
+    public fun moveSlider(volume: Float) {
+        check(isOpen) { "a sink that is not open has no row in a mixer" }
+        val place = volume.coerceIn(0f, 1f)
+        val news = lock.withLock { (volumeValue != place).also { volumeValue = place } }
+        if (news) volumeHandlers.forEach { it(place) }
+    }
+
+    /** The same person mutes the row or unmutes it, on the terms of [moveSlider]. */
+    public fun pressMute(muted: Boolean) {
+        check(isOpen) { "a sink that is not open has no row in a mixer" }
+        val news = lock.withLock { (mutedValue != muted).also { mutedValue = muted } }
+        if (news) mutedHandlers.forEach { it(muted) }
     }
 
     override fun open(format: AudioFormat) {
@@ -200,7 +228,29 @@ public class FakeAudioSink(
 
     override fun volume(): Float = lock.withLock { volumeValue }
 
+    /** Called by [moveSlider] and by nothing else here. */
+    override fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit {
+        val own: (Float) -> Unit = { handler(it) }
+        volumeHandlers += own
+        return { volumeHandlers -= own }
+    }
+
+    override fun setMuted(muted: Boolean) {
+        lock.withLock { mutedValue = muted }
+    }
+
+    override fun isMuted(): Boolean = lock.withLock { mutedValue }
+
+    /** Called by [pressMute] and by nothing else here. */
+    override fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit {
+        val own: (Boolean) -> Unit = { handler(it) }
+        mutedHandlers += own
+        return { mutedHandlers -= own }
+    }
+
     override fun close() {
+        volumeHandlers.clear()
+        mutedHandlers.clear()
         lock.withLock {
             closed = true
             openFormat = null

@@ -11,8 +11,8 @@ import java.nio.ByteOrder
  * A sink that wraps a sink and changes the samples on the way through.
  *
  * The base every decorator in this module is built on, and the shape any
- * consumer's own should copy. `AudioSink`'s documentation states four rules a
- * wrapper owes and the fixture beside it asserts them, and three of the four
+ * consumer's own should copy. `AudioSink`'s documentation states five rules a
+ * wrapper owes and the fixture beside it asserts them, and four of the five
  * are satisfied here by construction rather than by care:
  *
  * **Nothing is held.** One write in, the same frames out, immediately. So the
@@ -22,6 +22,9 @@ import java.nio.ByteOrder
  * resampler or anything with lookahead, has to override [latencyNanos] and say
  * how deep it is, and the rule it will meet first is that a filter hiding its
  * depth makes every consumer's synchronisation wrong by exactly that much.
+ *
+ * **Everything else is passed on**, the volume, the mute and whoever listens
+ * for them included, so a decorator built on this inherits the last rule.
  *
  * The fourth rule is the one that needs doing: filter state is not audio, but
  * it is the tail of audio that was, so [reset] is called on a flush. A seek
@@ -218,6 +221,20 @@ public abstract class ProcessingSink(
 
     /** The wrapped sink's. */
     override fun volume(): Float = inner.volume()
+
+    /** The wrapped sink's, since the slider that moves is its. */
+    override fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit = inner.onVolumeChanged(handler)
+
+    /** Delegated, for the reason [setVolume] is. */
+    override fun setMuted(muted: Boolean) {
+        inner.setMuted(muted)
+    }
+
+    /** The wrapped sink's. */
+    override fun isMuted(): Boolean = inner.isMuted()
+
+    /** The wrapped sink's, since the mute somebody presses is its. */
+    override fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit = inner.onMutedChanged(handler)
 
     /** Closes the sink underneath. Idempotent, never throws. */
     override fun close() {

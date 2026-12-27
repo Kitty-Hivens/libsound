@@ -66,11 +66,17 @@ class PipeWireMixerTest {
         // and the cases that ran afterwards measured a graph this one had
         // changed and stopped accounting for.
         mixer?.let { runCatching { it.close() } }
-        player?.stop()
-        player = null
-        backend?.let { runCatching { it.close() } }
-        mixer = null
-        backend = null
+        try {
+            // The mixer puts back what it changed, and nothing of what a case
+            // moved with the graph's own tools.
+            if (player != null) GraphNode.leaveAtFull(appName)
+        } finally {
+            player?.stop()
+            player = null
+            backend?.let { runCatching { it.close() } }
+            mixer = null
+            backend = null
+        }
     }
 
     @Test
@@ -383,6 +389,7 @@ class PipeWireMixerTest {
             // While there is still a stream to put back. The next one of this
             // name is handed what this one was left at.
             mixer.restoreAll()
+            DesktopTools.awaitNoted()
             player?.stop()
             player = null
             eventually("a departure") {

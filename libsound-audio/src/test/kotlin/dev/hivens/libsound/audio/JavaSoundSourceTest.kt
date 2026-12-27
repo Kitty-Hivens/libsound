@@ -110,10 +110,29 @@ class JavaSoundSourceTest {
         }
     }
 
+    @Test
+    fun `an output muted through another sink of its group is silent and comes back as loud`() {
+        hearing { source, played ->
+            val group = GroupVolume()
+            val other = JavaSoundSink(slider = group)
+            playing(played, volume = 1f, slider = group) {
+                source.open(format)
+                heardLoudly(source)
+                other.setMuted(true)
+                // Past what the line and the server still held of the loud one.
+                peakOf(source, millis = 1_000)
+                peakOf(source) shouldBe 0
+                other.volume() shouldBe 1f
+                other.setMuted(false)
+                heardLoudly(source)
+            }
+        }
+    }
+
     private fun hearing(body: (AudioSource, AudioFormat) -> Unit) = JavaSoundSource().use { body(it, format) }
 
     /** Runs [body] while a sink of the same backend plays a loud square wave. */
-    private fun playing(shape: AudioFormat, volume: Float, body: () -> Unit) {
+    private fun playing(shape: AudioFormat, volume: Float, slider: GroupVolume = GroupVolume(), body: () -> Unit) {
         val wave = ByteBuffer.allocate(shape.sampleRate / 50 * shape.bytesPerFrame).order(ByteOrder.LITTLE_ENDIAN)
         var sample = 0
         while (wave.hasRemaining()) {
@@ -125,7 +144,7 @@ class JavaSoundSourceTest {
             }
         }
         val running = AtomicBoolean(true)
-        JavaSoundSink().use { sink ->
+        JavaSoundSink(slider = slider).use { sink ->
             sink.setVolume(volume)
             sink.open(shape)
             val player = thread { while (running.get()) sink.write(wave.array(), 0, wave.capacity()) }

@@ -318,6 +318,78 @@ because the graph does and it asks. CoreAudio reports the first only. So back a
 profile off when the number climbs, and on CoreAudio do not read a zero at the
 shortest profiles as proof that nothing went wrong.
 
+## A volume for each kind of sound
+
+A desktop remembers one volume for an application, whatever it plays. An
+application with sliders of its own, one for the music and one for its
+notifications, names a group for each:
+
+```kotlin
+val music = VolumeGroup("music", "Music")
+val sink = backend.createSink(
+    SinkConfig(applicationName = "Example", applicationId = "com.example.player", volumeGroup = music),
+)
+sink.setVolume(settings.musicVolume)
+sink.setMuted(settings.musicMuted)
+sink.onVolumeChanged { settings.musicVolume = it }
+sink.onMutedChanged { settings.musicMuted = it }
+sink.open(AudioFormat(48_000, 2))
+```
+
+A group is a slider in the system's mixer and it is the same slider as the one in
+your settings: `setVolume` moves it, and a person who moves it in the mixer is
+heard through `onVolumeChanged` and `volume`. The mute button beside it goes the
+same way, with `setMuted`, `onMutedChanged` and `isMuted`, and leaves the volume
+alone. Store what the two handlers say, or the next start puts the slider back.
+They are also called when a sink opens and the system puts the slider where it was
+left, if nobody here has set it. As a rule it is a person they tell of, and now
+and then another program or a policy of the system.
+
+Windows draws one row for a group. Linux draws one for each open sink, and they
+move together. The height is a matter of scale: a volume here is linear, and a
+Linux mixer shows its cube root, so a slider of yours that should stand level with
+the desktop's is drawn at `cbrt(volume)` and hands over its position cubed.
+
+Every open sink of a backend that names a group plays at its volume, and the next
+one starts there, so a player that opens a sink for each track sets nothing. It
+also means that a fade is not a volume here. It would move the slider, and
+`GainSink` below is what it wants instead.
+
+The `id` is what the system files the volume under and nobody sees it. The `name`
+is what a person reads beside the application, in their language. Keep the
+application's id and the group's for good, and give the application its id before
+the first release with a group in it: another one later is every slider back at
+full. How well a system remembers a group from one run to the next is up to the
+system, which is why your own settings keep it as well.
+
+All of this works on every backend but for the mixer. `Capability.VOLUME_GROUPS`
+says whether the group is a slider there and a person moving it is heard. Where it
+is absent, as on macOS, the sinks of a group still share their volume and their
+mute, and only your own settings can change them.
+
+A sink in a group may go to the server without its `mediaRole` and under an id
+that is not your application's, so build on neither. On Linux today the id is
+`com.example.player/music`, because an application's id is all a volume can be
+filed under there, and it matches no `.desktop` entry. The role stays behind
+because a server acts on it for everybody: most versions of PipeWire's session
+manager remember one volume for each role, so turning your music down would turn
+down everybody's, and PulseAudio mutes music while a call lasts, which would look
+like a mute somebody chose for your group.
+
+A sink that names no group has a volume of its own, and `setMuted` works on it
+too. On Windows and on native PipeWire that volume is not the slider in the mixer
+but a second one behind it, so the two multiply. Windows has one row for all such
+sinks of an application, and none of them moves it. Over libpulse the volume is
+the slider of the stream's own row.
+
+The mute of such a sink shows in no mixer. On both Linux paths it is silence in
+the samples, and the server is told nothing: most servers would remember it for
+everything that plays music, and somebody else's player would start silent. Over
+libpulse what is queued already is still heard, at most the latency you asked
+for. The mute button in the mixer stays the person's own. A press on it is not
+reported, and `setMuted(false)` does not undo it. An application whose mute should
+be that button names a group.
+
 ## Recording
 
 `AudioSource` is `AudioSink` reversed, rule for rule: open starts the device,
@@ -467,17 +539,21 @@ return GainSink(
 ```
 
 **A gain is not a volume.** `setVolume` goes to the system where the backend can
-put it there, so the desktop's mixer shows it and the user can move it. A gain
-is arithmetic on the buffer and invisible outside this process. Reach for the
-volume first, and for the gain when the volume cannot express what you mean.
+put it there, and for a sink in a volume group it is a slider in the desktop's
+mixer that the user can move. A gain is arithmetic on the buffer and invisible
+outside this process. Reach for the volume first, and for the gain when the
+volume cannot express what you mean.
 
 **None of these adds latency**, which is why they can be stacked without a
 consumer's audio drifting away from its video. They process a write in place and
 pass it on, so `latencyNanos` stays the device's. A decorator that does need to
-hold frames, a resampler or anything with lookahead, owes four rules that
+hold frames, a resampler or anything with lookahead, owes five rules that
 `AudioSink` documents and a fixture in the test artifact asserts, and the first
 one it will meet is that a filter hiding its depth makes every consumer's
-synchronisation wrong by exactly that much.
+synchronisation wrong by exactly that much. One that starts from `AudioSink` and
+not from `ProcessingSink` passes the mute and the volume handlers on by itself:
+the compiler does not ask for them, and without them a person at the slider is
+heard by nobody.
 
 ## Asking before you draw
 
@@ -728,24 +804,25 @@ backend closes the sinks it handed out. Closing a mixer restores what it changed
 
 ## What each platform actually gives you
 
-| | Linux | Windows | macOS |
-|---|---|---|---|
-| Output | libpulse (PulseAudio and PipeWire), and PipeWire natively | WASAPI | CoreAudio |
-| Capture | libpulse, PipeWire natively, and JavaSound everywhere | **not yet** | **no** -- a bundle, a signature and a live session |
-| Latency profiles honoured | yes | **not yet** -- IAudioClient3 | **not yet** |
-| Real-time writing thread | yes, through RealtimeKit | **no** | **no** |
-| Volume the system shows | yes | yes | **no** -- applied inside the audio unit |
-| Stream identity | yes | yes | **no** |
-| Device selection and events | yes | yes | yes |
-| Read and control other streams | yes | yes | **no** -- no public API exists |
-| Watch a stream's level | yes | **not yet** -- see below | **no** |
-| Move another stream to a device | yes | **no** | **no** |
-| Device volume, cards and ports | yes | **no** | **no** |
-| Virtual devices | yes | **no** | **no** |
-| Record one application | yes | **no** | **no** |
-| Publish a media session | MPRIS | SMTC | MPNowPlayingInfoCenter |
-| Read other media sessions | MPRIS | not yet | **no** -- private API only |
-| Repeat, shuffle and fullscreen | yes, both directions | **not yet** | **not yet** |
+|                                 | Linux                                                     | Windows                      | macOS                                              |
+|---------------------------------|-----------------------------------------------------------|------------------------------|----------------------------------------------------|
+| Output                          | libpulse (PulseAudio and PipeWire), and PipeWire natively | WASAPI                       | CoreAudio                                          |
+| Capture                         | libpulse, PipeWire natively, and JavaSound everywhere     | **not yet**                  | **no** -- a bundle, a signature and a live session |
+| Latency profiles honoured       | yes                                                       | **not yet** -- IAudioClient3 | **not yet**                                        |
+| Real-time writing thread        | yes, through RealtimeKit                                  | **no**                       | **no**                                             |
+| Volume the system applies       | yes                                                       | yes                          | **no** -- applied inside the audio unit            |
+| A slider for each volume group  | yes                                                       | yes                          | **no**                                             |
+| Stream identity                 | yes                                                       | yes                          | **no**                                             |
+| Device selection and events     | yes                                                       | yes                          | yes                                                |
+| Read and control other streams  | yes                                                       | yes                          | **no** -- no public API exists                     |
+| Watch a stream's level          | yes                                                       | **not yet** -- see below     | **no**                                             |
+| Move another stream to a device | yes                                                       | **no**                       | **no**                                             |
+| Device volume, cards and ports  | yes                                                       | **no**                       | **no**                                             |
+| Virtual devices                 | yes                                                       | **no**                       | **no**                                             |
+| Record one application          | yes                                                       | **no**                       | **no**                                             |
+| Publish a media session         | MPRIS                                                     | SMTC                         | MPNowPlayingInfoCenter                             |
+| Read other media sessions       | MPRIS                                                     | not yet                      | **no** -- private API only                         |
+| Repeat, shuffle and fullscreen  | yes, both directions                                      | **not yet**                  | **not yet**                                        |
 
 The Windows meter is a toolchain gap rather than a platform one: Windows has
 `IAudioMeterInformation`, and mingw-w64 declares the interface without its vtable

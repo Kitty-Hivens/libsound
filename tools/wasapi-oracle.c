@@ -136,6 +136,13 @@ int main(void) {
     SLOT(ISimpleAudioVolumeVtbl, SetMute);
     SLOT(ISimpleAudioVolumeVtbl, GetMute);
 
+    SECTION("IAudioStreamVolume (one stream beside the others of its session)");
+    SLOT(IAudioStreamVolumeVtbl, GetChannelCount);
+    SLOT(IAudioStreamVolumeVtbl, SetChannelVolume);
+    SLOT(IAudioStreamVolumeVtbl, GetChannelVolume);
+    SLOT(IAudioStreamVolumeVtbl, SetAllVolumes);
+    SLOT(IAudioStreamVolumeVtbl, GetAllVolumes);
+
     SECTION("IAudioSessionControl (the name the volume mixer shows)");
     SLOT(IAudioSessionControlVtbl, GetState);
     SLOT(IAudioSessionControlVtbl, GetDisplayName);
@@ -224,6 +231,7 @@ int main(void) {
     GUID_OF(IID_IAudioCaptureClient);
     GUID_OF(IID_IAudioClock);
     GUID_OF(IID_ISimpleAudioVolume);
+    GUID_OF(IID_IAudioStreamVolume);
     GUID_OF(IID_IAudioSessionControl);
     GUID_OF(IID_IAudioSessionManager2);
     GUID_OF(IID_IAudioSessionControl2);

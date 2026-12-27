@@ -155,14 +155,18 @@ class PulseCaptureTest {
         val config = SourceConfig(applicationName = name, device = CaptureFixture.device())
         checkNotNull(CaptureFixture.backend).createSource(config).use { source ->
             val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
-            source.open(format)
-            source.read(tenth, 0, tenth.size)
-            row.moveTo(0.3f)
-            source.read(tenth, 0, tenth.size)
+            try {
+                source.open(format)
+                source.read(tenth, 0, tenth.size)
+                row.moveTo(0.3f)
+                source.read(tenth, 0, tenth.size)
 
-            source.open(format)
-            source.read(tenth, 0, tenth.size)
-            row.shouldBeAt(0.3f)
+                source.open(format)
+                source.read(tenth, 0, tenth.size)
+                row.shouldBeAt(0.3f)
+            } finally {
+                PulseRow.leaveAtFull(name)
+            }
         }
     }
 
@@ -173,9 +177,13 @@ class PulseCaptureTest {
         checkNotNull(CaptureFixture.backend).createSource(config).use { source ->
             val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
             source.setVolume(0.2f)
-            source.open(format)
-            source.read(tenth, 0, tenth.size)
-            PulseRow.recording(name).shouldBeAt(0.2f)
+            try {
+                source.open(format)
+                source.read(tenth, 0, tenth.size)
+                PulseRow.recording(name).shouldBeAt(0.2f)
+            } finally {
+                PulseRow.leaveAtFull(name)
+            }
         }
     }
 

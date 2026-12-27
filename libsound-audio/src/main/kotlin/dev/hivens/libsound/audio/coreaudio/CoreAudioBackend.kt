@@ -13,6 +13,8 @@ import dev.hivens.libsound.SampleId
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.audio.BufferRequests
+import dev.hivens.libsound.audio.GroupVolume
+import dev.hivens.libsound.audio.GroupVolumes
 import dev.hivens.libsound.audio.OpenChannels
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
@@ -68,6 +70,8 @@ internal class CoreAudioBackend private constructor(
 
     private val channels = OpenChannels()
 
+    private val volumes = GroupVolumes()
+
     private val deviceListeners = CopyOnWriteArrayList<() -> Unit>()
 
     /**
@@ -84,7 +88,8 @@ internal class CoreAudioBackend private constructor(
 
     override fun createSink(config: SinkConfig): AudioSink {
         BufferRequests.note(config)
-        return channels.register(CoreAudioSink(lib, config, SINK_CAPABILITIES, ::objectIdForUid))
+        val slider = volumes.of(config) ?: GroupVolume()
+        return channels.register(CoreAudioSink(lib, config, SINK_CAPABILITIES, slider, ::objectIdForUid))
     }
 
     override fun devices(): List<AudioDevice> {
@@ -135,6 +140,7 @@ internal class CoreAudioBackend private constructor(
     override fun close() {
         if (!channels.claim()) return
         channels.closeAll()
+        volumes.close()
         deviceListeners.clear()
         ignoringFailure { removeListeners() }
         // Drained, not killed: a handler re-reading the device list is calling

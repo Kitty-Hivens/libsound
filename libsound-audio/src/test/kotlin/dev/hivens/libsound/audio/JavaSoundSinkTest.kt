@@ -3,9 +3,12 @@ package dev.hivens.libsound.audio
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
 import dev.hivens.libsound.Capability
+import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.VolumeGroup
 import dev.hivens.libsound.audio.javasound.JavaSoundBackend
 import dev.hivens.libsound.audio.javasound.JavaSoundSink
 import dev.hivens.libsound.testing.AudioSinkContract
+import io.kotest.assertions.withClue
 import io.kotest.matchers.longs.shouldBeLessThan
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.BeforeEach
@@ -115,6 +118,27 @@ class JavaSoundSinkTest {
             // What it does claim: a playhead that comes from the device and
             // tracks real time while writes are flowing.
             (Capability.DEVICE_POSITION in sink.capabilities) shouldBe true
+        }
+    }
+
+    @Test
+    fun `the sinks of a group share their volume and their mute, though no mixer shows them`() {
+        checkNotNull(JavaSoundBackend.createOrNull()).use { backend ->
+            (Capability.VOLUME_GROUPS in backend.capabilities) shouldBe false
+            fun sink(group: VolumeGroup?) = backend.createSink(SinkConfig("libsound groups", volumeGroup = group))
+            val one = sink(VolumeGroup("music", "Music"))
+            val two = sink(VolumeGroup("music", "Music"))
+            val sounds = sink(VolumeGroup("sounds", "Sounds"))
+            val alone = sink(null)
+            one.setVolume(0.25f)
+            two.setMuted(true)
+            two.volume() shouldBe 0.25f
+            one.isMuted() shouldBe true
+            withClue("the next sink of the group") { sink(VolumeGroup("music", "Music")).volume() shouldBe 0.25f }
+            listOf(sounds, alone, sink(null)).forEach {
+                it.volume() shouldBe 1f
+                it.isMuted() shouldBe false
+            }
         }
     }
 

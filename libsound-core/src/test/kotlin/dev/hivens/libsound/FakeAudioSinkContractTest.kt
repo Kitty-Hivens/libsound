@@ -85,6 +85,33 @@ class FakeAudioSinkTest {
     }
 
     @Test
+    fun `a person at the slider is told of, and a test that does the same through the sink is not`() {
+        FakeAudioSink().use { sink ->
+            sink.open(format)
+            val volumes = mutableListOf<Float>()
+            val mutes = mutableListOf<Boolean>()
+            sink.onVolumeChanged(volumes::add)
+            val stop = sink.onMutedChanged(mutes::add)
+
+            sink.setVolume(0.5f)
+            sink.setMuted(true)
+            sink.moveSlider(0.25f)
+            sink.pressMute(false)
+            // Where it is already, which is no change.
+            sink.moveSlider(0.25f)
+            sink.pressMute(false)
+            volumes shouldBe listOf(0.25f)
+            mutes shouldBe listOf(false)
+            sink.volume() shouldBe 0.25f
+            sink.isMuted() shouldBe false
+
+            stop()
+            sink.pressMute(true)
+            mutes shouldBe listOf(false)
+        }
+    }
+
+    @Test
     fun `flush discards the tail without moving the position`() {
         FakeAudioSink().use { sink ->
             sink.open(format)

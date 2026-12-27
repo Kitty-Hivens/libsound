@@ -1,7 +1,6 @@
 package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.PcmEncoding
-import dev.hivens.libsound.audio.javasound.SampleVolume
 import io.kotest.assertions.withClue
 import io.kotest.matchers.doubles.plusOrMinus
 import io.kotest.matchers.shouldBe

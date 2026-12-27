@@ -7,6 +7,8 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.PcmRingBuffer
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.audio.GroupVolume
+import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -48,8 +50,10 @@ internal class CoreAudioSink(
     private val lib: CoreAudioLibrary,
     private val config: SinkConfig,
     override val capabilities: Capabilities,
+    /** The volume and the mute, which are the group's for a sink in one. */
+    private val slider: GroupVolume,
     private val deviceIdOf: (String) -> Int?,
-) : AudioSink {
+) : AudioSink, GroupVolume.Member {
 
     private val log = LoggerFactory.getLogger("libsound.CoreAudio")
 
@@ -80,9 +84,6 @@ internal class CoreAudioSink(
 
     @Volatile
     private var running = false
-
-    @Volatile
-    private var volumeValue = 1f
 
     /**
      * Frames of real audio the callback has handed to the device.
@@ -129,6 +130,10 @@ internal class CoreAudioSink(
 
     @Volatile
     private var frameBytes = 0
+
+    /** What a render with nothing to hear is filled with, by the encoding of this open. */
+    @Volatile
+    private var silence: Byte = 0
 
     /**
      * Holds the upcall stub, and outlives every callback by construction: it is
@@ -187,6 +192,7 @@ internal class CoreAudioSink(
         ring?.close()
 
         frameBytes = format.bytesPerFrame
+        silence = SampleVolume.silenceOf(format.encoding)
         // The profile is not honoured here either, and for the reason the
         // constant already gives: the ring depth that survives a garbage
         // collection on this platform has not been measured, and no runner this
@@ -294,12 +300,13 @@ internal class CoreAudioSink(
         // line found no unit to dispose of, and has freed the callback this one
         // would be started with.
         val late = synchronized(unitLock) {
-            closed.get().also {
-                if (!it) {
-                    unit = fresh
-                    openFormat = format
-                }
+            val ended = closed.get()
+            if (!ended) {
+                unit = fresh
+                openFormat = format
+                slider.join(this)
             }
+            ended
         }
         if (late) {
             ignoringFailure { lib.handle("AudioComponentInstanceDispose").invokeExact(fresh) as Int }
@@ -396,12 +403,24 @@ internal class CoreAudioSink(
      */
     override fun underrunCount(): Long = underruns.get()
 
-    override fun setVolume(volume: Float) {
-        volumeValue = volume.coerceIn(0f, 1f)
-        applyVolume()
-    }
+    /** Under the slider's monitor, which is taken before [unitLock] and never after it. */
+    override fun setVolume(volume: Float) = synchronized(slider) { slider.set(volume.coerceIn(0f, 1f)) }
 
-    override fun volume(): Float = volumeValue
+    override fun volume(): Float = slider.volume ?: 1f
+
+    /** The gain at nothing, since the unit has no mute of its own. */
+    override fun setMuted(muted: Boolean) = synchronized(slider) { slider.setMuted(muted) }
+
+    override fun isMuted(): Boolean = slider.muted ?: false
+
+    override fun play(volume: Float) = applyVolume()
+
+    override fun mute(muted: Boolean) = applyVolume()
+
+    /** Never called, for want of a mixer somebody else could move it in. The same goes for [muteChanged]. */
+    override fun moved(volume: Float) = Unit
+
+    override fun muteChanged(muted: Boolean) = Unit
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -443,7 +462,7 @@ internal class CoreAudioSink(
             // back. Anything else is a format we did not request, and silencing the
             // extras is the only response that is not noise.
             for (index in 1 until buffers) {
-                zero(list, index)
+                fillWithSilence(list, index)
             }
 
             val buffer = list.asSlice(CoreAudioAbi.BUFFER_LIST_BUFFERS, CoreAudioAbi.BUFFER_SIZE)
@@ -456,17 +475,20 @@ internal class CoreAudioSink(
             val wanted = minOf(capacity, frames * bytesPerFrame, scratch.size)
                 .let { it - it % bytesPerFrame.coerceAtLeast(1) }
             if (source == null || bytesPerFrame <= 0 || wanted <= 0) {
-                zero(list, 0)
+                fillWithSilence(list, 0)
                 markSilence(actionFlags)
                 return CoreAudioAbi.NO_ERROR
             }
 
             val real = source.read(scratch, 0, wanted)
+            // The ring makes up a shortfall with zeros, and in unsigned samples
+            // a zero is as far from silence as they go.
+            if (real < wanted) scratch.fill(silence, real, wanted)
             MemorySegment.copy(
                 scratch, 0, data.reinterpret(capacity.toLong()), ValueLayout.JAVA_BYTE, 0L, wanted,
             )
             if (wanted < capacity) {
-                data.reinterpret(capacity.toLong()).asSlice(wanted.toLong()).fill(0)
+                data.reinterpret(capacity.toLong()).asSlice(wanted.toLong()).fill(silence)
             }
             if (real > 0) framesRendered.addAndGet((real / bytesPerFrame).toLong()) else markSilence(actionFlags)
             // A short read is the device asking for audio nobody had ready. One
@@ -477,7 +499,7 @@ internal class CoreAudioSink(
         } catch (e: Throwable) {
             // A throw crossing an upcall boundary is undefined. Nothing here is
             // worth risking that for, and a period of silence is survivable.
-            ignoringFailure { zero(ioData.reinterpret(CoreAudioAbi.BUFFER_LIST_BUFFERS + CoreAudioAbi.BUFFER_SIZE), 0) }
+            ignoringFailure { fillWithSilence(ioData.reinterpret(CoreAudioAbi.BUFFER_LIST_BUFFERS + CoreAudioAbi.BUFFER_SIZE), 0) }
             renderFailure = e.message
         }
         return CoreAudioAbi.NO_ERROR
@@ -495,14 +517,14 @@ internal class CoreAudioSink(
     @Volatile
     private var renderFailure: String? = null
 
-    private fun zero(list: MemorySegment, index: Int) {
+    private fun fillWithSilence(list: MemorySegment, index: Int) {
         val buffer = list.asSlice(
             CoreAudioAbi.BUFFER_LIST_BUFFERS + CoreAudioAbi.BUFFER_SIZE * index,
             CoreAudioAbi.BUFFER_SIZE,
         )
         val size = buffer.get(ValueLayout.JAVA_INT, CoreAudioAbi.BUFFER_DATA_BYTE_SIZE)
         val data = buffer.get(ValueLayout.ADDRESS, CoreAudioAbi.BUFFER_DATA)
-        if (data.address() != 0L && size > 0) data.reinterpret(size.toLong()).fill(0)
+        if (data.address() != 0L && size > 0) data.reinterpret(size.toLong()).fill(silence)
     }
 
     private fun markSilence(actionFlags: MemorySegment) {
@@ -547,7 +569,7 @@ internal class CoreAudioSink(
     private fun applyVolume() = withUnit(Unit) { current ->
         val rc = lib.handle("AudioUnitSetParameter").invokeExact(
             current, CoreAudioAbi.HAL_PARAM_VOLUME,
-            CoreAudioAbi.SCOPE_GLOBAL, CoreAudioAbi.ELEMENT_OUTPUT, volumeValue, 0,
+            CoreAudioAbi.SCOPE_GLOBAL, CoreAudioAbi.ELEMENT_OUTPUT, if (isMuted()) 0f else volume(), 0,
         ) as Int
         // Best effort by contract: a unit that refuses its own gain parameter is
         // not a reason to fail a call the caller cannot do anything about.
@@ -561,6 +583,7 @@ internal class CoreAudioSink(
             held
         }
         running = false
+        slider.leave(this)
         if (current.address() == 0L) return
         runCatching {
             lib.handle("AudioOutputUnitStop").invokeExact(current) as Int

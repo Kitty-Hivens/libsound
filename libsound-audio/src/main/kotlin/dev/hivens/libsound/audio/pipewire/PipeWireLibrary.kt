@@ -126,6 +126,9 @@ internal class PipeWireLibrary private constructor(
             // nodes by that id, so a stream asking whether it missed a cycle
             // has to know which row of the answer is its own.
             Triple("pw_stream_get_node_id", I32, listOf(ADDR)),
+            // The connection a stream made for itself, for a sync that has to
+            // come back behind what the server has already sent the stream.
+            Triple("pw_stream_get_core", ADDR, listOf(ADDR)),
 
             // The properties a node is named and placed by. Built with the
             // varargs constructor's non-varargs sibling, because a Panama

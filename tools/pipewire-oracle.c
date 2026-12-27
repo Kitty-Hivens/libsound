@@ -177,6 +177,12 @@ int main(void) {
     P(offsetof(struct pw_stream_events, drained));
     P(offsetof(struct pw_stream_events, command));
     P(offsetof(struct pw_stream_events, trigger_done));
+
+    /* what control_info hands over, which is how a volume somebody else set
+       reaches the stream it was set on */
+    P(sizeof(struct pw_stream_control));
+    P(offsetof(struct pw_stream_control, values));
+    P(offsetof(struct pw_stream_control, n_values));
     P(sizeof(struct spa_hook));
 
     SECTION("buffers, which is where the audio actually is");

@@ -5,6 +5,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- `VolumeGroup`, for an application with a volume for its music and another for
+  its interface sounds. `SinkConfig.volumeGroup` puts a sink under a slider of
+  its own in the system's mixer, on both Linux backends and on Windows. The
+  sinks of a group share the volume, and a person moving the slider in the mixer
+  is heard: `AudioSink.onVolumeChanged` reports it and `volume` answers with it.
+  `Capability.VOLUME_GROUPS` says where the group is a slider, and the sharing
+  itself is on every backend.
+- A mute on every sink, in a group or not: `AudioSink.setMuted`, `isMuted` and
+  `onMutedChanged`. It leaves the volume alone and holds over a reopen. In a group
+  it is the mute beside the slider in the system's mixer, heard when a person
+  presses it, and sent only once somebody has set one, so a group a person has
+  muted stays muted.
+
+  A sink in no group is silenced in its samples on both Linux backends, and the
+  server is told nothing. PulseAudio and WirePlumber up to 0.5.14 remember a mute
+  by the role of the stream before they look at the application, so one that was
+  sent would start the next player of anybody's music silent. On Windows its own
+  stream is turned down, because the mute there is that of the whole application.
+  A mute a person sets on such a stream in the mixer is neither undone nor
+  reported.
+
+  All four new methods of `AudioSink` have a default body, so an implementation
+  of it still compiles, and one that wraps another sink has to pass them on. The
+  decorator suite asks for that, the contract suite asks for a mute that works,
+  and `FakeAudioSink` has `moveSlider` and `pressMute` for a test of what an
+  application does about a person at the mixer.
+- `PcmRingBuffer.finish`, for a producer that has stopped for good. The ring takes
+  nothing more in and `readFully` goes on for as long as what is buffered can fill
+  it, where `close` frees a reader at once whatever the ring holds. A recording on
+  PipeWire that the server ends hands out what was captured before it throws.
+
 ### Fixed
 - A libpulse sink or source that was never given a volume leaves the slider in
   the desktop's mixer alone. Every `open` sent the default of 1.0 as though it
@@ -121,11 +153,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   together it reported one, and nothing at all before the list had been read once.
   A volume it could not put back is logged and tried again by the next
   `restoreAll`.
-- Every stream on Windows has a volume and a row of its own. Windows keeps both
-  for a session, and every sink of a process played in the one it has by
-  default: setting one stream's volume set them all, and a stream that opened
-  put the others back to full. Where a person has muted all of them, the next one
-  opens muted.
+- A sink of `U8` samples on PipeWire and on macOS is silent while there is nothing
+  to play. A gap was filled with zeros, which in unsigned samples is the lowest
+  value there is, so the sink put out a full offset from the moment it opened
+  until the first write, and again whenever it ran dry.
+- Every sink on Windows has a volume of its own. They all wrote to the one Windows
+  keeps for the application, which is its row in the mixer: setting one stream's
+  volume set them all, and a stream that opened put the row back to full, whatever
+  a person had left it at. `setVolume` and `setMuted` of a sink in no volume group
+  reach that stream alone now. The application is still one row, which covers all
+  of these sinks, and none of them moves it. An application whose own slider is to
+  be the one in the mixer gives its sinks a `volumeGroup`.
 - Closing a sink or a source from another thread while it opens no longer leaves
   a stream behind that nobody can end, and for a source that is an open
   microphone. PulseAudio, Windows, macOS and the JavaSound fallback had it. On
@@ -134,12 +172,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   throws `AudioException`, as it promises.
 
 ### Changed
+- The documentation of `Capability.STREAM_VOLUME` says that the system applies the
+  volume, and no longer that the mixer shows it. That is `VOLUME_GROUPS`. On native
+  PipeWire since 0.4.2, and on Windows now, the volume of a sink in no group stands
+  behind the slider of the mixer.
 - The documentation of `LatencyProfile` says what a short profile costs the rest
   of the desktop. PipeWire runs a device at the shortest quantum any running
   stream asks for, so `LOW` and `LOWEST` shorten it for every application playing
   there, where the text said they could not. `AudioStream.volume` is documented
   as the linear amplitude it is, with the conversion to the number a Linux mixer
   shows.
+- `volumeGroup` is a new field at the end of `SinkConfig`, a data class, so its
+  generated constructor and `copy` change. A caller using named arguments needs
+  no change to its source but does need recompiling: Kotlin code built against
+  0.4.2 that constructs or copies a `SinkConfig` fails with `NoSuchMethodError`
+  against this release.
 
 ## [0.4.2] - 2026-12-27
 

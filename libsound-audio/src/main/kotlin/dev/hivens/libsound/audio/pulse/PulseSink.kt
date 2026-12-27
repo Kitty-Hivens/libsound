@@ -7,6 +7,9 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.audio.GroupVolumes
+import dev.hivens.libsound.audio.SampleVolume
+import dev.hivens.libsound.audio.identityOfVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import org.slf4j.LoggerFactory
@@ -38,7 +41,14 @@ internal class PulseSink(
     private val pulse: PulseContext,
     private val config: SinkConfig,
     private val baseCapabilities: Capabilities,
+    /** The volume groups of the backend this sink came from. */
+    volumes: GroupVolumes,
+    sinkInputs: PulseSinkInputEvents,
 ) : AudioSink {
+
+    /** The slider this sink is under, or null where it has a volume of its own. */
+    private val slider: PulseSlider? =
+        volumes.of(config)?.let { PulseSlider(pulse, it, volumes.handlers(), sinkInputs) }
 
     /**
      * The base set, plus the one entry that is decided per thread at runtime.
@@ -123,10 +133,18 @@ internal class PulseSink(
      *
      * Kept apart from full, because the server hands a new stream the volume a
      * person left this application at, and sending a full nobody asked for
-     * would put their slider back up at every open.
+     * would put their slider back up at every open. Stays null for a sink in a
+     * volume group, whose volume is the [slider]'s.
      */
     @Volatile
     private var volumeValue: Float? = null
+
+    /**
+     * The mute of a sink in no group, which [write] carries out. False for good
+     * in a group, which has its own.
+     */
+    @Volatile
+    private var mutedValue = false
 
     /**
      * Times the server ran out of audio to play since the last [open].
@@ -261,25 +279,37 @@ internal class PulseSink(
 
             val proplist = lib.handle("pa_proplist_new").invokeExact() as MemorySegment
             propSet(setup, proplist, PulseAbi.PROP_APPLICATION_NAME, config.applicationName)
-            config.applicationId?.let { propSet(setup, proplist, PulseAbi.PROP_APPLICATION_ID, it) }
+            config.identityOfVolume?.let { identity ->
+                propSet(setup, proplist, PulseAbi.PROP_APPLICATION_ID, identity)
+                if (slider != null) {
+                    val key = PulseAbi.RESTORE_ID_BY_APPLICATION + identity
+                    propSet(setup, proplist, PulseAbi.PROP_STREAM_RESTORE_ID, key)
+                }
+            }
             config.iconName?.let { propSet(setup, proplist, PulseAbi.PROP_APPLICATION_ICON_NAME, it) }
             // Half of the fix. The other half is the stream name below, which
             // libpulse writes over this property rather than beside it: setting
             // it here and then passing a name would leave both lines of the row
             // saying the application, which is what they said before either
             // half existed.
-            config.mediaName?.let { propSet(setup, proplist, PulseAbi.PROP_MEDIA_NAME, it) }
-            propSet(setup, proplist, PulseAbi.PROP_MEDIA_ROLE, config.mediaRole.wireName)
+            val mediaName = config.mediaName ?: config.volumeGroup?.name
+            mediaName?.let { propSet(setup, proplist, PulseAbi.PROP_MEDIA_NAME, it) }
+            // Not for a stream in a group, whose slider and mute are its own.
+            // PulseAudio mutes music and video while a call lasts, which would
+            // be taken for somebody's choice, told to the application and put on
+            // the next stream after the call. And most session managers behind
+            // pipewire-pulse file a volume under the role first.
+            if (slider == null) propSet(setup, proplist, PulseAbi.PROP_MEDIA_ROLE, config.mediaRole.wireName)
 
-            // No stream name where the caller gave a media name, and that is the
-            // whole of it. pa_stream_new_with_proplist writes its name argument
+            // No stream name where there is a media name, and that is the whole
+            // of it. pa_stream_new_with_proplist writes its name argument
             // over PA_PROP_MEDIA_NAME rather than beside it, so a name passed
             // here replaces the property set above and the row says the
             // application twice again. One of the two has to be there: asked of
             // libpulse rather than assumed, a stream given neither comes back
             // NULL with an invalid argument, which the open above already
             // reports. So this is a choice between the two and not a removal.
-            val streamName = if (config.mediaName == null) {
+            val streamName = if (mediaName == null) {
                 setup.allocateUtf8(config.applicationName)
             } else {
                 MemorySegment.NULL
@@ -370,6 +400,8 @@ internal class PulseSink(
         // capabilities straight after open gets a truthful answer rather than
         // one that only becomes true once audio is flowing.
         if (config.realtime) promoteThisThread()
+        // While the stream is still corked, so nothing is heard at another volume.
+        slider?.let { settle(it, format.channels) }
         // The contract's first rule: open starts the device.
         cork(false)
         applyVolume()
@@ -421,12 +453,14 @@ internal class PulseSink(
                     pulse.await()
                     continue
                 }
+                val samples = scratch.asSlice(0, chunk)
                 MemorySegment.copy(
                     data, (offset + written).toInt(),
-                    scratch, ValueLayout.JAVA_BYTE, 0L, chunk.toInt(),
+                    samples, ValueLayout.JAVA_BYTE, 0L, chunk.toInt(),
                 )
+                if (mutedValue) samples.fill(SampleVolume.silenceOf(format.encoding))
                 val rc = lib.handle("pa_stream_write").invokeExact(
-                    current, scratch.asSlice(0, chunk), chunk, MemorySegment.NULL, 0L, PulseAbi.SEEK_RELATIVE,
+                    current, samples, chunk, MemorySegment.NULL, 0L, PulseAbi.SEEK_RELATIVE,
                 ) as Int
                 if (rc < 0) throw AudioException("pa_stream_write: ${pulse.lastError()}")
                 written += chunk
@@ -507,11 +541,45 @@ internal class PulseSink(
     override fun underrunCount(): Long = underruns.get()
 
     override fun setVolume(volume: Float) {
-        volumeValue = volume.coerceIn(0f, 1f)
-        applyVolume()
+        val wanted = volume.coerceIn(0f, 1f)
+        if (slider != null) {
+            // The lock is refused once the backend is closed, which leaves no
+            // stream to set.
+            ignoringFailure { pulse.locked { slider.set(wanted) } }
+        } else {
+            volumeValue = wanted
+            applyVolume()
+        }
     }
 
-    override fun volume(): Float = volumeValue ?: 1f
+    override fun volume(): Float = slider?.volume ?: volumeValue ?: 1f
+
+    override fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit = slider?.handlers?.addVolume(handler) ?: {}
+
+    /**
+     * The mute of the group's slider, or silence in the samples of a sink in no
+     * group.
+     *
+     * The server hears nothing of the second. PulseAudio, and WirePlumber up to
+     * 0.5.14 behind pipewire-pulse, file a mute by the role before the
+     * application, so it would start the next player of the same kind of sound
+     * muted.
+     *
+     * It takes effect with the next samples written, a write under way
+     * included. What the server has queued already still plays, which is at
+     * most the latency asked for, or what it granted where that is more.
+     */
+    override fun setMuted(muted: Boolean) {
+        if (slider != null) {
+            ignoringFailure { pulse.locked { slider.setMuted(muted) } }
+        } else {
+            mutedValue = muted
+        }
+    }
+
+    override fun isMuted(): Boolean = slider?.muted ?: mutedValue
+
+    override fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit = slider?.handlers?.addMute(handler) ?: {}
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -521,6 +589,7 @@ internal class PulseSink(
         // waiting on a stream we are about to destroy.
         ignoringFailure { pulse.locked { pulse.signal() } }
         disconnectStream()
+        slider?.handlers?.clear()
         if (overflows.get() > 0) {
             log.debug("the server refused audio {} time(s): a producer wrote past what write returned", overflows.get())
         }
@@ -617,6 +686,16 @@ internal class PulseSink(
         log.warn("timing info did not arrive within {} ms; the playhead may lag", TIMING_TIMEOUT_NANOS / 1_000_000)
     }
 
+    private fun settle(slider: PulseSlider, channels: Int) {
+        pulse.locked {
+            val current = stream
+            // A close that ran since the open began is not coming back for this one.
+            if (current.address() == 0L || closed.get()) return@locked
+            val index = lib.handle("pa_stream_get_index").invokeExact(current) as Int
+            slider.settle(index, channels)
+        }
+    }
+
     private fun applyVolume() {
         val volume = volumeValue ?: return
         val format = openFormat ?: return
@@ -651,6 +730,7 @@ internal class PulseSink(
         if (current.address() == 0L) return
         runCatching {
             pulse.locked {
+                slider?.leave()
                 lib.handle("pa_stream_set_state_callback")
                     .invokeExact(current, MemorySegment.NULL, MemorySegment.NULL) as Unit
                 lib.handle("pa_stream_set_write_callback")

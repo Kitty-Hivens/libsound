@@ -88,7 +88,7 @@ package dev.hivens.libsound
  * added: a gain, a filter, a limiter, published separately and depending on
  * this contract alone. It works today because this is an interface, and it is
  * a trap today because the contract says nothing about what a wrapper owes.
- * Four rules, asserted by the decorator fixture beside the contract suite.
+ * Five rules, asserted by the decorator fixture beside the contract suite.
  *
  * 1. **[write] still blocks until the device took the audio.** A decorator may
  *    buffer internally, but it may not return before the frames it produced
@@ -111,6 +111,13 @@ package dev.hivens.libsound
  * 4. **[flush] drops the decorator's own buffer too, and [close] closes what it
  *    wraps.** A seek that leaves stale samples in a filter plays the old
  *    position for as long as the filter is deep.
+ *
+ * 5. **The volume and the mute are the wrapped sink's, and so is the news of
+ *    them.** [isMuted], [setMuted], [onVolumeChanged] and [onMutedChanged] have
+ *    bodies here, so that an implementation written before them still compiles.
+ *    A decorator that leaves them out compiles as well, and passes on
+ *    capabilities that promise what it then swallows: a mute that silences
+ *    nothing, and a person at the slider whom nobody hears.
  *
  * And [latencyNanos] includes the decorator's own buffer on top of what it
  * wraps. A filter that hides its depth makes every consumer's synchronisation
@@ -311,11 +318,90 @@ public interface AudioSink : AutoCloseable {
      * Linear volume in 0..1. Applied to the stream at the system level when
      * [Capability.STREAM_VOLUME] is present, to the samples otherwise. Values
      * outside the range are clamped rather than rejected.
+     *
+     * Linear is not what a mixer on Linux shows. A slider half way up there is
+     * 0.125 here, so a slider that has to stand beside the desktop's at the same
+     * height is drawn at `cbrt(volume)` and hands over its position cubed.
+     *
+     * For a sink in a [SinkConfig.volumeGroup] it is the group's, on every sink
+     * of it.
      */
     public fun setVolume(volume: Float)
 
-    /** The volume last set, clamped. Defaults to 1.0. */
+    /**
+     * The volume last set, clamped. Defaults to 1.0, and a mute does not change
+     * it.
+     *
+     * For a sink in a [SinkConfig.volumeGroup] it is the group's, whichever sink
+     * it was set on, and where [Capability.VOLUME_GROUPS] is present it follows
+     * somebody else who moves the slider, as a rule a person at the system's
+     * mixer. Where the system remembers a slider for the group, that is known
+     * once a sink of it has opened, and the answer before is 1.0.
+     */
     public fun volume(): Float
+
+    /**
+     * Subscribe to the volume being changed by somebody else, as a rule a person
+     * at the system's mixer who moves this stream's slider. Another program can
+     * do it too, and so can a policy of the system. What the application sets
+     * itself is not reported back to it.
+     *
+     * Also called when a sink opens in a group nobody has set a volume for and
+     * the system puts its slider back where it was left. An application that
+     * keeps its volumes in its own settings stores what it is told here, or it
+     * would put the slider back at the next start.
+     *
+     * Heard while the sink is open, and only by a sink in a
+     * [SinkConfig.volumeGroup] where [Capability.VOLUME_GROUPS] is present. Any
+     * other never calls the handler.
+     *
+     * The handler runs on a thread the backend owns, so hop before touching UI
+     * state. The returned function unsubscribes and is idempotent, and closing
+     * the sink unsubscribes everybody.
+     */
+    public fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit = {}
+
+    /**
+     * Whether the sink is muted, as last set. False until somebody mutes it.
+     *
+     * For a sink in a [SinkConfig.volumeGroup] it is the group's, whichever sink
+     * it was set on, and where [Capability.VOLUME_GROUPS] is present it follows
+     * somebody else who mutes the slider, as a rule a person at the system's
+     * mixer, and a mute the system remembers.
+     */
+    public fun isMuted(): Boolean = false
+
+    /**
+     * Silence the sink or let it be heard again.
+     *
+     * [volume] stays what it was, so there is nothing to remember in order to
+     * come back to it. It holds over a reopen, and it is not a pause: a muted
+     * sink takes audio at the pace it always does and its position moves on.
+     *
+     * For a sink in a [SinkConfig.volumeGroup] it is the group's, on every sink
+     * of it, and the mute of its slider in the system's mixer.
+     *
+     * For one in no group it is this sink's alone, and no mixer shows it. A mute
+     * somebody sets at the mixer is another one beside it: [isMuted] does not say
+     * so, and a mute taken off here leaves theirs on.
+     *
+     * On Linux that is silence in the samples and the server is told nothing,
+     * since most servers would remember it for every application that plays the
+     * same kind of sound, and start the next stream of another one silent. What
+     * the server has queued already is still heard. On Windows it is the volume
+     * of the one stream, because the mute there is that of the whole application.
+     *
+     * Until somebody calls this, nothing about a mute is sent anywhere, so an
+     * application a person has muted stays muted.
+     */
+    public fun setMuted(muted: Boolean) {}
+
+    /**
+     * Subscribe to the sink being muted or unmuted by somebody else, as a rule a
+     * person at the system's mixer, on the terms of [onVolumeChanged]. So a sink
+     * in no group never calls the handler, whoever mutes its stream.
+     */
+    public fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit = {}
 
     /**
      * Release the device. Idempotent, never throws, and unblocks any [write]

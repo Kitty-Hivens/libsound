@@ -352,13 +352,20 @@ public abstract class AudioSourceContract {
     @Test
     public fun `volume is clamped rather than rejected`() {
         newSource().use { source ->
-            source.open(format)
-            source.setVolume(-1f)
-            source.volume() shouldBe 0f
-            source.setVolume(4f)
-            source.volume() shouldBe 1f
-            source.setVolume(0.5f)
-            source.volume() shouldBe 0.5f
+            try {
+                source.open(format)
+                source.setVolume(-1f)
+                source.volume() shouldBe 0f
+                source.setVolume(4f)
+                source.volume() shouldBe 1f
+                source.setVolume(0.5f)
+                source.volume() shouldBe 0.5f
+            } finally {
+                // A server remembers it for the next recording, and has to take
+                // note while there is still a stream to ask.
+                source.setVolume(1f)
+                advance(source, (format.sampleRate / 20).toLong())
+            }
         }
     }
 

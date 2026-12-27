@@ -44,6 +44,7 @@ internal object PulseAbi {
 
     const val CVOLUME_SIZE = 132L
     const val CVOLUME_CHANNELS = 0L
+    const val CVOLUME_VALUES = 4L
     const val VOLUME_NORM = 65_536
 
     /** `PA_CHANNELS_MAX`. A cvolume claiming more channels than this is invalid. */
@@ -504,6 +505,16 @@ internal object PulseAbi {
     const val PROP_APPLICATION_ID = "application.id"
     const val PROP_APPLICATION_ICON_NAME = "application.icon_name"
     const val PROP_MEDIA_ROLE = "media.role"
+
+    /**
+     * What PulseAudio files a stream's volume under where the stream says so.
+     * Where it does not, the server works a key out from the role before it
+     * looks at the application, and everything that plays music has one slider.
+     */
+    const val PROP_STREAM_RESTORE_ID = "module-stream-restore.id"
+
+    /** How that key begins for a stream the server files by its application. */
+    const val RESTORE_ID_BY_APPLICATION = "sink-input-by-application-id:"
 
     /**
      * Has WirePlumber refuse a stream whose target is not there. Without it the

@@ -461,6 +461,17 @@ internal class PipeWireRegistry private constructor(
     fun hasProfiler(): Boolean = profiler.address() != 0L
 
     /**
+     * Whether a stream that has just come up as [node] is linked to anything.
+     *
+     * Asked twice with a round trip between, because an id is recycled: a link
+     * of the node that had it before may not have been reported gone yet. It
+     * waits for that round trip, so not from a thread of either loop.
+     */
+    fun isLinked(node: Int): Boolean = hasLinkFrom(node) && roundTrip() && hasLinkFrom(node)
+
+    private fun hasLinkFrom(node: Int): Boolean = links.values.any { (output, _) -> output == node }
+
+    /**
      * How many channels a device has, off its own channel map, or null while
      * the graph has not said.
      *
@@ -1813,6 +1824,18 @@ internal class PipeWireRegistry private constructor(
             SET_PARAM_SHAPE, SUBSCRIBE_PARAMS_SHAPE, SET_PROPERTY_SHAPE,
         )
 
+        /**
+         * Asks the server at the other end of [core] for a `done` behind all it
+         * has already sent, and answers the sequence that will carry.
+         *
+         * The one sync returns and not the one it was handed: the protocol
+         * assigns its own and the two are only equal by accident.
+         */
+        fun sync(core: MemorySegment): Int {
+            val method = interfaceMethod(core, SpaAbi.CORE_METHOD_SYNC, "sync")
+            return SYNC.invokeExact(method, interfaceData(core), SpaAbi.ID_CORE, 0) as Int
+        }
+
         private val BIND: MethodHandle = Downcalls.shaped(BIND_SHAPE)
         private val GET_REGISTRY: MethodHandle = Downcalls.shaped(GET_REGISTRY_SHAPE)
         private val SYNC: MethodHandle = Downcalls.shaped(SYNC_SHAPE)
@@ -2006,13 +2029,9 @@ internal class PipeWireRegistry private constructor(
     /** The wait itself, for a caller already holding both locks. */
     private fun roundTripLocked(): Boolean {
         if (!isConnected) return false
-        val method = interfaceMethod(core, SpaAbi.CORE_METHOD_SYNC, "sync")
         syncDone = false
         syncFailed = false
-        // The sequence the server will answer with is the one sync returns, not
-        // the one it was handed: the protocol assigns its own and the two are
-        // only equal by accident.
-        pendingSeq = SYNC.invokeExact(method, interfaceData(core), SpaAbi.ID_CORE, 0) as Int
+        pendingSeq = sync(core)
         val deadline = System.nanoTime() + ROUND_TRIP_SECONDS * NANOS_PER_SECOND
         while (!syncDone) {
             if (System.nanoTime() >= deadline) return false

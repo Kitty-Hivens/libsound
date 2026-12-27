@@ -32,7 +32,12 @@ public data class SinkConfig(
      * process name.
      */
     public val applicationName: String,
-    /** Reverse-DNS id, matched against a `.desktop` entry where the platform has one. */
+    /**
+     * Reverse-DNS id, matched against a `.desktop` entry where the platform has
+     * one. A stream in a [volumeGroup] may carry it with the group's id after it,
+     * which matches none, and [VolumeGroup] says why neither may change once an
+     * application has been released.
+     */
     public val applicationId: String? = null,
     /** Freedesktop icon name. Backends that want raw bytes resolve it themselves. */
     public val iconName: String? = null,
@@ -63,7 +68,8 @@ public data class SinkConfig(
     /**
      * What the stream is for, which a session manager may act on: a video role
      * is how everything else gets quietened without touching anybody's volume.
-     * [Capability.DUCKS_OTHERS] says whether this desktop acts on it at all.
+     * [Capability.DUCKS_OTHERS] says whether this desktop acts on it at all. A
+     * stream in a [volumeGroup] may go without it, see [VolumeGroup].
      */
     public val mediaRole: MediaRole = MediaRole.MUSIC,
     /**
@@ -112,6 +118,12 @@ public data class SinkConfig(
      * screen can say why the lowest profile is not on offer.
      */
     public val realtime: Boolean = false,
+    /**
+     * Which of the application's own volume sliders this stream is under, with
+     * the volume and the mute it shares with the rest of the group. Null for an
+     * application that needs no slider but the one the system gives it.
+     */
+    public val volumeGroup: VolumeGroup? = null,
 ) {
     init {
         require(applicationName.isNotBlank()) { "applicationName must not be blank" }
