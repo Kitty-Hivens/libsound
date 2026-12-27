@@ -11,6 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   had been asked for, so a person who had turned an application down found it at
   full again on the next stream, and the server remembered the full one. A
   volume that was set is still sent at every open.
+- `setVolume` on the JavaSound fallback works for every shape and for capture.
+  It went through the JDK's own gain, which exists for output of eight or
+  sixteen bits in one or two channels and nowhere else. A capture line never has
+  one, so a source turned down to nothing went on handing back the room at full
+  level while `volume()` answered zero, and that fallback is the only capture on
+  Windows and macOS. The volume is applied to the samples here now, and zero is
+  silence rather than 80 dB down.
 
 ## [0.4.2] - 2026-12-27
 

@@ -9,11 +9,8 @@ import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.FloatControl
 import javax.sound.sampled.LineUnavailableException
 import javax.sound.sampled.TargetDataLine
-import kotlin.math.log10
-import kotlin.math.max
 
 /**
  * The capture counterpart of [JavaSoundSink]: a `TargetDataLine`, present on
@@ -52,8 +49,7 @@ internal class JavaSoundSource(
     @Volatile
     private var closed = false
 
-    // Written by whoever calls setVolume and read by volume() and
-    // applyVolume, which need not be the same thread.
+    // Written by whoever calls setVolume and read by the thread that reads.
     @Volatile
     private var volumeValue = 1f
 
@@ -105,7 +101,6 @@ internal class JavaSoundSource(
         }
         line = fresh
         openFormat = format
-        applyVolume()
         log.debug("capture line open: {} with a {} ms buffer", format, bufferNanos / 1_000_000)
     }
 
@@ -132,6 +127,7 @@ internal class JavaSoundSource(
                 Thread.sleep(STALLED_POLL_MILLIS)
                 continue
             }
+            SampleVolume.scale(dst, offset + filled, got, format.encoding, volumeValue)
             filled += got
             if (filled < length && (closed || line == null)) {
                 throw AudioException("source closed while reading")
@@ -166,9 +162,12 @@ internal class JavaSoundSource(
     /** Always zero: nothing in a `TargetDataLine` counts what went past unread. */
     override fun overrunFrames(): Long = 0L
 
+    /**
+     * Applied to the samples as they are read, so a mute holds from the next
+     * read on, for audio that was already waiting as well.
+     */
     override fun setVolume(volume: Float) {
         volumeValue = volume.coerceIn(0f, 1f)
-        applyVolume()
     }
 
     override fun volume(): Float = volumeValue
@@ -186,21 +185,6 @@ internal class JavaSoundSource(
             ignoringFailure { current.flush() }
             ignoringFailure { current.close() }
         }
-    }
-
-    /**
-     * Best effort, and usually nothing.
-     *
-     * Capture lines rarely carry a gain control, and where one exists the JDK
-     * applies it to the samples rather than at the system level. So the value is
-     * remembered either way and [Capability.STREAM_VOLUME] is not claimed.
-     */
-    private fun applyVolume() {
-        val current = line ?: return
-        if (!current.isControlSupported(FloatControl.Type.MASTER_GAIN)) return
-        val gain = current.getControl(FloatControl.Type.MASTER_GAIN) as FloatControl
-        val db = (20f * log10(max(volumeValue, 1e-4f))).coerceIn(gain.minimum, gain.maximum)
-        gain.value = db
     }
 
     internal companion object {

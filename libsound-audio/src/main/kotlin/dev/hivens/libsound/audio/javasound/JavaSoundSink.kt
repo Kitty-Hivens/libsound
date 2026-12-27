@@ -9,10 +9,8 @@ import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.FloatControl
 import javax.sound.sampled.LineUnavailableException
 import javax.sound.sampled.SourceDataLine
-import kotlin.math.log10
 import kotlin.math.max
 
 /**
@@ -55,8 +53,7 @@ internal class JavaSoundSink(
     @Volatile
     private var closed = false
 
-    // Written by whoever calls setVolume and read by volume() and
-    // applyVolume, which need not be the same thread.
+    // Written by whoever calls setVolume and read by the thread that writes.
     @Volatile
     private var volumeValue = 1f
 
@@ -136,7 +133,6 @@ internal class JavaSoundSink(
         }
         line = fresh
         openFormat = format
-        applyVolume()
         log.debug("opened {} with a {} ms buffer", format, bufferNanos / 1_000_000)
     }
 
@@ -161,7 +157,18 @@ internal class JavaSoundSink(
         // back at all.
         var written = 0
         while (written < length) {
-            val accepted = current.write(data, offset + written, length - written)
+            // A slice at a time, so a volume changed during a long write is
+            // heard within it and not after it.
+            val slice = minOf(length - written, VOLUME_SLICE_FRAMES * format.bytesPerFrame)
+            val volume = volumeValue
+            val accepted = if (volume == 1f) {
+                current.write(data, offset + written, slice)
+            } else {
+                // A copy, because the buffer is the caller's.
+                val scaled = data.copyOfRange(offset + written, offset + written + slice)
+                SampleVolume.scale(scaled, 0, slice, format.encoding, volume)
+                current.write(scaled, 0, slice)
+            }
             if (accepted <= 0) {
                 if (closed || line == null) throw AudioException("sink closed while writing")
                 // A stopped or flushed line accepts nothing until it runs
@@ -237,9 +244,9 @@ internal class JavaSoundSink(
      */
     override fun underrunCount(): Long = 0L
 
+    /** Applied to the samples as they are written, see [SampleVolume]. */
     override fun setVolume(volume: Float) {
         volumeValue = volume.coerceIn(0f, 1f)
-        applyVolume()
     }
 
     override fun volume(): Float = volumeValue
@@ -259,16 +266,6 @@ internal class JavaSoundSink(
         }
     }
 
-    private fun applyVolume() {
-        val current = line ?: return
-        if (!current.isControlSupported(FloatControl.Type.MASTER_GAIN)) return
-        val gain = current.getControl(FloatControl.Type.MASTER_GAIN) as FloatControl
-        // Linear to decibels, floored so that zero is silence rather than
-        // negative infinity.
-        val db = (20f * log10(max(volumeValue, 1e-4f))).coerceIn(gain.minimum, gain.maximum)
-        gain.value = db
-    }
-
     internal companion object {
         /**
          * Deliberately not DEVICE_ENUMERATION or DEVICE_SELECTION: the mixers
@@ -276,8 +273,8 @@ internal class JavaSoundSink(
          * exclusively and fight the sound server for it, and a device list whose
          * entries break playback is worse than no list.
          *
-         * Not STREAM_VOLUME: MASTER_GAIN is applied to the samples by the JDK,
-         * so the desktop's mixer neither shows it nor follows it. Not
+         * Not STREAM_VOLUME: the volume is applied to the samples here, so the
+         * desktop's mixer neither shows it nor follows it. Not
          * STREAM_IDENTITY: the stream appears under whatever name the ALSA
          * client is given and nothing here can change it.
          *
@@ -297,6 +294,9 @@ internal class JavaSoundSink(
          * meant to avoid. A deterministic 200 ms beats a load-dependent freeze.
          */
         const val DEFAULT_BUFFER_NANOS: Long = 200_000_000L
+
+        /** About a fiftieth of a second at 48 kHz. */
+        private const val VOLUME_SLICE_FRAMES = 1_024
 
         /**
          * How long to wait when the line accepts nothing.
