@@ -101,6 +101,13 @@ internal class MprisSession private constructor(
      * own loop publishes from its own. Two of them interleaving read the same
      * previous state, compute two diffs against it, and leave the wire holding
      * whichever finished last while the object answers the other.
+     *
+     * A read is answered under it as well, from the snapshot to the queue. A
+     * reader lays each signal over the answer it got, so an answer built from
+     * the state before a signal and queued after it puts the reader back, and
+     * nothing repeats what it lost. The bus thread takes the lock for that,
+     * which is safe because whoever holds it only builds a message and queues
+     * it: nothing under this lock may wait on the bus or run consumer code.
      */
     private val publishing = ReentrantLock()
 
@@ -356,15 +363,17 @@ internal class MprisSession private constructor(
                 replyError(message, ERROR_INVALID_ARGS, "Get takes two strings")
                 return
             }
-            val reply = newReturn(message) ?: return
-            val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
-            symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
-            if (!appendProperty(call, replyIter, iface, property, state)) {
-                ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
-                replyError(message, ERROR_UNKNOWN_PROPERTY, "No such property $iface.$property")
-                return
+            publishing.withLock {
+                val reply = newReturn(message) ?: return
+                val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
+                symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
+                if (!appendProperty(call, replyIter, iface, property, state)) {
+                    ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+                    replyError(message, ERROR_UNKNOWN_PROPERTY, "No such property $iface.$property")
+                    return
+                }
+                bus.send(reply)
             }
-            bus.send(reply)
         }
     }
 
@@ -376,29 +385,31 @@ internal class MprisSession private constructor(
                 return
             }
             val iface = symbols.readString(call, iter)
-            // One snapshot for both halves of the answer. The list is filtered
-            // by what the state carries and the values are read from the same
-            // state, because a publish landing between the two would leave a
-            // dictionary entry with a key and no value, which is a malformed
-            // message rather than a missing field.
-            val current = state
-            val names = when (iface) {
-                Mpris.ROOT_INTERFACE -> ROOT_PROPERTIES
-                Mpris.PLAYER_INTERFACE -> PLAYER_PROPERTIES
-                else -> {
-                    // An empty dictionary rather than an error: GetAll on an
-                    // interface we do not carry is a legitimate question with
-                    // "nothing" as its answer.
-                    emptyList()
+            publishing.withLock {
+                // One snapshot for both halves of the answer. The list is filtered
+                // by what the state carries and the values are read from the same
+                // state, because a publish landing between the two would leave a
+                // dictionary entry with a key and no value, which is a malformed
+                // message rather than a missing field.
+                val current = state
+                val names = when (iface) {
+                    Mpris.ROOT_INTERFACE -> ROOT_PROPERTIES
+                    Mpris.PLAYER_INTERFACE -> PLAYER_PROPERTIES
+                    else -> {
+                        // An empty dictionary rather than an error: GetAll on an
+                        // interface we do not carry is a legitimate question with
+                        // "nothing" as its answer.
+                        emptyList()
+                    }
+                }.filter { has(it, current) }
+                val reply = newReturn(message) ?: return
+                val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
+                symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
+                symbols.dict(call, replyIter) { entries ->
+                    names.forEach { writeProperty(call, entries, iface ?: "", it, current) }
                 }
-            }.filter { has(it, current) }
-            val reply = newReturn(message) ?: return
-            val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
-            symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
-            symbols.dict(call, replyIter) { entries ->
-                names.forEach { writeProperty(call, entries, iface ?: "", it, current) }
+                bus.send(reply)
             }
-            bus.send(reply)
         }
     }
 
