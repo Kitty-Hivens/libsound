@@ -1,14 +1,21 @@
 package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.AudioBackend
+import dev.hivens.libsound.AudioException
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSource
+import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.pulse.PulseBackend
+import dev.hivens.libsound.audio.pulse.PulseContext
+import dev.hivens.libsound.audio.pulse.PulseMeter
+import dev.hivens.libsound.audio.pulse.PulseSource
+import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.assertions.withClue
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -156,6 +163,67 @@ class PulsePerStreamCaptureTest {
     }
 
     @Test
+    fun `a stream that ended before the open is refused, not replaced by another input`() {
+        // The id was good when the source was made, which is the ordinary case:
+        // an application stops playing between a click and the recording. A
+        // server left to itself links the recording to its default input.
+        val backend = checkNotNull(backend)
+        val mixer = checkNotNull(mixer)
+        val quiet = checkNotNull(mixer.createVirtualSink("libsound_ended_${ProcessHandle.current().pid()}")) {
+            "the server refused a null sink to play into"
+        }
+        val name = "$appName ended"
+        backend.createSink(SinkConfig(applicationName = name, device = quiet)).use { sink ->
+            sink.open(format)
+            val pcm = tone()
+            sink.write(pcm, 0, pcm.size)
+            val id = eventually("the stream in the mixer") {
+                mixer.streams().firstOrNull { it.applicationName == name }?.id
+            }
+            val config = SourceConfig(applicationName = "$appName reader", captureStream = id)
+            backend.createSource(config).use { source ->
+                sink.close()
+                eventually("a mixer without the stream") {
+                    true.takeIf { mixer.streams().none { it.id == id } }
+                }
+                shouldThrow<AudioException> { source.open(format) }
+                source.isOpen shouldBe false
+            }
+        }
+    }
+
+    @Test
+    fun `a stream that ends while its recording opens is refused by the server`() {
+        // The source is told about an input that is not there, which is what a
+        // stream ending between the question and the connect leaves it with.
+        checkNotNull(PulseContext.connectOrNull("$appName race")).use { context ->
+            val config = SourceConfig(applicationName = "$appName race", captureStream = StreamId("sink-input:$NO_INPUT"))
+            val monitor = PulseSource.MonitorTarget(aMonitor(), NO_INPUT)
+            PulseSource(context, config, Capabilities.of(Capability.CAPTURE)) { monitor }.use { source ->
+                shouldThrow<AudioException> { source.open(format) }
+                source.isOpen shouldBe false
+            }
+        }
+    }
+
+    @Test
+    fun `a meter whose stream has ended is not left listening to another input`() {
+        val name = "$appName meter"
+        checkNotNull(PulseContext.connectOrNull(name)).use { context ->
+            val meter = PulseMeter.openOrNull(context, aMonitor(), NO_INPUT, onPeak = {}, onFailure = {})
+            // A meter is not told that it was refused, so there is nothing to
+            // wait on. A stream the server keeps is listed well within this.
+            Thread.sleep(METER_SETTLE_MILLIS)
+            withClue("the server still has a recording for the meter") {
+                ("application.name = \"$name\"" in output("pactl", "list", "source-outputs")) shouldBe false
+            }
+            meter?.close()
+        }
+    }
+
+    private fun aMonitor(): String = checkNotNull(backend).captureDevices().first { it.isMonitor }.id.value
+
+    @Test
     fun `a stream listed before it reaches a sink is waited for, not refused`() {
         // pipewire-pulse lists a stream as soon as its node is on the graph and
         // links it a moment later, and an id taken from the mixer in between used
@@ -276,5 +344,11 @@ class PulsePerStreamCaptureTest {
 
         /** Forty quarter seconds of tone, so the player outlives the test that needs it. */
         const val UNROUTED_QUARTERS = 40
+
+        /** An index no server in a test run gets to. */
+        const val NO_INPUT = 999_999
+
+        /** Long enough for the server to list a stream it accepted. */
+        const val METER_SETTLE_MILLIS = 1_000L
     }
 }

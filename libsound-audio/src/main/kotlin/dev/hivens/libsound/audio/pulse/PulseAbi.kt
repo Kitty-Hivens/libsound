@@ -498,4 +498,12 @@ internal object PulseAbi {
     const val PROP_APPLICATION_ID = "application.id"
     const val PROP_APPLICATION_ICON_NAME = "application.icon_name"
     const val PROP_MEDIA_ROLE = "media.role"
+
+    /**
+     * Has WirePlumber refuse a stream whose target is not there. Without it the
+     * stream is linked to the default input instead, so a recording aimed at one
+     * application would carry a microphone. PulseAudio refuses by itself and
+     * takes no notice of the key.
+     */
+    const val PROP_NODE_DONT_FALLBACK = "node.dont-fallback"
 }

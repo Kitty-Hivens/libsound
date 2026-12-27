@@ -128,10 +128,15 @@ internal class PulseMeter private constructor(
                     spec.set(ValueLayout.JAVA_BYTE, PulseAbi.SAMPLE_SPEC_CHANNELS, 1)
 
                     pulse.locked {
+                        val proplist = lib.handle("pa_proplist_new").invokeExact() as MemorySegment
+                        lib.handle("pa_proplist_sets").invokeExact(
+                            proplist, setup.allocateUtf8(PulseAbi.PROP_NODE_DONT_FALLBACK), setup.allocateUtf8("true"),
+                        ) as Int
                         val fresh = lib.handle("pa_stream_new_with_proplist").invokeExact(
                             pulse.context, setup.allocateUtf8("libsound meter"), spec,
-                            MemorySegment.NULL, MemorySegment.NULL,
+                            MemorySegment.NULL, proplist,
                         ) as MemorySegment
+                        lib.handle("pa_proplist_free").invokeExact(proplist) as Unit
                         if (fresh.address() == 0L) error("pa_stream_new: ${pulse.lastError()}")
 
                         // Before connecting, or the stream is already listening

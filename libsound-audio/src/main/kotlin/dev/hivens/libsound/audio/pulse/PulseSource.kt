@@ -7,6 +7,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SourceConfig
+import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import org.slf4j.LoggerFactory
@@ -48,7 +49,11 @@ internal class PulseSource(
     private val pulse: PulseContext,
     private val config: SourceConfig,
     private val baseCapabilities: Capabilities,
-    private val monitor: MonitorTarget? = null,
+    /**
+     * Where the stream named by [SourceConfig.captureStream] can be listened to
+     * now, or null once it has ended. Called with no lock held.
+     */
+    private val monitorTarget: (StreamId) -> MonitorTarget?,
 ) : AudioSource {
 
     /**
@@ -172,6 +177,15 @@ internal class PulseSource(
         leftover = ByteArray(0)
         leftoverOffset = 0
 
+        // Asked at every open and not kept from the creation: the stream may
+        // have ended since, or moved to a sink with another monitor.
+        val monitor = config.captureStream?.let { id ->
+            monitorTarget(id) ?: throw AudioException("no playback stream $id to record")
+        }
+        // The question can take seconds, and a close in that time found no
+        // stream to take down.
+        if (closed.get()) throw AudioException("source is closed")
+
         val targetNanos = config.targetNanos
         // fragsize is the record side's tlength: how much the server collects
         // before it hands anything over, which is the latency a consumer feels.
@@ -209,6 +223,9 @@ internal class PulseSource(
             // never saying what the microphone is open for.
             config.mediaName?.let { propSet(setup, proplist, PulseAbi.PROP_MEDIA_NAME, it) }
             propSet(setup, proplist, PulseAbi.PROP_MEDIA_ROLE, config.mediaRole.wireName)
+            // The target can still end between the answer above and the connect,
+            // and this is what makes the server refuse then.
+            if (monitor != null) propSet(setup, proplist, PulseAbi.PROP_NODE_DONT_FALLBACK, "true")
 
             // None where the caller gave a media name, for the reason the
             // playback side gives: the name argument is written over

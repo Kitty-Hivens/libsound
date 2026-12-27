@@ -243,11 +243,13 @@ internal class PulseBackend private constructor(
         // gone. register is what makes the answer binding.
         if (channels.isClosed) throw AudioException("backend is closed")
         BufferRequests.note(config)
-        val monitor = config.captureStream?.let { stream ->
-            monitorTargetFor(stream)
-                ?: throw AudioException("no playback stream $stream to record")
+        // Refused here as well as at the open, so a caller with the id of a
+        // stream that has ended learns it before it builds anything on the source.
+        val stream = config.captureStream
+        if (stream != null && monitorTargetFor(stream) == null) {
+            throw AudioException("no playback stream $stream to record")
         }
-        return channels.register(PulseSource(pulse, config, SOURCE_CAPABILITIES, monitor))
+        return channels.register(PulseSource(pulse, config, SOURCE_CAPABILITIES, ::monitorTargetFor))
     }
 
     /**
