@@ -47,6 +47,8 @@ internal class WasapiSink(
     private val enumerator: MemorySegment,
     private val config: SinkConfig,
     private val baseCapabilities: Capabilities,
+    /** The rows of the backend this sink came from. */
+    private val rows: WasapiRows,
 ) : AudioSink {
 
     private val log = LoggerFactory.getLogger("libsound.Wasapi")
@@ -203,9 +205,30 @@ internal class WasapiSink(
             )
         }
         com.ensureComOnThisThread()
+        // Asked before the lock below is taken, since it is asked of the others
+        // under theirs, and before the session that may know is let go of.
+        val muted = if (isOpen) isMuted() else rows.areMuted()
         releaseInterfaces()
         positionBase = 0
+        holdEnumerator()
 
+        try {
+            openHeld(format, muted)
+        } finally {
+            com.release(enumerator)
+        }
+    }
+
+    /**
+     * Keeps the enumerator for the length of an open. A backend that closes
+     * meanwhile lets go of its own reference, having closed this sink first.
+     */
+    private fun holdEnumerator() = synchronized(interfaceLock) {
+        if (closed.get()) throw AudioException("sink is closed")
+        com.method(enumerator, WasapiAbi.ADD_REF, WasapiShapes.SELF).invokeExact(enumerator) as Int
+    }
+
+    private fun openHeld(format: AudioFormat, muted: Boolean) {
         Arena.ofConfined().use { call ->
             // Every interface taken on the way to a published sink, so that a
             // failure anywhere below gives all of it back. COM has no scope and
@@ -276,6 +299,8 @@ internal class WasapiSink(
                     // released them out from under both.
                     nameTheSession(call)
                     applyVolumeLocked()
+                    if (muted) muteLocked()
+                    rows.join(this)
                     // The contract's first rule: open starts the device.
                     hr(callClient(WasapiAbi.CLIENT_START), "IAudioClient::Start")
                     running = true
@@ -479,6 +504,7 @@ internal class WasapiSink(
         if (!closed.compareAndSet(false, true)) return
         ignoringFailure {
             com.ensureComOnThisThread()
+            rows.leave(this, isMuted())
             synchronized(interfaceLock) {
                 if (running && client.address() != 0L) callClient(WasapiAbi.CLIENT_STOP)
             }
@@ -732,6 +758,27 @@ internal class WasapiSink(
                 WasapiShapes.FLOAT_CONTEXT,
             ).invokeExact(volume, volumeValue, MemorySegment.NULL) as Int
         }.onFailure { log.debug("SetMasterVolume failed: {}", it.message) }
+    }
+
+    /** Whether a person has muted this sink's row. False where there is none. */
+    fun isMuted(): Boolean = synchronized(interfaceLock) {
+        val volume = simpleVolume
+        if (volume.address() == 0L) return false
+        Arena.ofConfined().use { call ->
+            val out = call.allocate(ValueLayout.JAVA_INT)
+            val result = com.method(volume, WasapiAbi.VOLUME_GET_MUTE, WasapiShapes.OUT).invokeExact(volume, out) as Int
+            result == WasapiAbi.S_OK && out.get(ValueLayout.JAVA_INT, 0) != 0
+        }
+    }
+
+    /** Caller holds [interfaceLock]. */
+    private fun muteLocked() {
+        val volume = simpleVolume
+        if (volume.address() == 0L) return
+        runCatching {
+            com.method(volume, WasapiAbi.VOLUME_SET_MUTE, WasapiShapes.INT_OUT)
+                .invokeExact(volume, 1, MemorySegment.NULL) as Int
+        }.onFailure { log.debug("SetMute failed: {}", it.message) }
     }
 
     private fun releaseInterfaces() {

@@ -284,6 +284,15 @@ private fun aVolumePerStream(backend: AudioBackend, mixer: VolumeMixer, first: A
         Thread.sleep(300)
         val both = ourRows()
         check("a second stream has a row of its own", both.size == before.size + 1)
+        if (backend.name == "wasapi") {
+            // The other two platforms have this from the server, or have no mixer.
+            ourRows().keys.forEach { mixer.setMuted(it, true) }
+            backend.createSink(SinkConfig(applicationName = APP)).use { third ->
+                third.open(format)
+                check("a stream that opens in a muted application is muted", mixer.streams().filter { it.isOurs }.all { it.muted })
+            }
+            both.keys.forEach { mixer.setMuted(it, false) }
+        }
         check(
             "a second stream leaves the first one's volume alone",
             before.isNotEmpty() && before.all { (id, volume) -> both[id]?.let { abs(it - volume) < 0.01f } == true },
