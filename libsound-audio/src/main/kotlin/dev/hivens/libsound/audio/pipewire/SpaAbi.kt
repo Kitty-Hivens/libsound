@@ -616,6 +616,14 @@ internal object SpaAbi {
     const val KEY_AUDIO_POSITION = "audio.position"
 
     /**
+     * Whether a sink's own volume and mute reach its monitor.
+     *
+     * Off unless asked for, and the monitor is all there is to hear of a sink
+     * with no hardware behind it.
+     */
+    const val KEY_MONITOR_CHANNEL_VOLUMES = "monitor.channel-volumes"
+
+    /**
      * What a node asks its buffer to be, in frames over a rate.
      *
      * The lever measured against `pipewire-pulse`: a node sets it and keeps it,

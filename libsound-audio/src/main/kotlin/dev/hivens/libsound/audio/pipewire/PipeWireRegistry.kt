@@ -1145,6 +1145,7 @@ internal class PipeWireRegistry private constructor(
             add(SpaAbi.KEY_NODE_DESCRIPTION to name)
             add(SpaAbi.KEY_MEDIA_CLASS to SpaAbi.MEDIA_CLASS_SINK)
             add(SpaAbi.KEY_AUDIO_CHANNELS to channels.toString())
+            add(SpaAbi.KEY_MONITOR_CHANNEL_VOLUMES to "true")
             if (positions.isNotEmpty() && positions.none { it == null }) {
                 add(SpaAbi.KEY_AUDIO_POSITION to positions.joinToString(",") { checkNotNull(it) })
             }

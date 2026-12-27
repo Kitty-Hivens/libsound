@@ -487,6 +487,36 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a virtual device's volume and mute reach whoever listens to it`() {
+        Assumptions.assumeTrue(
+            AudioTestGate.isRequired("pipewire-capture"),
+            "records a device this case makes; name pipewire-capture to run it",
+        )
+        val mixer = checkNotNull(mixer)
+        // A name of its own every time. The session manager gives a new device
+        // the volume and the mute the last one of that name was left at.
+        val name = "libsound_pw_bus_${ProcessHandle.current().pid()}_${System.nanoTime()}"
+        val made = checkNotNull(mixer.createVirtualSink(name))
+        play(amplitude = LOUD)
+        val row = eventually("our own row") { mixer.streams().firstOrNull { it.applicationName == appName } }
+        eventually("the move to be taken") { mixer.moveTo(row.id, made).takeIf { it } }
+        eventually("the stream to land on it") {
+            mixer.streams().firstOrNull { it.id == row.id && it.device == made }
+        }
+        // The levels below are the device's alone. The session manager hands
+        // the stream the volume an earlier case left this application at.
+        GraphNode.ofApplication(appName).setTo(muted = false, 1f, 1f)
+
+        Ear(made, "$appName ear").use { ear ->
+            ear.shouldHear(LOUD)
+            mixer.setDeviceVolume(made, 0.25f) shouldBe true
+            ear.shouldHear(LOUD * 0.25)
+            mixer.setDeviceMuted(made, true) shouldBe true
+            ear.shouldHear(0.0)
+        }
+    }
+
+    @Test
     fun `a device is laid out with the channels it was asked for`() {
         val mixer = checkNotNull(mixer)
         val name = "libsound_pw_six_${ProcessHandle.current().pid()}"
@@ -755,6 +785,54 @@ class PipeWireMixerTest {
     private fun meterThreads(): Int =
         Thread.getAllStackTraces().keys.count { it.name == "libsound-pipewire-meter" && it.isAlive }
 
+    /**
+     * What a device plays, taken off its monitor by `parec`, which is not this
+     * library.
+     */
+    private class Ear(private val device: DeviceId, name: String) : AutoCloseable {
+
+        /** The loudest of the last tenth of a second, linear, or null until there has been one. */
+        @Volatile
+        private var level: Double? = null
+
+        private val recorder = ProcessBuilder(
+            "parec", "--client-name=$name", "--device=${device.value}.monitor",
+            "--format=s16le", "--rate=48000", "--channels=2", "--latency-msec=20",
+        ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+
+        private val listening = Thread({ runCatching { listen() } }, "libsound-mixer-ear").apply {
+            isDaemon = true
+            start()
+        }
+
+        fun shouldHear(expected: Double) {
+            val deadline = System.nanoTime() + APPEAR_TIMEOUT_NANOS
+            while (System.nanoTime() < deadline) {
+                if (level?.let { abs(it - expected) < 0.03 } == true) return
+                Thread.sleep(50)
+            }
+            // The server starts a recording once it is linked, so nothing at
+            // all is a different failure from a wrong level.
+            val heard = level ?: throw AssertionError("nothing links the recorder to $device, it was handed no audio")
+            throw AssertionError("$device is heard at $heard and not at $expected")
+        }
+
+        private fun listen() {
+            while (true) {
+                val tenth = recorder.inputStream.readNBytes(TENTH_BYTES)
+                if (tenth.size < TENTH_BYTES) return
+                level = (tenth.indices step 2).maxOf { at ->
+                    abs(((tenth[at + 1].toInt() shl 8) or (tenth[at].toInt() and 0xFF)).toShort().toInt())
+                } / 32_768.0
+            }
+        }
+
+        override fun close() {
+            recorder.destroyForcibly().waitFor()
+            listening.join(JOIN_MILLIS)
+        }
+    }
+
     /** The desktop's own client, for a device or an answer that is not this library's. */
     private fun pactl(vararg words: String): String {
         val process = ProcessBuilder(listOf("pactl") + words).redirectErrorStream(true).start()
@@ -788,5 +866,8 @@ class PipeWireMixerTest {
 
         /** Long enough for a blocking write to come back once its sink is closed. */
         const val JOIN_MILLIS = 5_000L
+
+        /** A tenth of a second of 16-bit stereo at 48 kHz. */
+        const val TENTH_BYTES = 19_200
     }
 }
