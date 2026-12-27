@@ -146,6 +146,23 @@ internal class PipeWireSink(
     @Volatile
     private var volumeValue = 1f
 
+    /**
+     * Whether this open has yet to send the stream its volume, read and written
+     * under the loop lock.
+     *
+     * [open] itself is too early, twice over. The library drops a control the
+     * node has not described to it yet, and the description arrives after the
+     * stream has left CONNECTING. The session manager then writes the volume it
+     * remembers for the application over what the node has. It does so before it
+     * links the stream, and a stream runs only once it is linked, so the first
+     * STREAMING is past both. That state is announced before the first period
+     * is asked for, so nothing is heard at another volume.
+     *
+     * Once for an open, because a change that comes from outside after that is
+     * somebody's decision.
+     */
+    private var volumeOwed = false
+
     /** Frames of real audio the callback has handed to the graph. */
     private val framesRendered = AtomicLong(0)
 
@@ -292,6 +309,7 @@ internal class PipeWireSink(
                 // found nothing to disconnect, freed the arena holding the
                 // upcall stubs, and left a live stream calling into it.
                 stream = created
+                volumeOwed = true
             }
         }
 
@@ -304,7 +322,6 @@ internal class PipeWireSink(
             openFormat = format
             // The contract's first rule: open starts the device. A consumer
             // that wants silence stops immediately after.
-            applyVolume()
             start()
         }.onFailure { failure ->
             openFormat = null
@@ -499,18 +516,19 @@ internal class PipeWireSink(
         applyVolume()
     }
 
-    private fun applyVolume() {
-        loop.locked {
-            val current = stream
-            if (current.address() == 0L) return@locked
-            runCatching {
-                Arena.ofConfined().use { call ->
-                    val values = call.allocate(ValueLayout.JAVA_FLOAT)
-                    values.set(ValueLayout.JAVA_FLOAT, 0L, volumeValue)
-                    lib.setControl.invokeExact(current, SpaAbi.PROP_VOLUME, 1, values, 0) as Int
-                }
-            }.onFailure { log.debug("set_control(volume) threw: {}", it.message) }
-        }
+    private fun applyVolume() = loop.locked { sendVolume() }
+
+    /** Hands the volume to the stream. Under the loop lock. */
+    private fun sendVolume() {
+        val current = stream
+        if (current.address() == 0L) return
+        runCatching {
+            Arena.ofConfined().use { call ->
+                val values = call.allocate(ValueLayout.JAVA_FLOAT)
+                values.set(ValueLayout.JAVA_FLOAT, 0L, volumeValue)
+                lib.setControl.invokeExact(current, SpaAbi.PROP_VOLUME, 1, values, 0) as Int
+            }
+        }.onFailure { log.debug("set_control(volume) threw: {}", it.message) }
     }
 
     override fun volume(): Float = volumeValue
@@ -640,7 +658,7 @@ internal class PipeWireSink(
     fun onStateChanged(
         unusedData: MemorySegment,
         unusedOld: Int,
-        unusedState: Int,
+        state: Int,
         unusedError: MemorySegment,
     ) {
         ignoringFailure {
@@ -652,6 +670,10 @@ internal class PipeWireSink(
                 if (current.address() != 0L) {
                     nodeId = lib.handle("pw_stream_get_node_id").invokeExact(current) as Int
                 }
+            }
+            if (state == SpaAbi.STREAM_STATE_STREAMING && volumeOwed) {
+                volumeOwed = false
+                sendVolume()
             }
             loop.signal()
         }

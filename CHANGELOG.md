@@ -3,6 +3,25 @@
 All notable changes to libsound will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Fixed
+- A stream on PipeWire plays at the volume its sink was given before `open`. It
+  played at full, or at the volume the session manager remembered for the
+  application, while `volume()` answered with the one asked for. `open` sent the
+  volume before the node had described its controls, and libpipewire drops a
+  control it does not know yet and leaves a warning in the journal. Where it did
+  arrive, WirePlumber wrote the remembered volume over it. The volume is now
+  sent when the stream first runs, which is after both and before the first
+  period is played. It is sent once for an open, so a volume set from outside
+  later stays, over a pause as well. The capture side had the same fault and
+  the same mending.
+
+  The volume a desktop's mixer keeps for the application is a separate one on
+  this backend and the two multiply, which has not changed. An application whose
+  volume was lost until now can therefore come out quieter than its own number,
+  by what its row in the mixer says.
+
 ## [0.4.1] - 2026-12-23
 
 ### Fixed

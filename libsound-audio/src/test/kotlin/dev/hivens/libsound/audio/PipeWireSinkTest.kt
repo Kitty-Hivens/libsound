@@ -127,6 +127,24 @@ class PipeWireSourceContractTest : AudioSourceContract() {
             mediaRole = MediaRole.MUSIC,
         ),
     )
+
+    @Test
+    fun `a volume set before the open is the one the stream records at, on a reopen as well`() {
+        val name = "$APP_NAME capture volume ${ProcessHandle.current().pid()}"
+        val shape = AudioFormat(48_000, 2)
+        val taken = ByteArray(4_800 * shape.bytesPerFrame)
+        checkNotNull(PipeWireFixture.backend).createSource(SourceConfig(applicationName = name)).use { source ->
+            source.setVolume(0.2f)
+            source.open(shape)
+            repeat(3) { source.read(taken, 0, taken.size) }
+            GraphVolume.shouldBe(name, 0.2f)
+
+            GraphVolume.set(name, 0.6f)
+            source.open(shape)
+            repeat(3) { source.read(taken, 0, taken.size) }
+            GraphVolume.shouldBe(name, 0.2f)
+        }
+    }
 }
 
 /**
@@ -470,5 +488,74 @@ class PipeWireBackendTest {
             sink.setVolume(4f)
             sink.volume() shouldBe 1f
         }
+    }
+
+    @Test
+    fun `a volume set before the open is the one the stream plays at, on a reopen as well`() {
+        val name = "$APP_NAME volume ${ProcessHandle.current().pid()}"
+        val shape = AudioFormat(48_000, 2)
+        val silence = ByteArray(4_800 * shape.bytesPerFrame)
+        checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            sink.setVolume(0.2f)
+            sink.open(shape)
+            repeat(5) { sink.write(silence, 0, silence.size) }
+            GraphVolume.shouldBe(name, 0.2f)
+
+            // What the session manager remembers for the application from here
+            // on, and hands to the next stream that carries its name.
+            GraphVolume.set(name, 0.6f)
+            sink.open(shape)
+            repeat(5) { sink.write(silence, 0, silence.size) }
+            GraphVolume.shouldBe(name, 0.2f)
+        }
+    }
+
+    @Test
+    fun `a volume set from outside stays, over a pause as well`() {
+        val name = "$APP_NAME outside ${ProcessHandle.current().pid()}"
+        val shape = AudioFormat(48_000, 2)
+        val silence = ByteArray(4_800 * shape.bytesPerFrame)
+        checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            sink.setVolume(0.2f)
+            sink.open(shape)
+            repeat(5) { sink.write(silence, 0, silence.size) }
+            GraphVolume.set(name, 0.6f)
+            sink.stop()
+            sink.start()
+            repeat(5) { sink.write(silence, 0, silence.size) }
+            GraphVolume.shouldBe(name, 0.6f)
+        }
+    }
+}
+
+/**
+ * The volume the graph has for a stream, by the application's name.
+ *
+ * Read with the graph's own tools and not off the sink or the source, which
+ * answer with what they were told whatever the stream plays at.
+ */
+private object GraphVolume {
+
+    fun shouldBe(application: String, expected: Float) {
+        val volume = checkNotNull(Regex("\"volume\": ([0-9.]+)").find(nodeOf(application))) { "a node with no volume" }
+            .groupValues[1].toFloat()
+        withClue("$application is at $volume and was asked for $expected") {
+            (abs(volume - expected) < VOLUME_TOLERANCE) shouldBe true
+        }
+    }
+
+    fun set(application: String, volume: Float) {
+        val id = checkNotNull(Regex("\"id\": (\\d+)").find(nodeOf(application))) { "a node with no id" }.groupValues[1]
+        command("pw-cli", "set-param", id, "Props", "{ volume: $volume }")
+        shouldBe(application, volume)
+    }
+
+    private fun nodeOf(application: String): String = command("pw-dump").split(Regex("\n  \\{\n")).single {
+        "\"PipeWire:Interface:Node\"" in it && "\"application.name\": \"$application\"" in it
+    }
+
+    private fun command(vararg words: String): String {
+        val process = ProcessBuilder(*words).redirectErrorStream(true).start()
+        return process.inputStream.bufferedReader().use { it.readText() }.also { process.waitFor() }
     }
 }
