@@ -285,6 +285,47 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a fade still running at a restore, or at the close, does not become what is put back`() {
+        val mixer = checkNotNull(mixer)
+        play()
+        val row = eventually("the stream to be linked to something") {
+            mixer.streams().firstOrNull { it.applicationName == appName && it.device != null }
+        }
+        val stream = GraphNode.ofApplication(appName)
+        stream.setTo(muted = false, 0.8f, 0.8f)
+        eventually("the mixer to hear of the volume") {
+            mixer.streams().firstOrNull { it.id == row.id && abs(it.volume - 0.8f) < TOLERANCE }
+        }
+
+        val fading = AtomicBoolean(true)
+        val fade = Thread(
+            {
+                var step = 0
+                while (fading.get()) {
+                    mixer.setVolume(row.id, if (step++ % 2 == 0) 0.1f else 0.2f)
+                    Thread.sleep(1)
+                }
+            },
+            "libsound-mixer-fade",
+        )
+        fade.isDaemon = true
+        fade.start()
+        try {
+            // Each round is one chance to lose the 0.8, and once it is lost no
+            // later round finds it again.
+            repeat(20) {
+                mixer.restoreAll()
+                Thread.sleep(5)
+            }
+            mixer.close()
+        } finally {
+            fading.set(false)
+            fade.join(JOIN_MILLIS)
+        }
+        stream.shouldBeAt(0.8f, 0.8f)
+    }
+
+    @Test
     fun `a row appearing, changing and going is reported as three kinds of event`() {
         val mixer = checkNotNull(mixer)
         val seen = CopyOnWriteArrayList<StreamEvent>()

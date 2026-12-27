@@ -131,6 +131,19 @@ internal class PipeWireMixer private constructor(
     private val originalDeviceVolumes = ConcurrentHashMap<String, List<Float>>()
     private val originalDeviceMutes = ConcurrentHashMap<String, Boolean>()
 
+    /**
+     * Held over each change together with its record, and over the whole of a
+     * restore.
+     *
+     * A restore that emptied the record in the middle of a change would have
+     * that change file the value it was replacing as the original, and the real
+     * one would be gone. So [restoreAll] waits for the change already under way,
+     * and [close] with it: a moment on a graph that answers, and the two seconds
+     * a change gives one that does not. A change that queued up behind it finds
+     * the mixer closed and writes nothing.
+     */
+    private val changes = ReentrantLock()
+
     private val handlers = CopyOnWriteArrayList<(StreamEvent) -> Unit>()
 
     /**
@@ -198,24 +211,24 @@ internal class PipeWireMixer private constructor(
      * this cannot do is tell that case apart from a stream that has gone, which
      * is the same false either way.
      */
-    override fun setVolume(id: StreamId, volume: Float): Boolean {
-        val serial = serialOf(id) ?: return false
-        val before = registry.streamSettings(serial)?.channelVolumes ?: return false
-        if (!registry.setStreamProps(serial, volume.coerceIn(0f, 1f), null)) return false
+    override fun setVolume(id: StreamId, volume: Float): Boolean = changes.withLock {
+        val serial = serialOf(id) ?: return@withLock false
+        val before = registry.streamSettings(serial)?.channelVolumes ?: return@withLock false
+        if (!registry.setStreamProps(serial, volume.coerceIn(0f, 1f), null)) return@withLock false
         // After the write and only on success: a record of a change that did
         // not happen is a restore that moves something this process never
         // touched.
         originalStreamVolumes.putIfAbsent(serial, before)
-        return true
+        true
     }
 
     /** As [setVolume], refused for the same reasons and recorded the same way. */
-    override fun setMuted(id: StreamId, muted: Boolean): Boolean {
-        val serial = serialOf(id) ?: return false
-        val before = registry.streamSettings(serial)?.muted ?: return false
-        if (!registry.setStreamProps(serial, null, muted)) return false
+    override fun setMuted(id: StreamId, muted: Boolean): Boolean = changes.withLock {
+        val serial = serialOf(id) ?: return@withLock false
+        val before = registry.streamSettings(serial)?.muted ?: return@withLock false
+        if (!registry.setStreamProps(serial, null, muted)) return@withLock false
         originalStreamMutes.putIfAbsent(serial, before)
-        return true
+        true
     }
 
     override fun moveTo(id: StreamId, device: DeviceId): Boolean {
@@ -227,19 +240,21 @@ internal class PipeWireMixer private constructor(
     }
 
     /** As [setVolume], on the speaker everything plays through rather than one row. */
-    override fun setDeviceVolume(device: DeviceId, volume: Float): Boolean {
-        val before = registry.deviceSettings(device.value)?.channelVolumes ?: return false
-        if (!registry.setDeviceProps(device.value, volume.coerceIn(0f, 1f), null)) return false
+    override fun setDeviceVolume(device: DeviceId, volume: Float): Boolean = changes.withLock {
+        if (closed.get()) return@withLock false
+        val before = registry.deviceSettings(device.value)?.channelVolumes ?: return@withLock false
+        if (!registry.setDeviceProps(device.value, volume.coerceIn(0f, 1f), null)) return@withLock false
         originalDeviceVolumes.putIfAbsent(device.value, before)
-        return true
+        true
     }
 
     /** As [setDeviceVolume], and answering for the same reasons. */
-    override fun setDeviceMuted(device: DeviceId, muted: Boolean): Boolean {
-        val before = registry.deviceSettings(device.value)?.muted ?: return false
-        if (!registry.setDeviceProps(device.value, null, muted)) return false
+    override fun setDeviceMuted(device: DeviceId, muted: Boolean): Boolean = changes.withLock {
+        if (closed.get()) return@withLock false
+        val before = registry.deviceSettings(device.value)?.muted ?: return@withLock false
+        if (!registry.setDeviceProps(device.value, null, muted)) return@withLock false
         originalDeviceMutes.putIfAbsent(device.value, before)
-        return true
+        true
     }
 
     /**
@@ -411,7 +426,7 @@ internal class PipeWireMixer private constructor(
      * Each entry is taken out of the record before it is applied, so a restore
      * that fails is not a restore to try again for the life of the process.
      */
-    override fun restoreAll() {
+    override fun restoreAll(): Unit = changes.withLock {
         val streamVolumes = drain(originalStreamVolumes)
         val streamMutes = drain(originalStreamMutes)
         val deviceVolumes = drain(originalDeviceVolumes)
@@ -422,7 +437,7 @@ internal class PipeWireMixer private constructor(
         val made = registry.createdSinkNames()
         made.forEach { ignoringFailure { registry.removeNullSink(it) } }
         val total = made.size + streamVolumes.size + streamMutes.size + deviceVolumes.size + deviceMutes.size
-        if (total == 0) return
+        if (total == 0) return@withLock
         log.info("restoring {} setting(s) this process changed", total)
         streamVolumes.forEach { (serial, volumes) ->
             ignoringFailure { registry.restoreStreamVolumes(serial, volumes) }
