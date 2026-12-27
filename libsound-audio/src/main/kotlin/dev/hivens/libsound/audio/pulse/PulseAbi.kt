@@ -54,6 +54,7 @@ internal object PulseAbi {
     const val SINK_INFO_NAME = 0L
     const val SINK_INFO_INDEX = 8L
     const val SINK_INFO_DESCRIPTION = 16L
+    const val SINK_INFO_OWNER_MODULE = 168L
     const val SINK_INFO_VOLUME = 172L
     const val SINK_INFO_MUTE = 304L
     const val SINK_INFO_STATE = 364L

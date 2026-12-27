@@ -22,36 +22,33 @@ internal class PulseRow private constructor(
 ) {
 
     fun shouldBeAt(expected: Float) {
-        val row = row()
-        val level = checkNotNull(Regex("Volume: [^:]+: (\\d+)").find(row)) { "a row with no volume" }.groupValues[1]
-        val volume = (level.toDouble() / FULL).pow(3).toFloat()
-        withClue("the mixer has $application at $volume and not at $expected") {
-            (abs(volume - expected) < TOLERANCE) shouldBe true
-        }
+        shouldSettle("$expected", { "${volumeIn(row())}" }) { abs(volumeIn(row()) - expected) < TOLERANCE }
     }
 
     /** What a person does with the slider. */
     fun moveTo(volume: Float) {
-        val index = checkNotNull(Regex("^(\\d+)").find(row())) { "a row with no index" }.groupValues[1]
-        pactl(setter, index, (volume.toDouble().pow(1.0 / 3) * FULL).toInt().toString())
+        pactl(setter, index(), (volume.toDouble().pow(1.0 / 3) * FULL).toInt().toString())
         shouldBeAt(volume)
     }
 
     /** The slider of every channel on its own, in the server's own numbers. */
     fun moveChannelsTo(vararg levels: Int) {
-        val index = checkNotNull(Regex("^(\\d+)").find(row())) { "a row with no index" }.groupValues[1]
-        pactl(setter, index, *levels.map { "$it" }.toTypedArray())
+        pactl(setter, index(), *levels.map { "$it" }.toTypedArray())
         channelsShouldSettleAt(*levels)
     }
 
-    /** Waited for, because another connection hears of a change a moment after the one that made it. */
     fun channelsShouldSettleAt(vararg levels: Int) {
-        val deadline = System.nanoTime() + SETTLE_TIMEOUT_NANOS
-        while (!isAt(row(), *levels) && System.nanoTime() < deadline) Thread.sleep(50)
-        withClue("the mixer has $application at ${levelsIn(row())} and not at ${levels.toList()}") {
-            isAt(row(), *levels) shouldBe true
-        }
+        shouldSettle("${levels.toList()}", { "${levelsIn(row())}" }) { isAt(row(), *levels) }
     }
+
+    /** Waited for, because another connection hears of a change a moment after the one that made it. */
+    private fun shouldSettle(expected: String, seen: () -> String, holds: () -> Boolean) {
+        val deadline = System.nanoTime() + SETTLE_TIMEOUT_NANOS
+        while (!holds() && System.nanoTime() < deadline) Thread.sleep(50)
+        withClue("the mixer has $application at ${seen()} and not at $expected") { holds() shouldBe true }
+    }
+
+    private fun index(): String = checkNotNull(Regex("^(\\d+)").find(row())) { "a row with no index" }.groupValues[1]
 
     private fun row(): String = pactl("list", list).split("$title #").single {
         "application.name = \"$application\"" in it
@@ -83,6 +80,12 @@ internal class PulseRow private constructor(
         fun levelsIn(entry: String): List<Int> {
             val line = entry.lines().firstOrNull { it.trim().startsWith("Volume:") }.orEmpty()
             return Regex(": +(\\d+) /").findAll(line).map { it.groupValues[1].toInt() }.toList()
+        }
+
+        /** The first channel of one entry, on the library's scale. */
+        private fun volumeIn(entry: String): Float {
+            val level = checkNotNull(levelsIn(entry).firstOrNull()) { "a row with no volume" }
+            return (level.toDouble() / FULL).pow(3).toFloat()
         }
 
         /** Two units of leeway, for a server that keeps volumes as floats and rounds them back. */

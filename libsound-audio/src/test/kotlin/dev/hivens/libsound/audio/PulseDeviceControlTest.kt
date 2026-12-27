@@ -5,6 +5,7 @@ import dev.hivens.libsound.CardId
 import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.pulse.PulseBackend
+import io.kotest.assertions.withClue
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assumptions
@@ -12,6 +13,8 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.math.abs
 
 /**
@@ -108,6 +111,9 @@ class PulseDeviceControlTest {
 
         /** Long enough for the session manager to have had its say about a device that just appeared. */
         const val ADOPTION_MILLIS = 1_000L
+
+        /** Long enough for a thread to have asked and be waiting. */
+        const val TURN_MILLIS = 200L
     }
 
     @Test
@@ -304,6 +310,70 @@ class PulseDeviceControlTest {
         // A device in a user's settings that nothing owns and nothing will
         // remove is the failure this obligation exists to prevent.
         eventually("the device gone") { devices().none { it.id == id } }
+    }
+
+    @Test
+    fun `a name whose device somebody took away can be used again`() {
+        val mixer = checkNotNull(mixer)
+        val id = checkNotNull(mixer.createVirtualSink(name))
+        takeAway(name)
+
+        mixer.createVirtualSink(name) shouldBe id
+        namesOnServer() shouldBe listOf(name)
+    }
+
+    @Test
+    fun `a module that got the number of one of ours stays`() {
+        // pipewire-pulse gives the number of a module that is gone to the next
+        // one anybody loads. Under a name of its own and then under ours, which
+        // is what a second program using the same name leaves here.
+        val ways = mapOf<String, (VolumeMixer, DeviceId) -> Unit>(
+            "removeVirtualSink" to { mixer, id -> mixer.removeVirtualSink(id) shouldBe false },
+            "restoreAll" to { mixer, _ -> mixer.restoreAll() },
+            "close" to { mixer, _ -> mixer.close() },
+        )
+        for (theirs in listOf("${name}_theirs", name)) for ((what, way) in ways) withClue("$what, $theirs") {
+            checkNotNull(VolumeMixers.open("libsound device test reused")).use { late ->
+                val id = checkNotNull(late.createVirtualSink(name))
+                takeAway(name)
+                val module = PulseRow.pactl("load-module", "module-null-sink", "sink_name=$theirs").trim()
+                eventually("their device") { namesOnServer() == listOf(theirs) }
+                try {
+                    way(late, id)
+                    // Nothing says that a device is not about to go.
+                    Thread.sleep(ADOPTION_MILLIS)
+                    namesOnServer() shouldBe listOf(theirs)
+                } finally {
+                    PulseRow.pactl("unload-module", module)
+                    eventually("their device gone") { namesOnServer().isEmpty() }
+                }
+            }
+        }
+    }
+
+    /** Unload the module of a device from outside, as `pactl` or a desktop would. */
+    private fun takeAway(device: String) {
+        val module = PulseRow.pactl("list", "modules", "short").lines().single { "sink_name=$device " in it }
+        PulseRow.pactl("unload-module", module.substringBefore('\t'))
+        eventually("$device gone") { device !in namesOnServer() }
+    }
+
+    @Test
+    fun `a device asked for as the mixer closes is not made`() {
+        val mixer = checkNotNull(mixer)
+        // pipewire-pulse looks two seconds for a device that is not there, and
+        // what is asked after it waits its turn that long.
+        val held = thread { mixer.combineSinks("${name}_held", listOf(DeviceId("${name}_absent"))) }
+        Thread.sleep(TURN_MILLIS)
+        val late = AtomicReference<DeviceId?>()
+        val asking = thread { late.set(mixer.createVirtualSink("${name}_late")) }
+        Thread.sleep(TURN_MILLIS)
+        mixer.close()
+        held.join()
+        asking.join()
+
+        late.get() shouldBe null
+        eventually("no device of this test") { namesOnServer().isEmpty() }
     }
 
     @Test

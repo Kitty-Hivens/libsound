@@ -213,6 +213,20 @@ class PulseMixerTest {
     }
 
     @Test
+    fun `a stream somebody has at zero goes back to zero`() {
+        // Which looks like one whose volume the server does not know yet, and
+        // left out for that it would stay as loud as the mixer made it.
+        val row = PulseRow.playing(appName)
+        row.moveChannelsTo(0, 0)
+
+        mixer!!.setVolume(checkNotNull(ours()).id, 0.5f) shouldBe true
+        row.channelsShouldSettleAt(52016, 52016)
+
+        mixer!!.restoreAll()
+        row.channelsShouldSettleAt(0, 0)
+    }
+
+    @Test
     fun `a stream that has ended is not asked about at every restore`() {
         // What a server refuses is kept for the next restore, and a stream that
         // has ended will be refused for ever: its number is not given out again.
