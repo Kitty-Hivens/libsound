@@ -177,8 +177,34 @@ internal class PipeWireSource(
         overruns.set(0)
         endedBecause = null
 
+        runCatching {
+            connect(format)
+            awaitReady()
+            loop.locked {
+                requireStillOpening()
+                openFormat = format
+            }
+            // The contract's first rule: open starts the device. A consumer
+            // that wants the microphone open and idle stops immediately after.
+            start()
+        }.onFailure { failure ->
+            openFormat = null
+            disconnectStream()
+            ring?.close()
+            throw failure as? AudioException ?: AudioException("open failed: ${failure.message}", failure)
+        }
+        log.info("capture open: {} ring={} frames", format, depthFrames)
+    }
+
+    /** Ends an open that has nothing left to wait for. Under the loop lock, for the reason [PipeWireSink] gives. */
+    private fun requireStillOpening() {
+        if (closed.get()) throw AudioException("source is closed")
+        endedBecause?.let { throw AudioException("the server ended the stream: $it") }
+    }
+
+    /** Makes the stream, hands it to the graph and publishes it. */
+    private fun connect(format: AudioFormat) {
         Arena.ofConfined().use { setup ->
-            val props = properties(setup, format)
             val params = setup.allocate(ValueLayout.ADDRESS, 1)
             val pod = SpaPod.audioFormat(format, SpaAbi.PARAM_ENUM_FORMAT)
             val podSegment = setup.allocate(pod.size.toLong(), SpaAbi.POD_ALIGN.toLong())
@@ -186,10 +212,16 @@ internal class PipeWireSource(
             params.setAtIndex(ValueLayout.ADDRESS, 0, podSegment)
 
             loop.locked {
-                val created = lib.handle("pw_stream_new_simple").invokeExact(
-                    loop.loop, setup.allocateFrom(config.applicationName), props,
-                    events, MemorySegment.NULL,
-                ) as MemorySegment
+                // A close that ran since the first line of the open found no
+                // stream to end. This one would record with nobody to end it.
+                requireStillOpening()
+                val name = setup.allocateFrom(config.applicationName)
+                val callbacks = events
+                // Made last, because only pw_stream_new_simple takes them off
+                // our hands.
+                val props = properties(setup, format)
+                val created = lib.handle("pw_stream_new_simple")
+                    .invokeExact(loop.loop, name, props, callbacks, MemorySegment.NULL) as MemorySegment
                 if (created.address() == 0L) throw AudioException("pw_stream_new_simple failed")
 
                 val flags = SpaAbi.STREAM_FLAG_AUTOCONNECT or
@@ -218,20 +250,6 @@ internal class PipeWireSource(
                 complaint = null
             }
         }
-
-        runCatching {
-            awaitReady()
-            openFormat = format
-            // The contract's first rule: open starts the device. A consumer
-            // that wants the microphone open and idle stops immediately after.
-            start()
-        }.onFailure { failure ->
-            openFormat = null
-            disconnectStream()
-            ring?.close()
-            throw failure as? AudioException ?: AudioException("open failed: ${failure.message}", failure)
-        }
-        log.info("capture open: {} ring={} frames", format, depthFrames)
     }
 
     override fun read(dst: ByteArray, offset: Int, length: Int) {
@@ -612,6 +630,8 @@ internal class PipeWireSource(
         val deadline = System.nanoTime() + READY_TIMEOUT_NANOS
         val timedOut = loop.locked {
             while (System.nanoTime() < deadline) {
+                // Before the state, for the reason the sink gives.
+                requireStillOpening()
                 // Re-read under the lock each time round: the wait below
                 // releases it, and a close in that window destroys the stream.
                 val current = stream
