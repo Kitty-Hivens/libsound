@@ -80,6 +80,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   been closed brought it back and answered true. It answers false now.
 - Setting `Fullscreen` on a player with no handler registered is refused. It was
   answered with success and went nowhere.
+- The Windows mixer lets go of a session whose last stream has closed, and
+  reports it as gone. An application that quit stayed in the list as though it
+  were paused, for as long as the mixer was open.
 
 ### Changed
 - The documentation of `LatencyProfile` says what a short profile costs the rest

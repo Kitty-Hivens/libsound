@@ -84,6 +84,14 @@ internal class WasapiMixer private constructor(
      */
     private val watched = ConcurrentHashMap<String, Watch>()
 
+    /**
+     * Watched sessions a listener has been told are gone.
+     *
+     * Kept apart from the watch, because an expired session is not a finished
+     * one: a stream that joins it brings it back under the same identifier.
+     */
+    private val reportedGone: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     private val nextToken = AtomicLong(1)
 
     private val dispatch = Executors.newSingleThreadExecutor { runnable ->
@@ -335,6 +343,12 @@ internal class WasapiMixer private constructor(
                 ).invokeExact(control2, out) as Int
             }?.ifBlank { null } ?: return null
 
+            val state = stateOf(control)
+            if (state == WasapiAbi.SESSION_STATE_EXPIRED) {
+                expired(id, letGo = true)
+                return null
+            }
+
             val processId = call.allocate(I32).let { out ->
                 val hr = com.method(
                     control2, WasapiAbi.SESSION_CONTROL2_GET_PROCESS_ID,
@@ -358,12 +372,6 @@ internal class WasapiMixer private constructor(
                     control, WasapiAbi.SESSION_CONTROL_GET_ICON_PATH,
                     SHAPE_OUT,
                 ).invokeExact(control, out) as Int
-            }
-            val state = call.allocate(I32).let { out ->
-                val hr = com.method(
-                    control, WasapiAbi.SESSION_CONTROL_GET_STATE, SHAPE_OUT,
-                ).invokeExact(control, out) as Int
-                if (hr == WasapiAbi.S_OK) out.get(I32, 0) else WasapiAbi.SESSION_STATE_ACTIVE
             }
 
             var volume = 1f
@@ -395,6 +403,7 @@ internal class WasapiMixer private constructor(
             // belongs to the watch, and releasing it again in the caller's
             // failure path would be a double release COM does not survive.
             watch(id, control)
+            if (reportedGone.remove(id)) fire { StreamEvent.Appeared(stream) }
             return stream
         } finally {
             com.release(control2)
@@ -535,12 +544,38 @@ internal class WasapiMixer private constructor(
      */
     private fun unwatch(id: String) = roundTrip.withLock {
         val watch = watched.remove(id) ?: return@withLock
+        reportedGone.remove(id)
         tokens.remove(watch.token)
         ignoringFailure {
             com.method(watch.control, WasapiAbi.SESSION_CONTROL_UNREGISTER_NOTIFICATION, SHAPE_OUT)
                 .invokeExact(watch.control, watch.events) as Int
         }
         com.release(watch.control)
+    }
+
+    /**
+     * Report a session whose last stream has closed as gone, once.
+     *
+     * Asked of the session again and not taken from whoever noticed: the notice
+     * waits its turn, and a stream may have joined in the meantime. The service
+     * goes on listing an expired session for as long as anybody holds a
+     * reference to it, so a walk that finds one reported already lets go of it,
+     * unless a value of its own is still to be put back.
+     */
+    private fun expired(id: String, letGo: Boolean) = roundTrip.withLock {
+        val watch = watched[id] ?: return@withLock
+        if (stateOf(watch.control) != WasapiAbi.SESSION_STATE_EXPIRED) return@withLock
+        if (reportedGone.add(id)) {
+            fire { StreamEvent.Gone(StreamId(id)) }
+        } else if (letGo && !originalVolumes.containsKey(id) && !originalMutes.containsKey(id)) {
+            unwatch(id)
+        }
+    }
+
+    private fun stateOf(control: MemorySegment): Int = Arena.ofConfined().use { call ->
+        val out = call.allocate(I32)
+        val hr = com.method(control, WasapiAbi.SESSION_CONTROL_GET_STATE, SHAPE_OUT).invokeExact(control, out) as Int
+        if (hr == WasapiAbi.S_OK) out.get(I32, 0) else WasapiAbi.SESSION_STATE_ACTIVE
     }
 
     private fun unregisterAll() {
@@ -621,7 +656,22 @@ internal class WasapiMixer private constructor(
         unusedContext: MemorySegment,
     ): Int = changed(self)
 
-    fun onStateChanged(self: MemorySegment, unusedState: Int): Int = changed(self)
+    /**
+     * A session that expired has no stream left in it, which is how the service
+     * says that an application closed its channel or quit. Everything else is a
+     * pause or a resume.
+     */
+    fun onStateChanged(self: MemorySegment, state: Int): Int {
+        if (state != WasapiAbi.SESSION_STATE_EXPIRED) return changed(self)
+        val id = idOf(self) ?: return WasapiAbi.S_OK
+        runCatching {
+            dispatch.execute {
+                com.ensureComOnThisThread()
+                expired(id, letGo = false)
+            }
+        }.onFailure { log.debug("session {} expired after the dispatcher was shut down", id) }
+        return WasapiAbi.S_OK
+    }
 
     fun onSessionDisconnected(self: MemorySegment, unusedReason: Int): Int {
         val id = idOf(self) ?: return WasapiAbi.S_OK
@@ -662,7 +712,11 @@ internal class WasapiMixer private constructor(
 
     private fun changed(self: MemorySegment): Int {
         val id = idOf(self) ?: return WasapiAbi.S_OK
-        fire { streams().firstOrNull { it.id.value == id }?.let(StreamEvent::Changed) }
+        fire {
+            // A session that was gone is announced by the walk that finds it back.
+            val back = id in reportedGone
+            streams().firstOrNull { it.id.value == id }?.takeUnless { back }?.let(StreamEvent::Changed)
+        }
         return WasapiAbi.S_OK
     }
 
