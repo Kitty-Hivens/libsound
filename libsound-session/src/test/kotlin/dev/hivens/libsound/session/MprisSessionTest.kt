@@ -544,6 +544,30 @@ class MprisSessionTest {
     }
 
     @Test
+    fun `a set the player answers with the value it had is put right on the desktop`() {
+        val held = SessionState(playback = PlaybackState.PLAYING, volume = 0.5, fullscreen = false)
+        Signals(session!!, busName).use { signals ->
+            session!!.publish(held)
+            signals.next("'Volume': <0.5>")
+
+            // The desktop draws full volume and a full screen from here on. The
+            // player goes no louder and stays in its window.
+            set(Mpris.PLAYER_INTERFACE, Mpris.PROP_VOLUME, "<1.0>")
+            set(Mpris.ROOT_INTERFACE, Mpris.PROP_FULLSCREEN, "<true>")
+            await {
+                received.any { it is SessionCommand.SetVolume } && received.any { it is SessionCommand.SetFullscreen }
+            }
+            session!!.publish(held)
+            signals.next("'Volume': <0.5>")
+            signals.next("'Fullscreen': <false>")
+
+            // Owed once. After that a publish is back to what moved.
+            session!!.publish(held.copy(playback = PlaybackState.PAUSED))
+            ("Volume" in signals.next("'PlaybackStatus': <'Paused'>")) shouldBe false
+        }
+    }
+
+    @Test
     fun `opening a uri is refused rather than answered politely`() {
         // Advertised because the spec puts it on the interface. An empty reply
         // tells a desktop the track it asked for is starting, and it never does.

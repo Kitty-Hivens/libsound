@@ -127,6 +127,15 @@ internal class MprisSession private constructor(
      */
     private var announcedListening = false
 
+    /**
+     * Properties the desktop set since the last publish, guarded by [publishing].
+     *
+     * A desktop draws the value it asked for, and some go on drawing it until a
+     * signal says otherwise. A player that keeps the value it had differs from
+     * nothing it said before, so the next publish states these either way.
+     */
+    private val asked = mutableSetOf<String>()
+
     override val capabilities: Capabilities = Capabilities.of(
         Capability.SESSION_PUBLISH,
         Capability.SESSION_LOOP_SHUFFLE,
@@ -159,14 +168,15 @@ internal class MprisSession private constructor(
         // The same bookkeeping on the ordinary path. A signal that was never
         // built must not be recorded as said, or the next publish diffs against
         // a state no reader saw and the change is lost for good.
-        val player = announce(Mpris.PLAYER_INTERFACE, Mpris.PLAYER_CHANGING_PROPERTIES, previous, state)
-        val root = announce(Mpris.ROOT_INTERFACE, Mpris.ROOT_CHANGING_PROPERTIES, previous, state)
+        val player = announce(Mpris.PLAYER_INTERFACE, Mpris.PLAYER_CHANGING_PROPERTIES, previous, state, asked)
+        val root = announce(Mpris.ROOT_INTERFACE, Mpris.ROOT_CHANGING_PROPERTIES, previous, state, asked)
         if (player and root) recordAnnounced(state)
     }
 
     private fun recordAnnounced(state: SessionState) {
         published = state
         announcedListening = handlers.isNotEmpty()
+        asked.clear()
     }
 
     override fun seeked(positionMicros: Long): Unit = publishing.withLock {
@@ -477,8 +487,7 @@ internal class MprisSession private constructor(
                         replyError(message, ERROR_INVALID_ARGS, "Volume is a double")
                         return
                     }
-                    replyEmpty(message)
-                    fire(SessionCommand.SetVolume(volume.coerceIn(0.0, 1.0)))
+                    accept(message, property, SessionCommand.SetVolume(volume.coerceIn(0.0, 1.0)))
                 }
                 Mpris.PROP_LOOP_STATUS -> {
                     val mode = Mpris.modeOf(symbols.readString(call, value))
@@ -486,8 +495,7 @@ internal class MprisSession private constructor(
                         replyError(message, ERROR_INVALID_ARGS, "LoopStatus is None, Track or Playlist")
                         return
                     }
-                    replyEmpty(message)
-                    fire(SessionCommand.SetLoop(mode))
+                    accept(message, property, SessionCommand.SetLoop(mode))
                 }
                 Mpris.PROP_SHUFFLE -> {
                     val shuffle = symbols.readBoolean(call, value)
@@ -495,8 +503,7 @@ internal class MprisSession private constructor(
                         replyError(message, ERROR_INVALID_ARGS, "Shuffle is a boolean")
                         return
                     }
-                    replyEmpty(message)
-                    fire(SessionCommand.SetShuffle(shuffle))
+                    accept(message, property, SessionCommand.SetShuffle(shuffle))
                 }
                 Mpris.PROP_FULLSCREEN -> {
                     // The property is readable wherever there is a screen state
@@ -512,8 +519,7 @@ internal class MprisSession private constructor(
                         replyError(message, ERROR_INVALID_ARGS, "Fullscreen is a boolean")
                         return
                     }
-                    replyEmpty(message)
-                    fire(SessionCommand.SetFullscreen(fullscreen))
+                    accept(message, property, SessionCommand.SetFullscreen(fullscreen))
                 }
                 // Rate is writable per the spec and refused here, because the
                 // library reports playback rate and does not set it -- saying so
@@ -528,6 +534,14 @@ internal class MprisSession private constructor(
                 else -> replyError(message, ERROR_NOT_SUPPORTED, "$property cannot be set here")
             }
         }
+    }
+
+    /** Answer a `Set` the player is about to be asked for, and remember that its outcome is owed. */
+    private fun accept(message: MemorySegment, property: String, command: SessionCommand) {
+        // Before the command, so that the publish it leads to finds it here.
+        publishing.withLock { asked += property }
+        replyEmpty(message)
+        fire(command)
     }
 
     /** Writes the variant for one property, or returns false when there is no such property. */
@@ -728,15 +742,16 @@ internal class MprisSession private constructor(
      *
      * A signal names the interface its properties belong to, so the root's
      * Fullscreen and the player's PlaybackStatus cannot travel together however
-     * closely they changed.
+     * closely they changed. Anything in [owed] goes out whether it moved or not.
      */
     private fun announce(
         iface: String,
         properties: List<String>,
         previous: SessionState,
         current: SessionState,
+        owed: Set<String> = emptySet(),
     ): Boolean {
-        val changed = properties.filter { has(it, current) && differs(it, previous, current) }
+        val changed = properties.filter { has(it, current) && (it in owed || differs(it, previous, current)) }
         // A property the player has stopped carrying cannot be given a new
         // value, so it goes in the invalidated array instead. That is what the
         // array is for: the reader is told to look again, and finds it is no
