@@ -366,13 +366,15 @@ private fun aSliderPerGroup(backend: AudioBackend, mixer: VolumeMixer) {
         second.close()
         val next = open(music)
         check("a group comes back at its volume and as muted as it was", next.isAt(0.5f) && next.isMuted() && rowsAreMuted(music, true))
-        // The mixer on Linux remembers both for the next run of this check.
-        next.setMuted(false)
-        next.setVolume(1f)
-        Thread.sleep(300)
     } catch (e: Throwable) {
         check("the sinks of a group open (${e.message})", false)
     } finally {
+        // The mixer on Linux remembers both for the next run of this check.
+        opened.filter { it.isOpen }.forEach {
+            it.setMuted(false)
+            it.setVolume(1f)
+        }
+        Thread.sleep(300)
         opened.asReversed().forEach { runCatching { it.close() } }
     }
 }

@@ -66,9 +66,14 @@ class PulseMixerTest {
     @AfterEach
     fun close() {
         mixer?.let { runCatching { it.close() } }
-        sink?.let { runCatching { it.close() } }
-        backend?.let { runCatching { it.close() } }
-        mixer = null; sink = null; backend = null
+        try {
+            // After the mixer, which puts back what it changed and nothing else.
+            if (sink != null) PulseRow.leaveAtFull(appName)
+        } finally {
+            sink?.let { runCatching { it.close() } }
+            backend?.let { runCatching { it.close() } }
+            mixer = null; sink = null; backend = null
+        }
     }
 
     private fun ours() = mixer!!.streams().firstOrNull { it.applicationName == appName }
@@ -134,7 +139,11 @@ class PulseMixerTest {
             val after = checkNotNull(mixer!!.streams().firstOrNull { it.applicationName == monoName })
             (abs(after.volume - 0.4f) < 0.05f) shouldBe true
         } finally {
-            runCatching { mono.close() }
+            try {
+                PulseRow.leaveAtFull(monoName)
+            } finally {
+                runCatching { mono.close() }
+            }
         }
     }
 
@@ -218,17 +227,11 @@ class PulseMixerTest {
         // left out for that it would stay as loud as the mixer made it.
         val row = PulseRow.playing(appName)
         row.moveChannelsTo(0, 0)
-        try {
-            mixer!!.setVolume(checkNotNull(ours()).id, 0.5f) shouldBe true
-            row.channelsShouldSettleAt(52016, 52016)
+        mixer!!.setVolume(checkNotNull(ours()).id, 0.5f) shouldBe true
+        row.channelsShouldSettleAt(52016, 52016)
 
-            mixer!!.restoreAll()
-            row.channelsShouldSettleAt(0, 0)
-        } finally {
-            // PulseAudio, and WirePlumber up to 0.5.14, remember it for every
-            // stream that plays music, and the next one would start silent.
-            row.moveChannelsTo(65536, 65536)
-        }
+        mixer!!.restoreAll()
+        row.channelsShouldSettleAt(0, 0)
     }
 
     @Test
@@ -239,6 +242,8 @@ class PulseMixerTest {
         try {
             val id = checkNotNull(counted.streams().firstOrNull { it.applicationName == appName }).id
             counted.setVolume(id, 0.4f) shouldBe true
+            // By somebody else, so that the mixer still owes the stream a restore.
+            PulseRow.leaveAtFull(appName)
             checkNotNull(sink).close()
             val deadline = System.nanoTime() + 5_000_000_000L
             while (counted.streams().any { it.id == id } && System.nanoTime() < deadline) Thread.sleep(20)
@@ -435,10 +440,14 @@ class PulseMixerTest {
             // store and select again later.
             (row.device != null) shouldBe true
 
-            mixer!!.setVolume(row.id, 0.4f) shouldBe true
-            Thread.sleep(200)
-            val after = checkNotNull(mixer!!.streams().firstOrNull { it.applicationName == captureName })
-            (abs(after.volume - 0.4f) < 0.05f) shouldBe true
+            try {
+                mixer!!.setVolume(row.id, 0.4f) shouldBe true
+                Thread.sleep(200)
+                val after = checkNotNull(mixer!!.streams().firstOrNull { it.applicationName == captureName })
+                (abs(after.volume - 0.4f) < 0.05f) shouldBe true
+            } finally {
+                PulseRow.leaveAtFull(captureName)
+            }
         }
     }
 

@@ -394,14 +394,18 @@ class PulseBackendTest {
         val row = PulseRow.playing(name)
         checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
             val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
-            sink.open(format)
-            sink.write(tenth, 0, tenth.size)
-            row.moveTo(0.3f)
-            sink.write(tenth, 0, tenth.size)
+            try {
+                sink.open(format)
+                sink.write(tenth, 0, tenth.size)
+                row.moveTo(0.3f)
+                sink.write(tenth, 0, tenth.size)
 
-            sink.open(format)
-            sink.write(tenth, 0, tenth.size)
-            row.shouldBeAt(0.3f)
+                sink.open(format)
+                sink.write(tenth, 0, tenth.size)
+                row.shouldBeAt(0.3f)
+            } finally {
+                PulseRow.leaveAtFull(name)
+            }
         }
     }
 
@@ -411,9 +415,13 @@ class PulseBackendTest {
         checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
             val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
             sink.setVolume(0.2f)
-            sink.open(format)
-            sink.write(tenth, 0, tenth.size)
-            PulseRow.playing(name).shouldBeAt(0.2f)
+            try {
+                sink.open(format)
+                sink.write(tenth, 0, tenth.size)
+                PulseRow.playing(name).shouldBeAt(0.2f)
+            } finally {
+                PulseRow.leaveAtFull(name)
+            }
         }
     }
 

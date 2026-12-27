@@ -17,5 +17,15 @@ internal object DesktopTools {
         return printed.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
     }
 
+    /**
+     * Gives the session manager the time to take note of a volume or a mute.
+     *
+     * It hears that something has changed and asks the stream what it is, and
+     * for one that was closed in between it keeps what it had.
+     */
+    fun awaitNoted() = Thread.sleep(NOTED_MILLIS)
+
     private const val TIMEOUT_SECONDS = 10L
+
+    private const val NOTED_MILLIS = 150L
 }

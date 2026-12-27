@@ -50,6 +50,27 @@ internal class GraphNode private constructor(private val key: String, private va
         fun ofApplication(name: String): GraphNode = GraphNode("application.name", name)
 
         fun ofDevice(name: String): GraphNode = GraphNode("node.name", name)
+
+        /**
+         * Puts every stream that says [mark] anywhere about itself at full and
+         * unmuted, for a test to do before it closes one it has moved.
+         *
+         * WirePlumber up to 0.5.14 remembers what a stream was at for every
+         * application of the same role, and so for the tests that follow.
+         */
+        fun leaveAtFull(mark: String) {
+            val streams = run("pw-dump").split(Regex("\n  \\{\n")).filter {
+                "\"PipeWire:Interface:Node\"" in it && "\"media.class\": \"Stream/" in it && mark in it
+            }
+            streams.forEach { stream ->
+                val id = checkNotNull(Regex("\"id\": (\\d+)").find(stream)) { "a node with no id" }.groupValues[1]
+                val channels = Regex("\"channelVolumes\": \\[([^\\]]*)]").find(stream)
+                    ?.groupValues?.get(1)?.split(',')?.count { it.isNotBlank() } ?: 0
+                val sliders = if (channels == 0) "" else ", channelVolumes: [ ${List(channels) { "1.0" }.joinToString()} ]"
+                run("pw-cli", "set-param", id, "Props", "{ mute: false, volume: 1.0$sliders }")
+            }
+            if (streams.isNotEmpty()) DesktopTools.awaitNoted()
+        }
     }
 }
 

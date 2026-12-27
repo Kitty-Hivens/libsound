@@ -43,8 +43,15 @@ class PipeWireVolumeGroupTest {
         AudioTestGate.require("pipewire", answers, "no PipeWire graph reachable")
     }
 
+    /** Every stream here has [application] in its name, and is put back while it is there to be. */
     @AfterEach
-    fun close() = opened.asReversed().forEach { runCatching { it.close() } }
+    fun close() {
+        try {
+            if (opened.isNotEmpty()) GraphNode.leaveAtFull(application)
+        } finally {
+            opened.asReversed().forEach { runCatching { it.close() } }
+        }
+    }
 
     /** A backend of its own, which is what the next start of the application is. */
     private fun backend(): AudioBackend = checkNotNull(PipeWireBackend.connectOrNull(APP_NAME)).also(opened::add)
@@ -294,8 +301,8 @@ class PipeWireVolumeGroupTest {
         alone.setVolume(0.3f)
         alone.play()
         Slider.shouldBe("Alone $application", 1f, 1f, beside = 0.3f)
-        alone.close()
-        // What it left behind is filed where the group looks.
+        // On record from here, under the id the group looks for.
+        DesktopTools.awaitNoted()
         backend().sink(music).play()
         Slider.shouldBe(music.name, 1f, 1f)
     }

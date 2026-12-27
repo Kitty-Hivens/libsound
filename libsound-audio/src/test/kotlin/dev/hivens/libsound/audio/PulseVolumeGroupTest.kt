@@ -46,8 +46,15 @@ class PulseVolumeGroupTest {
         AudioTestGate.require("pulse", answers, "no PulseAudio or PipeWire server reachable")
     }
 
+    /** Every stream here has [application] in its row, and is put back while it is there to be. */
     @AfterEach
-    fun close() = opened.asReversed().forEach { runCatching { it.close() } }
+    fun close() {
+        try {
+            if (opened.isNotEmpty()) PulseRow.leaveAtFull(application)
+        } finally {
+            opened.asReversed().forEach { runCatching { it.close() } }
+        }
+    }
 
     /** A backend of its own, which is what the next start of the application is. */
     private fun backend(): AudioBackend = checkNotNull(PulseBackend.connectOrNull(APP_NAME)).also(opened::add)

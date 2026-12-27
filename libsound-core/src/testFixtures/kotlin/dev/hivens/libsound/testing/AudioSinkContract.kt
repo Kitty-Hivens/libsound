@@ -470,9 +470,27 @@ public abstract class AudioSinkContract {
         writer.isAlive shouldBe false
     }
 
+    /**
+     * Runs [body] on a fresh sink, and closes it at full and unmuted.
+     *
+     * A server remembers what a stream was at, some of them for every
+     * application that plays the same kind of sound, and hands it to whoever
+     * plays next. The wait is for the server to take note while there is still a
+     * stream to ask.
+     */
+    private fun leavingItAtFull(body: (AudioSink) -> Unit) = newSink().use { sink ->
+        try {
+            body(sink)
+        } finally {
+            sink.setVolume(1f)
+            sink.setMuted(false)
+            advance(sink, (format.sampleRate / 20).toLong())
+        }
+    }
+
     @Test
     public fun `volume is clamped rather than rejected`() {
-        newSink().use { sink ->
+        leavingItAtFull { sink ->
             sink.open(format)
             sink.setVolume(-1f)
             sink.volume() shouldBe 0f
@@ -485,7 +503,7 @@ public abstract class AudioSinkContract {
 
     @Test
     public fun `a mute leaves the volume alone and holds over a reopen`() {
-        newSink().use { sink ->
+        leavingItAtFull { sink ->
             sink.isMuted() shouldBe false
             sink.setVolume(0.5f)
             sink.setMuted(true)
@@ -509,7 +527,7 @@ public abstract class AudioSinkContract {
     public fun `a muted sink goes on playing, and nobody else hears of what was set here`() {
         // Not a pause. A consumer's clock rides on the position, and a video
         // whose sound was muted has to go on.
-        newSink().use { sink ->
+        leavingItAtFull { sink ->
             val told = CopyOnWriteArrayList<Any>()
             sink.onVolumeChanged(told::add)
             sink.onMutedChanged(told::add)

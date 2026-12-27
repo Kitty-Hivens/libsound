@@ -66,6 +66,30 @@ internal class PulseRow private constructor(
             PulseRow(application, "source-outputs", "Source Output", "set-source-output-volume")
 
         /**
+         * Puts every row that says [mark] anywhere at full and unmuted, for a
+         * test to do before it closes a stream it has moved.
+         *
+         * PulseAudio, and WirePlumber up to 0.5.14, remember what a stream was at
+         * for every application of the same role, and so for the tests that
+         * follow.
+         */
+        fun leaveAtFull(mark: String) {
+            var found = false
+            for ((list, title, setter) in listOf(
+                Triple("sink-inputs", "Sink Input", "set-sink-input"),
+                Triple("source-outputs", "Source Output", "set-source-output"),
+            )) {
+                pactl("list", list).split("$title #").drop(1).filter { mark in it }.forEach { entry ->
+                    val index = checkNotNull(Regex("^(\\d+)").find(entry)) { "a row with no index" }.groupValues[1]
+                    pactl("$setter-volume", index, "$FULL")
+                    pactl("$setter-mute", index, "0")
+                    found = true
+                }
+            }
+            if (found) DesktopTools.awaitNoted()
+        }
+
+        /**
          * Skips where nothing hands a new stream the volume its application was
          * left at. WirePlumber does behind pipewire-pulse, and on PulseAudio it
          * is a module a server can run without.
