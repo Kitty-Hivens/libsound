@@ -13,6 +13,7 @@ import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.audio.BufferRequests
+import dev.hivens.libsound.audio.GroupVolumes
 import dev.hivens.libsound.audio.OpenChannels
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
@@ -55,10 +56,12 @@ internal class PipeWireBackend private constructor(
     override val name: String = "pipewire"
 
     override val capabilities: Capabilities = Capabilities(
-        SOURCE_CAPABILITIES.supported + REGISTRY_CAPABILITIES,
+        SINK_CAPABILITIES.supported + SOURCE_CAPABILITIES.supported + REGISTRY_CAPABILITIES,
     )
 
     private val channels = OpenChannels()
+
+    private val volumes = GroupVolumes()
 
     /** A source's, which is the backend's own minus what only a backend can do. */
     private val sourceCapabilities: Capabilities = Capabilities(
@@ -67,7 +70,7 @@ internal class PipeWireBackend private constructor(
 
     override fun createSink(config: SinkConfig): AudioSink {
         BufferRequests.note(config)
-        return channels.register(PipeWireSink(loop, config, SINK_CAPABILITIES, registry))
+        return channels.register(PipeWireSink(loop, config, SINK_CAPABILITIES, registry, volumes))
     }
 
     /**
@@ -135,6 +138,7 @@ internal class PipeWireBackend private constructor(
     override fun close() {
         if (!channels.claim()) return
         channels.closeAll()
+        volumes.close()
         ignoringFailure { registry.close() }
         // Every stream is destroyed before the loop is stopped, and the loop is
         // stopped before the arena holding the upcall stubs is freed.
@@ -147,9 +151,10 @@ internal class PipeWireBackend private constructor(
         /** What a sink here can do. */
         private val SINK_CAPABILITIES = Capabilities.of(
             Capability.STREAM_IDENTITY,
-            // A control on the node, so the desktop's mixer shows it and
-            // follows it rather than the samples being scaled behind its back.
+            // A control on the node, rather than the samples being scaled
+            // behind its back.
             Capability.STREAM_VOLUME,
+            Capability.VOLUME_GROUPS,
             Capability.DEVICE_POSITION,
             Capability.UNDERRUN_COUNT,
             // The node asks the graph for a quantum and keeps it, which is the
@@ -165,10 +170,11 @@ internal class PipeWireBackend private constructor(
 
         /**
          * A source's, which is a sink's plus the one entry a sink cannot
-         * carry, because a sink is not the thing that captures.
+         * carry, because a sink is not the thing that captures, and less the
+         * groups, which only a sink is in.
          */
         private val SOURCE_CAPABILITIES = Capabilities(
-            SINK_CAPABILITIES.supported + Capability.CAPTURE,
+            SINK_CAPABILITIES.supported - Capability.VOLUME_GROUPS + Capability.CAPTURE,
         )
 
         /** What the second connection adds on top of what a stream can do. */

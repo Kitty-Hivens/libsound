@@ -35,6 +35,9 @@ internal object PipeWireShapes {
     /** `param_changed`: data, which parameter, the POD it now is. */
     private val PARAM_CHANGED: FunctionDescriptor = FunctionDescriptor.ofVoid(ADDR, I32, ADDR)
 
+    /** `control_info`: data, which control, the control with the values it now has. */
+    private val CONTROL_INFO: FunctionDescriptor = FunctionDescriptor.ofVoid(ADDR, I32, ADDR)
+
     // -- the events the registry and its proxies are given ---------------------
 
     /** `global`: data, id, permissions, type, version, properties. */
@@ -66,6 +69,9 @@ internal object PipeWireShapes {
     val SINK_STATE_CHANGED: UpcallTarget = UpcallTarget(PipeWireSink::class.java, "onStateChanged", STATE_CHANGED)
     val SINK_PARAM_CHANGED: UpcallTarget = UpcallTarget(PipeWireSink::class.java, "onParamChanged", PARAM_CHANGED)
 
+    val SINK_CONTROL_INFO: UpcallTarget = UpcallTarget(PipeWireSink::class.java, "onControlInfo", CONTROL_INFO)
+    val SINK_CORE_DONE: UpcallTarget = UpcallTarget(PipeWireSink::class.java, "onCoreDone", CORE_DONE)
+
     val SOURCE_PROCESS: UpcallTarget = UpcallTarget(PipeWireSource::class.java, "onProcess", PROCESS)
     val SOURCE_STATE_CHANGED: UpcallTarget =
         UpcallTarget(PipeWireSource::class.java, "onStateChanged", STATE_CHANGED)
@@ -87,7 +93,7 @@ internal object PipeWireShapes {
 
     /** Every event this backend answers, for the module's declared surface. */
     val UPCALLS: List<UpcallTarget> = listOf(
-        SINK_PROCESS, SINK_STATE_CHANGED, SINK_PARAM_CHANGED,
+        SINK_PROCESS, SINK_STATE_CHANGED, SINK_PARAM_CHANGED, SINK_CONTROL_INFO, SINK_CORE_DONE,
         SOURCE_PROCESS, SOURCE_STATE_CHANGED, SOURCE_PARAM_CHANGED,
         REGISTRY_GLOBAL, REGISTRY_GLOBAL_REMOVE, CORE_DONE_EVENT, CORE_ERROR_EVENT, METADATA_PROPERTY_EVENT,
         NODE_INFO, NODE_PARAM, DEVICE_PROFILE, MODULE_DESTROY,

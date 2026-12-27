@@ -9,6 +9,9 @@ import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.PcmRingBuffer
 import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.audio.GroupVolume
+import dev.hivens.libsound.audio.GroupVolumes
+import dev.hivens.libsound.audio.identityOfVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -79,7 +82,14 @@ internal class PipeWireSink(
      * and the other half unchanged.
      */
     private val registry: PipeWireRegistry? = null,
-) : AudioSink {
+    /** The volume groups of the backend this sink came from. */
+    private val volumes: GroupVolumes,
+) : AudioSink, GroupVolume.Member {
+
+    /** The slider this sink is under, or null where it has a volume of its own. */
+    private val group: GroupVolume? = volumes.of(config)
+
+    private val volumeHandlers = volumes.handlers()
 
     /**
      * Which node on the graph this stream became, or [SpaAbi.ID_ANY] before it
@@ -144,8 +154,12 @@ internal class PipeWireSink(
     @Volatile
     private var openFormat: AudioFormat? = null
 
+    /** The volume and the mute of a sink in no group. One in a group has the group's. */
     @Volatile
     private var volumeValue = 1f
+
+    @Volatile
+    private var mutedValue = false
 
     /**
      * Whether this open has yet to send the stream its volume, read and written
@@ -161,8 +175,42 @@ internal class PipeWireSink(
      *
      * Once for an open, because a change that comes from outside after that is
      * somebody's decision.
+     *
+     * A stream that was stopped before it ran waits for that state as long as it
+     * stays stopped, with a row in the mixer all the while. A sink in a group is
+     * settled earlier, see [settleOnceLinked]. Only where the stream is linked to
+     * nothing is a slider moved in between still taken for one put back, and lost.
      */
+    @Volatile
     private var volumeOwed = false
+
+    /** The sync whose answer comes behind the last of what the session manager put back, or null. */
+    private var linkedSync: Int? = null
+
+    /** Which open this is, for an answer that outlives the stream it was asked about. */
+    private var opening = 0
+
+    private var stopWatching: (() -> Unit)? = null
+
+    /**
+     * What the graph last said each channel of this stream is at, or null before
+     * it has said. Read and written under the loop lock, like the four below it.
+     */
+    private var channelVolumes: FloatArray? = null
+
+    /** Whether the graph last said that this stream is muted. */
+    private var streamMuted = false
+
+    /**
+     * The last of those with something to hear in it, which is where the balance
+     * comes from: a stream turned down to nothing has none. Kept over a reopen.
+     */
+    private var balance: FloatArray? = null
+
+    private var channelCount = 0
+
+    /** Set for the length of our own change, whose echo arrives inside the call. */
+    private var sending = false
 
     /** Frames of real audio the callback has handed to the graph. */
     private val framesRendered = AtomicLong(0)
@@ -289,6 +337,7 @@ internal class PipeWireSink(
         nodeId = SpaAbi.ID_ANY
         fed = false
         endedBecause = null
+        if (group != null && stopWatching == null) stopWatching = registry?.onChanged(::settleOnceLinked)
 
         // Everything past here can fail, and a sink that failed to open is a
         // sink that is not open: the stream goes and the format stays null, so
@@ -301,6 +350,8 @@ internal class PipeWireSink(
                 requireStillOpening()
                 openFormat = format
             }
+            // The link may have been reported before this stream knew its node.
+            if (group != null) volumes.later(::settleOnceLinked)
             // The contract's first rule: open starts the device. A consumer
             // that wants silence stops immediately after.
             start()
@@ -373,7 +424,13 @@ internal class PipeWireSink(
                 // upcall stubs, and left a live stream calling into it.
                 stream = created
                 volumeOwed = true
+                linkedSync = null
+                opening++
+                channelVolumes = null
+                streamMuted = false
+                channelCount = format.channels
                 complaint = null
+                group?.join(this)
             }
         }
     }
@@ -564,39 +621,195 @@ internal class PipeWireSink(
      * The stream's own volume, at the system level, which is what
      * [Capability.STREAM_VOLUME] means.
      *
-     * A control on this node rather than arithmetic on the samples, so the
-     * desktop's mixer shows it and follows it. `pw_stream_set_control` is the
-     * one variadic call in this binding, and it takes a control and then the
-     * zero that ends the list.
+     * A node carries two volumes and plays at the product of them. The desktop's
+     * mixers move the one that has a value for each channel, and that is a
+     * group's slider. A sink in no group sets the single one instead, which
+     * leaves the slider alone: the session manager remembers one slider for the
+     * application, and two streams that both moved it would hand each other
+     * their volumes at every open.
      */
     override fun setVolume(volume: Float) {
-        volumeValue = volume.coerceIn(0f, 1f)
-        applyVolume()
+        val wanted = volume.coerceIn(0f, 1f)
+        loop.locked {
+            if (group != null) {
+                group.set(wanted)
+            } else {
+                volumeValue = wanted
+                sendOwnVolume()
+            }
+        }
     }
 
-    private fun applyVolume() = loop.locked { sendVolume() }
+    override fun volume(): Float = if (group != null) group.volume ?: 1f else volumeValue
 
-    /** Hands the volume to the stream. Under the loop lock. */
-    private fun sendVolume() {
+    override fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit = volumeHandlers.addVolume(handler)
+
+    /**
+     * The mute of the group's slider, or the single volume at nothing for a sink
+     * in no group: the node's own mute is the slider's, and the session manager
+     * would remember it for everything the application plays.
+     */
+    override fun setMuted(muted: Boolean) {
+        loop.locked {
+            if (group != null) {
+                group.setMuted(muted)
+            } else {
+                mutedValue = muted
+                sendOwnVolume()
+            }
+        }
+    }
+
+    override fun isMuted(): Boolean = if (group != null) group.muted ?: false else mutedValue
+
+    override fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit = volumeHandlers.addMute(handler)
+
+    private fun sendOwnVolume() = sendControl(SpaAbi.PROP_VOLUME, if (mutedValue) 0f else volumeValue)
+
+    /** Under the loop lock. A stream that is not running yet is brought there when it is. */
+    override fun play(volume: Float) {
+        if (!volumeOwed) sendSlider(volume)
+    }
+
+    /** On the terms of [play]. */
+    override fun mute(muted: Boolean) {
+        if (!volumeOwed && streamMuted != muted) sendControl(SpaAbi.PROP_MUTE, if (muted) 1f else 0f)
+    }
+
+    /** The other stream channel for channel, so that its balance comes along. */
+    override fun follow(volume: Float, leader: GroupVolume.Member) {
+        if (volumeOwed) return
+        val theirs = (leader as? PipeWireSink)?.channelVolumes
+        if (theirs != null && theirs.size == channelCount) {
+            sendControl(SpaAbi.PROP_CHANNEL_VOLUMES, *theirs)
+        } else {
+            sendSlider(volume)
+        }
+    }
+
+    override fun moved(volume: Float) = volumeHandlers.tellVolume(volume)
+
+    override fun muteChanged(muted: Boolean) = volumeHandlers.tellMute(muted)
+
+    private fun settleOwedVolume() {
+        if (!volumeOwed) return
+        volumeOwed = false
+        settleVolume()
+    }
+
+    /**
+     * The first moment a volume sent to this stream holds: see [volumeOwed].
+     *
+     * The single volume goes to full for a group. It multiplies with the slider
+     * and no mixer shows it, and the session manager may have put back one that
+     * a stream in no group had left there.
+     */
+    private fun settleVolume() {
+        if (group == null) return sendOwnVolume()
+        sendControl(SpaAbi.PROP_VOLUME, 1f)
+        val wanted = group.volume
+        if (wanted != null) sendSlider(wanted) else hearSlider(group)
+        val wantedMute = group.muted
+        if (wantedMute != null) mute(wantedMute) else group.foundMuted(streamMuted, this)
+    }
+
+    /**
+     * Settles a stream in a group that does not run yet, for every change of the
+     * graph and on a thread of ours.
+     *
+     * The session manager puts back what it remembers before it links a stream,
+     * running or not, so past the link a slider moves by somebody's hand. The
+     * link is seen on another connection than the volumes come over. A sync on
+     * this one, sent once the link is known, is answered behind all of them.
+     */
+    private fun settleOnceLinked() {
+        if (!volumeOwed) return
+        ignoringFailure {
+            var asked = 0
+            val node = loop.locked {
+                asked = opening
+                nodeId
+            }
+            if (node == SpaAbi.ID_ANY || registry?.isLinked(node) != true) return
+            // A backend that closes waits only so long for the round trip in
+            // that, and the loop may be gone by the time it is over.
+            if (closed.get()) return
+            loop.locked {
+                if (volumeOwed && linkedSync == null && opening == asked) linkedSync = syncStream()
+            }
+        }
+    }
+
+    /** Under the loop lock. Every open is a connection of its own, so each is listened to anew. */
+    private fun syncStream(): Int? {
+        val current = stream
+        if (current.address() == 0L) return null
+        val core = lib.handle("pw_stream_get_core").invokeExact(current) as MemorySegment
+        if (core.address() == 0L) return null
+        coreHook.fill(0)
+        lib.handle("pw_proxy_add_object_listener")
+            .invokeExact(core, coreHook, coreEvents, MemorySegment.NULL) as Unit
+        return PipeWireRegistry.sync(core)
+    }
+
+    /**
+     * Moves the slider the desktop's mixers show, with the balance a person gave
+     * the stream.
+     *
+     * One past full counts as full, so a person who turned the stream up past
+     * 100 percent keeps that over the next open.
+     */
+    private fun sendSlider(volume: Float) {
+        val shape = (balance ?: channelVolumes)?.takeIf { it.size == channelCount && it.max() > 0f }
+        val next = when {
+            shape == null -> FloatArray(channelCount) { volume }
+            GroupVolume.isSame(shape.max().coerceAtMost(1f), volume) -> shape
+            else -> shape.max().let { loudest -> FloatArray(channelCount) { shape[it] / loudest * volume } }
+        }
+        if (!next.contentEquals(channelVolumes)) sendControl(SpaAbi.PROP_CHANNEL_VOLUMES, *next)
+    }
+
+    /**
+     * Takes the slider where somebody else has put it.
+     *
+     * A volume remembered for another number of channels is played at its
+     * average, which the graph does without saying so.
+     */
+    private fun hearSlider(group: GroupVolume) {
+        val said = channelVolumes ?: return
+        val now = if (said.size == channelCount) said else FloatArray(channelCount) { said.average().toFloat() }
+        channelVolumes = now
+        if (now.max() > 0f) balance = now
+        group.moved(now.max().coerceIn(0f, 1f), this)
+    }
+
+    /**
+     * Hands a control to the stream. Under the loop lock.
+     *
+     * `pw_stream_set_control` is the one variadic call in this binding, and it
+     * takes a control and then the zero that ends the list.
+     */
+    private fun sendControl(id: Int, vararg values: Float) {
         val current = stream
         if (current.address() == 0L) return
+        sending = true
         runCatching {
             Arena.ofConfined().use { call ->
-                val values = call.allocate(ValueLayout.JAVA_FLOAT)
-                values.set(ValueLayout.JAVA_FLOAT, 0L, volumeValue)
-                lib.setControl.invokeExact(current, SpaAbi.PROP_VOLUME, 1, values, 0) as Int
+                val native = call.allocateFrom(ValueLayout.JAVA_FLOAT, *values)
+                lib.setControl.invokeExact(current, id, values.size, native, 0) as Int
             }
-        }.onFailure { log.debug("set_control(volume) threw: {}", it.message) }
+        }.onFailure { log.debug("set_control({}) threw: {}", id, it.message) }
+        sending = false
     }
-
-    override fun volume(): Float = volumeValue
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         // Free a producer parked in write() first: the thread that could rescue
         // it is never the producer itself.
         ring?.close()
+        stopWatching?.invoke()
         disconnectStream()
+        volumeHandlers.clear()
         openFormat = null
         // The id goes with the stream that had it. Left standing, a read after
         // close would eventually name whatever node took that id next, and the
@@ -732,10 +945,7 @@ internal class PipeWireSink(
                     nodeId = lib.handle("pw_stream_get_node_id").invokeExact(current) as Int
                 }
             }
-            if (state == SpaAbi.STREAM_STATE_STREAMING && volumeOwed) {
-                volumeOwed = false
-                sendVolume()
-            }
+            if (state == SpaAbi.STREAM_STATE_STREAMING) settleOwedVolume()
             when (state) {
                 SpaAbi.STREAM_STATE_ERROR -> complaint = error.readCString()
                 SpaAbi.STREAM_STATE_STREAMING -> complaint = null
@@ -753,6 +963,46 @@ internal class PipeWireSink(
         }
     }
 
+    /** The answer to the sync of [settleOnceLinked], and to nothing else that is asked over this connection. */
+    fun onCoreDone(unusedData: MemorySegment, id: Int, seq: Int) {
+        ignoringFailure { if (id == SpaAbi.ID_CORE && seq == linkedSync) settleOwedVolume() }
+    }
+
+    /**
+     * The graph saying what a control of this stream is at.
+     *
+     * Until the volume is settled this is the session manager putting back what
+     * it remembers, and [settleVolume] decides what to make of it. After that it
+     * is a person at the slider.
+     */
+    fun onControlInfo(unusedData: MemorySegment, id: Int, control: MemorySegment) {
+        ignoringFailure {
+            if (group == null || control.address() == 0L) return@ignoringFailure
+            when (id) {
+                SpaAbi.PROP_CHANNEL_VOLUMES -> valuesOf(control)?.let { said ->
+                    channelVolumes = said
+                    if (!volumeOwed) {
+                        if (said.max() > 0f) balance = said
+                        if (!sending) hearSlider(group)
+                    }
+                }
+                SpaAbi.PROP_MUTE -> valuesOf(control)?.let { said ->
+                    // A switch crosses as a number, as it does on the way out.
+                    streamMuted = said[0] >= 0.5f
+                    if (!volumeOwed && !sending) group.foundMuted(streamMuted, this)
+                }
+            }
+        }
+    }
+
+    private fun valuesOf(control: MemorySegment): FloatArray? {
+        val head = control.reinterpret(SpaAbi.STREAM_CONTROL_SIZE)
+        val count = head.get(ValueLayout.JAVA_INT, SpaAbi.STREAM_CONTROL_N_VALUES)
+        val values = head.get(ValueLayout.ADDRESS, SpaAbi.STREAM_CONTROL_VALUES)
+        if (count !in 1..SpaAbi.MAX_CHANNELS || values.address() == 0L) return null
+        return values.reinterpret(count * ValueLayout.JAVA_FLOAT.byteSize()).toArray(ValueLayout.JAVA_FLOAT)
+    }
+
     /** Bound and deliberately empty: the format this stream asked for is the one it takes. */
     fun onParamChanged(unusedData: MemorySegment, unusedId: Int, unusedParam: MemorySegment) = Unit
 
@@ -762,7 +1012,7 @@ internal class PipeWireSink(
      * The events struct, which the library calls through and therefore has to
      * be exactly the right size with every slot accounted for.
      *
-     * Three are ours and eight are null. A short struct would leave the loop
+     * Four are ours and seven are null. A short struct would leave the loop
      * calling through whatever follows the allocation, which is why the size
      * comes from the oracle rather than from counting the fields that matter.
      */
@@ -787,8 +1037,25 @@ internal class PipeWireSink(
             addr, SpaAbi.STREAM_EVENTS_PARAM_CHANGED,
             PipeWireShapes.SINK_PARAM_CHANGED.stub(this, stubArena),
         )
+        struct.set(
+            addr, SpaAbi.STREAM_EVENTS_CONTROL_INFO,
+            PipeWireShapes.SINK_CONTROL_INFO.stub(this, stubArena),
+        )
         struct
     }
+
+    private val coreEvents: MemorySegment by lazy {
+        stubArena.allocate(SpaAbi.CORE_EVENTS_SIZE, 8).fill(0).also {
+            it.set(ValueLayout.JAVA_INT, SpaAbi.CORE_EVENTS_VERSION, SpaAbi.VERSION_CORE_EVENTS)
+            it.set(
+                ValueLayout.ADDRESS, SpaAbi.CORE_EVENTS_DONE,
+                PipeWireShapes.SINK_CORE_DONE.stub(this, stubArena),
+            )
+        }
+    }
+
+    /** One for every open in turn, since the connection it was on is gone by the next. */
+    private val coreHook: MemorySegment by lazy { stubArena.allocate(SpaAbi.HOOK_SIZE, 8) }
 
     /**
      * The node's identity and what it asks the graph for, as a `spa_dict`.
@@ -801,7 +1068,12 @@ internal class PipeWireSink(
         val entries = buildList {
             add(SpaAbi.KEY_MEDIA_TYPE to "Audio")
             add(SpaAbi.KEY_MEDIA_CATEGORY to "Playback")
-            add(SpaAbi.KEY_MEDIA_ROLE to config.mediaRole.wireName.replaceFirstChar { it.uppercase() })
+            // Not for a stream in a group. WirePlumber up to 0.5.14 files a
+            // volume under the role before it looks at the application, and
+            // every version does for a notification, so the slider of a group
+            // would be that of every application that plays the same kind of
+            // sound. Without a role the id below is what it goes by.
+            if (group == null) add(SpaAbi.KEY_MEDIA_ROLE to config.mediaRole.wireName.replaceFirstChar { it.uppercase() })
             add(SpaAbi.KEY_APP_NAME to config.applicationName)
             // Both of these stay the application, deliberately. node.name is
             // the stable identity a target.object names and the graph's own
@@ -811,8 +1083,8 @@ internal class PipeWireSink(
             // line of a mixer row is media.name and nothing else.
             add(SpaAbi.KEY_NODE_NAME to config.applicationName)
             add(SpaAbi.KEY_NODE_DESCRIPTION to config.applicationName)
-            config.mediaName?.let { add(SpaAbi.KEY_MEDIA_NAME to it) }
-            config.applicationId?.let { add(SpaAbi.KEY_APP_ID to it) }
+            (config.mediaName ?: config.volumeGroup?.name)?.let { add(SpaAbi.KEY_MEDIA_NAME to it) }
+            config.identityOfVolume?.let { add(SpaAbi.KEY_APP_ID to it) }
             config.iconName?.let { add(SpaAbi.KEY_APP_ICON_NAME to it) }
             // Which process this belongs to, which is how a mixer marks its
             // own rows.
@@ -927,6 +1199,7 @@ internal class PipeWireSink(
                 val current = stream
                 if (current.address() == 0L) return@locked
                 stream = MemorySegment.NULL
+                group?.leave(this)
                 lib.handle("pw_stream_disconnect").invokeExact(current) as Int
                 lib.handle("pw_stream_destroy").invokeExact(current) as Unit
             }
