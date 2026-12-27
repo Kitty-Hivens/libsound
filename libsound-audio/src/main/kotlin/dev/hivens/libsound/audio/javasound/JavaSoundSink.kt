@@ -163,18 +163,12 @@ internal class JavaSoundSink(
         // back at all.
         var written = 0
         while (written < length) {
-            // A slice at a time, so a volume changed during a long write is
-            // heard within it and not after it.
-            val slice = minOf(length - written, VOLUME_SLICE_FRAMES * format.bytesPerFrame)
-            val volume = volumeValue
-            val accepted = if (volume == 1f) {
-                current.write(data, offset + written, slice)
-            } else {
-                // A copy, because the buffer is the caller's.
-                val scaled = data.copyOfRange(offset + written, offset + written + slice)
-                SampleVolume.scale(scaled, 0, slice, format.encoding, volume)
-                current.write(scaled, 0, slice)
-            }
+            // A copy even at full volume. The buffer is the caller's, and the JDK
+            // copies the whole of whatever array it is given at every call.
+            val from = offset + written
+            val slice = data.copyOfRange(from, from + minOf(length - written, SampleVolume.SLICE_FRAMES * format.bytesPerFrame))
+            SampleVolume.scale(slice, 0, slice.size, format.encoding, volumeValue)
+            val accepted = current.write(slice, 0, slice.size)
             if (accepted <= 0) {
                 if (closed || line == null) throw AudioException("sink closed while writing")
                 // A stopped or flushed line accepts nothing until it runs
@@ -252,7 +246,8 @@ internal class JavaSoundSink(
 
     /** Applied to the samples as they are written, see [SampleVolume]. */
     override fun setVolume(volume: Float) {
-        volumeValue = volume.coerceIn(0f, 1f)
+        // Not a number is no volume, and no sample can be scaled by it.
+        if (!volume.isNaN()) volumeValue = volume.coerceIn(0f, 1f)
     }
 
     override fun volume(): Float = volumeValue
@@ -300,9 +295,6 @@ internal class JavaSoundSink(
          * meant to avoid. A deterministic 200 ms beats a load-dependent freeze.
          */
         const val DEFAULT_BUFFER_NANOS: Long = 200_000_000L
-
-        /** About a fiftieth of a second at 48 kHz. */
-        private const val VOLUME_SLICE_FRAMES = 1_024
 
         /**
          * How long to wait when the line accepts nothing.

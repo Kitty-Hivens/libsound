@@ -38,5 +38,12 @@ internal object SampleVolume {
         }
     }
 
+    /**
+     * How much goes through a line at a time, so that a volume changed during a
+     * long write or read is heard within it. About a fiftieth of a second at
+     * 48 kHz.
+     */
+    const val SLICE_FRAMES = 1_024
+
     private const val U8_SILENCE = 128
 }

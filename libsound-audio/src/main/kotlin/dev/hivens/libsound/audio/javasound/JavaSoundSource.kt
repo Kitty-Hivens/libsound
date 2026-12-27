@@ -124,7 +124,11 @@ internal class JavaSoundSource(
         val current = line ?: throw AudioException("read on a closed source")
         var filled = 0
         while (filled < length) {
-            val got = current.read(dst, offset + filled, length - filled)
+            // In slices, so that what was recorded while the source was turned
+            // down does not come back at the volume it is at by the end. What
+            // the line had buffered already still does.
+            val slice = minOf(length - filled, SampleVolume.SLICE_FRAMES * format.bytesPerFrame)
+            val got = current.read(dst, offset + filled, slice)
             if (got <= 0) {
                 if (closed || line == null) throw AudioException("source closed while reading")
                 // A stopped or flushed line hands back nothing until it runs
@@ -173,7 +177,8 @@ internal class JavaSoundSource(
      * read on, for audio that was already waiting as well.
      */
     override fun setVolume(volume: Float) {
-        volumeValue = volume.coerceIn(0f, 1f)
+        // Not a number is no volume, and no sample can be scaled by it.
+        if (!volume.isNaN()) volumeValue = volume.coerceIn(0f, 1f)
     }
 
     override fun volume(): Float = volumeValue
