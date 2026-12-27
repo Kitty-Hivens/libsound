@@ -1,6 +1,7 @@
 package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.AudioBackend
+import dev.hivens.libsound.AudioDevice
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.DeviceId
@@ -822,6 +823,99 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a level set on a device made here goes with the device`() {
+        val name = "libsound_pw_left_low_${ProcessHandle.current().pid()}"
+        listOf<Pair<String, (VolumeMixer, DeviceId) -> Unit>>(
+            "removing it" to { owner, made -> owner.removeVirtualSink(made) shouldBe true },
+            "a restore" to { owner, _ -> owner.restoreAll() },
+            "the close" to { owner, _ -> owner.close() },
+        ).forEach { (what, letGo) ->
+            checkNotNull(PipeWireMixer.openOrNull("$appName owner")).use { owner ->
+                val made = checkNotNull(owner.createVirtualSink(name)) { "no device of its own before $what" }
+                // Past the moment the session manager gives a new device what
+                // it remembers, and then past the one it takes these in.
+                Thread.sleep(SETTLE_MILLIS)
+                owner.setDeviceVolume(made, 0.2f) shouldBe true
+                owner.setDeviceMuted(made, true) shouldBe true
+                Thread.sleep(SETTLE_MILLIS)
+                letGo(owner, made)
+                awaitGone(made)
+            }
+
+            // Another program's, so what it comes up at is the session
+            // manager's memory of the name and nothing else.
+            val module = pactl("load-module", "module-null-sink", "sink_name=$name")
+            try {
+                eventually("the next device of the name") { deviceNamed(name) }
+                Thread.sleep(SETTLE_MILLIS)
+                withClue("after $what the next device of the name") {
+                    GraphNode.ofDevice(name).shouldBeAt(1f, 1f)
+                    deviceNamed(name)?.muted shouldBe false
+                }
+            } finally {
+                pactl("unload-module", module)
+                awaitGone(DeviceId(name))
+            }
+        }
+    }
+
+    @Test
+    fun `a restore leaves another program's device alone where one made here had its name`() {
+        val mixer = checkNotNull(mixer)
+        val name = "libsound_pw_handed_on_${ProcessHandle.current().pid()}"
+        val made = checkNotNull(mixer.createVirtualSink(name))
+        eventually("the device to become settable") { mixer.setDeviceVolume(made, 0.2f).takeIf { it } }
+        mixer.setDeviceMuted(made, true) shouldBe true
+        mixer.removeVirtualSink(made) shouldBe true
+        awaitGone(made)
+
+        val module = pactl("load-module", "module-null-sink", "sink_name=$name")
+        try {
+            eventually("the other program's device") { deviceNamed(name) }
+            Thread.sleep(SETTLE_MILLIS)
+            val theirs = GraphNode.ofDevice(name)
+            theirs.setTo(muted = true, 0.3f, 0.3f)
+            mixer.restoreAll()
+            theirs.shouldBeAt(0.3f, 0.3f)
+            eventually("the device to be muted, as its owner left it") { deviceNamed(name)?.takeIf { it.muted == true } }
+        } finally {
+            pactl("unload-module", module)
+        }
+    }
+
+    @Test
+    fun `a device that was away during a restore is put back by the next one`() {
+        val mixer = checkNotNull(mixer)
+        val id = DeviceId("libsound_pw_away_${ProcessHandle.current().pid()}")
+        fun plugIn() = pactl("load-module", "module-null-sink", "sink_name=${id.value}")
+
+        var module = plugIn()
+        try {
+            eventually("the device to become settable") { mixer.setDeviceMuted(id, false).takeIf { it } }
+            Thread.sleep(SETTLE_MILLIS)
+            mixer.setDeviceVolume(id, 0.2f) shouldBe true
+            mixer.setDeviceMuted(id, true) shouldBe true
+            Thread.sleep(SETTLE_MILLIS)
+
+            pactl("unload-module", module)
+            awaitGone(id)
+            eventually("the mixer to hear of it") { true.takeIf { !mixer.setDeviceMuted(id, true) } }
+            mixer.restoreAll()
+
+            module = plugIn()
+            eventually("the device to come back as it was left") {
+                deviceNamed(id.value)?.takeIf { it.muted == true && abs((it.volume ?: 1f) - 0.2f) < TOLERANCE }
+            }
+            eventually("the restore to land") {
+                mixer.restoreAll()
+                deviceNamed(id.value)?.takeIf { it.muted == false && abs((it.volume ?: 0f) - 1f) < TOLERANCE }
+            }
+        } finally {
+            pactl("unload-module", module)
+        }
+    }
+
+    @Test
     fun `two devices are played to as one`() {
         val mixer = checkNotNull(mixer)
         val pid = ProcessHandle.current().pid()
@@ -969,6 +1063,14 @@ class PipeWireMixerTest {
     }
 
     // -- the machinery --------------------------------------------------------
+
+    /** Read off the backend's connection, which has no part in what the mixer remembers. */
+    private fun deviceNamed(name: String): AudioDevice? =
+        checkNotNull(backend).devices().firstOrNull { it.id.value == name }
+
+    private fun awaitGone(device: DeviceId) {
+        eventually("$device to go") { true.takeIf { deviceNamed(device.value) == null } }
+    }
 
     private fun play(amplitude: Double = 0.0) {
         val sink = checkNotNull(backend)

@@ -1070,13 +1070,13 @@ internal class PipeWireRegistry private constructor(
         setProps({ it.isStream && it.serial == serial }, volume?.let { listOf(it.coerceIn(0f, 1f)) }, muted)
 
     /**
-     * Give a device back the volumes [deviceSettings] found it at, one for each
-     * channel and past full where they were.
+     * Give a device back what [deviceSettings] found it at: a volume for each
+     * channel, past full where it was, a mute, or both in the one write.
      */
-    fun restoreDeviceVolumes(name: String, channelVolumes: List<Float>): Boolean =
-        setProps({ !it.isStream && it.name == name }, channelVolumes, null)
+    fun restoreDevice(name: String, channelVolumes: List<Float>?, muted: Boolean?): Boolean =
+        setProps({ !it.isStream && it.name == name }, channelVolumes, muted)
 
-    /** The same, for one of the rows a mixer draws, named by its serial. */
+    /** The volumes alone, for one of the rows a mixer draws, named by its serial. */
     fun restoreStreamVolumes(serial: Long, channelVolumes: List<Float>): Boolean =
         setProps({ it.isStream && it.serial == serial }, channelVolumes, null)
 
