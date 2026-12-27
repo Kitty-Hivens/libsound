@@ -468,12 +468,14 @@ internal class PulseMixer private constructor(
         // What it was on, before it is not. Read from the card list rather than
         // remembered from a previous call, because the user may have changed it
         // themselves since this process last looked.
-        rememberCardProfile(card)
-        return awaitControl { call, token ->
-            lib.handle("pa_context_set_card_profile_by_name").invokeExact(
-                pulse.context, call.allocateUtf8(card.value), call.allocateUtf8(profile),
-                successStub, token,
-            ) as MemorySegment
+        return roundTrip.withLock {
+            rememberCardProfile(card)
+            awaitControl { call, token ->
+                lib.handle("pa_context_set_card_profile_by_name").invokeExact(
+                    pulse.context, call.allocateUtf8(card.value), call.allocateUtf8(profile),
+                    successStub, token,
+                ) as MemorySegment
+            }
         }
     }
 
