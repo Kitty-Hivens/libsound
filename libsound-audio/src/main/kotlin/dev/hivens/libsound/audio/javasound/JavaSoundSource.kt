@@ -6,6 +6,7 @@ import dev.hivens.libsound.AudioSource
 import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
+import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem

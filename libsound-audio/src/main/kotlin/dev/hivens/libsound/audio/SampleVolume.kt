@@ -1,4 +1,4 @@
-package dev.hivens.libsound.audio.javasound
+package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.PcmEncoding
 import java.nio.ByteBuffer
@@ -9,10 +9,12 @@ import kotlin.math.roundToLong
 /**
  * A volume applied to the samples themselves.
  *
- * Done here because the JDK has a gain for some lines only: output of eight or
- * sixteen bits in one or two channels. A capture line has none, and neither has
- * a wider or a surround output, so a mute that went through the control left
- * those at full level.
+ * JavaSound has every volume and every mute from here, because the JDK has a
+ * gain for some lines only: output of eight or sixteen bits in one or two
+ * channels. A capture line has none, and neither has a wider or a surround
+ * output, so a mute that went through the control left those at full level.
+ * The two Linux backends take [silenceOf], for a mute the server is not to hear
+ * of.
  */
 internal object SampleVolume {
 
@@ -20,7 +22,7 @@ internal object SampleVolume {
     fun scale(data: ByteArray, offset: Int, length: Int, encoding: PcmEncoding, volume: Float) {
         if (volume == 1f || length == 0) return
         if (volume == 0f) {
-            data.fill(if (encoding == PcmEncoding.U8) U8_SILENCE.toByte() else 0, offset, offset + length)
+            data.fill(silenceOf(encoding), offset, offset + length)
             return
         }
         val samples = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
@@ -37,6 +39,9 @@ internal object SampleVolume {
             }
         }
     }
+
+    /** The byte that silence is made of, in every sample of it. */
+    fun silenceOf(encoding: PcmEncoding): Byte = if (encoding == PcmEncoding.U8) U8_SILENCE.toByte() else 0
 
     /**
      * How much goes through a line at a time, so that a volume changed during a
