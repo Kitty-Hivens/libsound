@@ -181,6 +181,10 @@ internal class PipeWireRegistry private constructor(
          */
         val running: Boolean? = null,
     ) {
+        /** Whether a property is set and set to yes, by the spellings the session manager takes. */
+        fun says(property: String): Boolean =
+            properties[property]?.let { it.equals("true", ignoreCase = true) || it == "1" } ?: false
+
         /**
          * The device row this node makes, in one direction.
          *
@@ -1122,17 +1126,38 @@ internal class PipeWireRegistry private constructor(
      * False, with nothing written, for a device the graph has not got or has
      * only in the other direction. The metadata takes any name, and the session
      * manager answers one it cannot find by linking the stream to the default,
-     * so writing it would take the stream off the device it is on.
+     * so writing it would take the stream off the device it is on. A device
+     * that does both plays, as far as the session manager looks for one by
+     * name, so a recording cannot be sent there.
+     *
+     * The same for a stream that asks to stay where it is. The target would be
+     * passed over now and kept, and a stream that takes no fallback either,
+     * which a recording of one application is, is destroyed the day the device
+     * that target names goes away.
      */
     fun moveStream(serial: Long, device: String): Boolean {
-        val (id, stream) = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial } ?: return false
-        val recordsPlayback = stream.properties[SpaAbi.KEY_STREAM_CAPTURE_SINK]?.let { it == "true" || it == "1" } ?: false
-        val wanted = if (recordsPlayback) setOf(StreamDirection.PLAYBACK) else stream.directions
+        val (id, stream) = describedStream(serial) ?: return false
+        if (stream.says(SpaAbi.KEY_NODE_DONT_RECONNECT) || stream.says(SpaAbi.KEY_NODE_DONT_MOVE)) return false
+        val plays = StreamDirection.PLAYBACK in stream.directions || stream.says(SpaAbi.KEY_STREAM_CAPTURE_SINK)
         val there = nodes.values.any { node ->
-            !node.isStream && node.name == device && node.directions.any { it in wanted }
+            !node.isStream && node.name == device && (StreamDirection.PLAYBACK in node.directions) == plays
         }
         if (!there) return false
         return setMetadata(id, SpaAbi.METADATA_KEY_TARGET_OBJECT, null, device)
+    }
+
+    /**
+     * A stream and what it says about itself, or null for one that has gone.
+     *
+     * The second half is on the node and not on its global, so it arrives a
+     * moment after the row does, and a round trip waits that moment out.
+     */
+    private fun describedStream(serial: Long): Map.Entry<Int, GraphNode>? {
+        fun found() = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial }
+        val first = found() ?: return null
+        if (first.value.running != null) return first
+        calls.withLock { if (!closed.get()) roundTrip() }
+        return found()
     }
 
     /**

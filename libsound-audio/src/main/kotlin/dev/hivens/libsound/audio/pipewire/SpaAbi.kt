@@ -645,6 +645,20 @@ internal object SpaAbi {
      */
     const val KEY_NODE_DONT_FALLBACK = "node.dont-fallback"
 
+    /**
+     * What a stream says to stay where it was linked first. It is the property
+     * [STREAM_FLAG_DONT_RECONNECT] turns into, and what the pulse protocol's
+     * own flag against moving becomes on the graph.
+     */
+    const val KEY_NODE_DONT_RECONNECT = "node.dont-reconnect"
+
+    /**
+     * What a stream says to be left out of moves alone, and still be linked
+     * elsewhere when its device goes. Not from a header either: WirePlumber
+     * reads it from 0.5 on.
+     */
+    const val KEY_NODE_DONT_MOVE = "node.dont-move"
+
     /** Set on a stream that records what a device plays, whose target is then the playback device. */
     const val KEY_STREAM_CAPTURE_SINK = "stream.capture.sink"
 

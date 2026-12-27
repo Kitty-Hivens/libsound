@@ -555,6 +555,80 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a stream that asks to stay where it is, is not moved and is given no target`() {
+        val mixer = checkNotNull(mixer)
+        val pid = ProcessHandle.current().pid()
+        val elsewhere = checkNotNull(mixer.createVirtualSink("libsound_pw_elsewhere_$pid"))
+        listOf("node.dont-reconnect", "node.dont-move").forEach { property ->
+            val name = "$appName $property"
+            val player = ProcessBuilder("pacat", "--client-name=$name", "--property=$property=true", "/dev/zero")
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            try {
+                // Asked without a pause, for the moment in which the row is
+                // there and what the stream says about itself has yet to come.
+                val deadline = System.nanoTime() + APPEAR_TIMEOUT_NANOS
+                var row = mixer.streams().firstOrNull { it.applicationName == name }
+                while (row == null) {
+                    check(System.nanoTime() < deadline) { "never appeared: the row of $name" }
+                    row = mixer.streams().firstOrNull { it.applicationName == name }
+                }
+                val stream = GraphNode.ofApplication(name)
+                withClue(property) {
+                    mixer.moveTo(row.id, elsewhere) shouldBe false
+                    eventually("the stream to be linked to something") {
+                        mixer.streams().firstOrNull { it.id == row.id && it.device != null }
+                    }
+                    mixer.moveTo(row.id, elsewhere) shouldBe false
+                    stream.target() shouldBe null
+                }
+            } finally {
+                player.destroyForcibly().waitFor()
+            }
+        }
+    }
+
+    @Test
+    fun `a device that plays and records takes a player and is refused for a recording`() {
+        Assumptions.assumeTrue(
+            AudioTestGate.isRequired("pipewire-capture"),
+            "records the graph's default input, which only a run that names pipewire-capture does",
+        )
+        val mixer = checkNotNull(mixer)
+        val both = DeviceId("libsound_pw_both_ways_${ProcessHandle.current().pid()}")
+        val module = pactl("load-module", "module-null-sink", "media.class=Audio/Duplex", "sink_name=${both.value}")
+        val name = "$appName recorder"
+        val recorder = ProcessBuilder("parec", "--client-name=$name")
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        try {
+            eventually("the device to be on both lists") {
+                val backend = checkNotNull(backend)
+                true.takeIf { (backend.devices() + backend.captureDevices()).count { it.id == both } == 2 }
+            }
+            val recording = eventually("the recording's row") {
+                mixer.streams().firstOrNull { it.applicationName == name && it.device != null }
+            }
+            // The session manager looks for a recording's target among the
+            // devices that only record, and gives it the default for this one.
+            mixer.moveTo(recording.id, both) shouldBe false
+            GraphNode.ofApplication(name).target() shouldBe null
+
+            play()
+            val row = eventually("our own row") { mixer.streams().firstOrNull { it.applicationName == appName } }
+            eventually("the move to be taken") { mixer.moveTo(row.id, both).takeIf { it } }
+            eventually("the stream to land on it") {
+                mixer.streams().firstOrNull { it.id == row.id && it.device == both }
+            }
+        } finally {
+            recorder.destroyForcibly().waitFor()
+            pactl("unload-module", module)
+        }
+    }
+
+    @Test
     fun `a recording of what one device plays can be moved to another device that plays`() {
         Assumptions.assumeTrue(
             AudioTestGate.isRequired("pipewire-capture"),
