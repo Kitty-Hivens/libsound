@@ -18,6 +18,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   level while `volume()` answered zero, and that fallback is the only capture on
   Windows and macOS. The volume is applied to the samples here now, and zero is
   silence rather than 80 dB down.
+- Recording one application never turns into recording the microphone. With
+  WirePlumber 0.5 a stream that could not be linked to was traded for the default
+  input: one that had ended before the open, on the libpulse backend, and one
+  playing encoded audio, on the native one. The recording is refused now, or its
+  read throws `AudioException`. A level meter is a recording of the same kind and
+  follows the same rule. PulseAudio and WirePlumber 0.4 refused already.
+- A stream on PipeWire that the server has ended fails its reads and writes. A
+  parked call waited for ever where the application being recorded had quit or
+  the daemon had restarted. It throws `AudioException` with the server's reason,
+  as the libpulse backend does, and the sink or the source can be opened again.
+- Capture over libpulse has its volume before it starts, so the first fragments
+  are at the level asked for.
+- `VolumeMixer.restoreAll` and `close` put a volume back channel by channel, on
+  both Linux mixers. One number was recorded, the loudest channel held to 100
+  percent, so a balance came back level and an application raised above 100 came
+  back at 100, and the server remembered that.
+- The libpulse mixer puts a device back to the volume, the mute and the port it
+  had when they were changed. It put back what it had seen when it was opened, so
+  speakers somebody had turned down since came back loud.
+- A restore the server refused is logged and tried again by the next
+  `restoreAll` on the libpulse mixer. A headset that was off at that moment kept
+  the lowered volume for good.
+- A volume changed while `restoreAll` or `close` runs can no longer take the
+  place of the value to be restored, on the native mixer, and neither can a card
+  profile on the libpulse one.
+- `VolumeMixer.moveTo` on the native mixer answers false for a device that is not
+  there or only records. It answered true, and the stream went to the default
+  device.
+- `createVirtualSink` and `combineSinks` answer null for a name that is taken, on
+  both Linux mixers. They handed back an id that could reach somebody else's
+  device. On PulseAudio the same goes for a name the server would change.
+  `combineSinks` on the native mixer also answers null when one of its devices is
+  not there, where it left it out in silence.
+- The volume and the mute of a device made by `createVirtualSink` on the native
+  mixer are heard by whoever records it. They showed in every mixer and changed
+  nothing. A recording of a bus that was turned down gets quieter by that much.
+- `setDefaultDevice` on the native mixer works for a device with a quote or a
+  backslash in its name.
+- After the sound server goes, the native backend and mixer list nothing instead
+  of their last state, and the mixer reports its rows as gone. There is no
+  reconnect, so both have to be opened again.
+- The default device comes first in the device lists on libpulse, WASAPI and
+  CoreAudio, as `AudioBackend` says.
+- A desktop learns when a player starts or stops listening for commands.
+  `CanControl` and the other `Can` properties answer whether a handler is
+  registered, and a desktop has usually asked before `open` returns, so Plasma
+  and Quickshell could keep every button dead for the life of the player, and
+  GNOME could leave the player out. The first handler and the last one to go now
+  announce what changed, and the guide registers the handler before the first
+  state.
+- A desktop that reads a player while it publishes no longer goes back to the
+  state before. An answer built from the old state could leave after the signal
+  with the new one, and since a publish sends only what differs, the widget could
+  show a stopped player with no title until the next track.
+- A property the desktop set is in the next publish even where the player kept
+  its old value. A player that answered a request for full volume with the level
+  it already had sent nothing, and the slider stayed where it had been dragged.
+- `SessionReader` no longer starts a player that is not running. The bus launches
+  the owner of a name that has a service file, so `control` on a player that had
+  been closed brought it back and answered true. It answers false now.
+- Setting `Fullscreen` on a player with no handler registered is refused. It was
+  answered with success and went nowhere.
+
+### Changed
+- The documentation of `LatencyProfile` says what a short profile costs the rest
+  of the desktop. PipeWire runs a device at the shortest quantum any running
+  stream asks for, so `LOW` and `LOWEST` shorten it for every application playing
+  there, where the text said they could not. `AudioStream.volume` is documented
+  as the linear amplitude it is, with the conversion to the number a Linux mixer
+  shows.
 
 ## [0.4.2] - 2026-12-27
 
