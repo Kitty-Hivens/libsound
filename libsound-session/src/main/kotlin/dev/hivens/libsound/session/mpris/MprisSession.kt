@@ -538,10 +538,11 @@ internal class MprisSession private constructor(
 
     /** Answer a `Set` the player is about to be asked for, and remember that its outcome is owed. */
     private fun accept(message: MemorySegment, property: String, command: SessionCommand) {
-        // Before the command, so that the publish it leads to finds it here.
-        publishing.withLock { asked += property }
         replyEmpty(message)
-        fire(command)
+        // On the way to the handler, so that the publish it leads to finds it
+        // here and one that has nothing to do with it does not: that would send
+        // the desktop the old value before the player has heard of the new one.
+        fire(command) { publishing.withLock { asked += property } }
     }
 
     /** Writes the variant for one property, or returns false when there is no such property. */
@@ -655,7 +656,8 @@ internal class MprisSession private constructor(
      * Whether a control may be offered at all.
      *
      * CanControl answers whether anything is listening, and every other Can
-     * property is read through here so the set cannot contradict it.
+     * property of the player interface is read through here so the set cannot
+     * contradict it. The root's own two answer for the configuration.
      */
     private fun driveable(claimed: Boolean): Boolean = claimed && handlers.isNotEmpty()
 
@@ -847,11 +849,13 @@ internal class MprisSession private constructor(
     private fun readMessageString(accessor: String, message: MemorySegment): String? =
         (symbols.handle(accessor).invokeExact(message) as MemorySegment).readCString()
 
-    private fun fire(command: SessionCommand) {
+    /** Hands [command] to the handlers on the session's own thread, after [before]. */
+    private fun fire(command: SessionCommand, before: () -> Unit = {}) {
         val snapshot = handlers.toList()
         if (snapshot.isEmpty()) return
         runCatching {
             dispatch.execute {
+                before()
                 snapshot.forEach { handler ->
                     runCatching { handler(command) }
                         .onFailure { log.warn("command handler threw: {}", it.message) }

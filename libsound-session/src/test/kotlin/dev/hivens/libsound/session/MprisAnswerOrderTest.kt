@@ -76,7 +76,7 @@ class MprisAnswerOrderTest {
         // after a newer one. It starts at nothing because the default is full.
         session!!.publish(SessionState(playback = PlaybackState.PLAYING, volume = 0.0))
         for (step in 1..STEPS) {
-            ask()
+            ask(all = step % 2 == 0)
             session!!.publish(
                 SessionState(playback = PlaybackState.PLAYING, volume = step.toDouble() / STEPS),
             )
@@ -99,20 +99,22 @@ class MprisAnswerOrderTest {
     }
 
     /**
-     * Ask for everything the player interface has, without waiting.
+     * Ask for everything the player interface has, or for the volume alone,
+     * without waiting.
      *
      * Sent rather than called: a call hands its reply to the thread that made
      * it, and the place of that reply among the signals is lost on the way.
      */
-    private fun ask() {
+    private fun ask(all: Boolean) {
         val bus = checkNotNull(reader)
         Arena.ofConfined().use { call ->
             val message = checkNotNull(
-                bus.newCall(call, busName, Mpris.OBJECT_PATH, Mpris.PROPERTIES_INTERFACE, "GetAll"),
+                bus.newCall(call, busName, Mpris.OBJECT_PATH, Mpris.PROPERTIES_INTERFACE, if (all) "GetAll" else "Get"),
             )
             val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
             bus.symbols.handle("dbus_message_iter_init_append").invokeExact(message, iter) as Unit
             bus.symbols.appendString(call, iter, DBusAbi.TYPE_STRING, Mpris.PLAYER_INTERFACE)
+            if (!all) bus.symbols.appendString(call, iter, DBusAbi.TYPE_STRING, Mpris.PROP_VOLUME)
             bus.send(message)
         }
     }
@@ -125,6 +127,12 @@ class MprisAnswerOrderTest {
         Arena.ofConfined().use { call ->
             val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
             if ((symbols.handle("dbus_message_iter_init").invokeExact(message, iter) as Int) == 0) return false
+            // The answer to a question about one property is its value and nothing else.
+            if (type == DBusAbi.MESSAGE_TYPE_METHOD_RETURN && symbols.argType(iter) == DBusAbi.TYPE_VARIANT) {
+                val volume = symbols.readDouble(call, symbols.recurse(call, iter)) ?: return false
+                stated.add(Stated(volume, answer = true))
+                return true
+            }
             // A signal names the interface first, and an answer is the dictionary alone.
             if (type == DBusAbi.MESSAGE_TYPE_SIGNAL) symbols.next(iter)
             if (symbols.argType(iter) != DBusAbi.TYPE_ARRAY) return false
