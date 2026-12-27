@@ -637,6 +637,9 @@ internal object SpaAbi {
      */
     const val KEY_NODE_DONT_FALLBACK = "node.dont-fallback"
 
+    /** Set on a stream that records what a device plays, whose target is then the playback device. */
+    const val KEY_STREAM_CAPTURE_SINK = "stream.capture.sink"
+
     // -- POD types -----------------------------------------------------------
 
     const val TYPE_NONE = 1

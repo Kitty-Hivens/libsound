@@ -437,6 +437,56 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a move to a device that is not there, or that only records, is refused and asks for nothing`() {
+        val mixer = checkNotNull(mixer)
+        play()
+        val row = eventually("our own row") { mixer.streams().firstOrNull { it.applicationName == appName } }
+        val stream = GraphNode.ofApplication(appName)
+        val before = stream.target()
+        mixer.moveTo(row.id, DeviceId("libsound_pw_absent_${ProcessHandle.current().pid()}")) shouldBe false
+
+        val microphone = "libsound_pw_microphone_${ProcessHandle.current().pid()}"
+        val module = pactl("load-module", "module-null-sink", "media.class=Audio/Source/Virtual", "sink_name=$microphone")
+        try {
+            eventually("the microphone to be on the graph") {
+                checkNotNull(backend).captureDevices().firstOrNull { it.id.value == microphone }
+            }
+            mixer.moveTo(row.id, DeviceId(microphone)) shouldBe false
+        } finally {
+            pactl("unload-module", module)
+        }
+        withClue("the stream was given a target all the same") { stream.target() shouldBe before }
+    }
+
+    @Test
+    fun `a recording of what one device plays can be moved to another device that plays`() {
+        Assumptions.assumeTrue(
+            AudioTestGate.isRequired("pipewire-capture"),
+            "records a device this case makes; name pipewire-capture to run it",
+        )
+        val mixer = checkNotNull(mixer)
+        val pid = ProcessHandle.current().pid()
+        val first = checkNotNull(mixer.createVirtualSink("libsound_pw_heard_a_$pid"))
+        val second = checkNotNull(mixer.createVirtualSink("libsound_pw_heard_b_$pid"))
+        val name = "$appName recorder"
+        val recorder = ProcessBuilder("parec", "--client-name=$name", "--device=${first.value}.monitor")
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        try {
+            val row = eventually("the recording's row") {
+                mixer.streams().firstOrNull { it.applicationName == name && it.device == first }
+            }
+            mixer.moveTo(row.id, second) shouldBe true
+            eventually("the recording to follow") {
+                mixer.streams().firstOrNull { it.id == row.id && it.device == second }
+            }
+        } finally {
+            recorder.destroyForcibly().waitFor()
+        }
+    }
+
+    @Test
     fun `a device is laid out with the channels it was asked for`() {
         val mixer = checkNotNull(mixer)
         val name = "libsound_pw_six_${ProcessHandle.current().pid()}"
@@ -704,6 +754,13 @@ class PipeWireMixerTest {
      */
     private fun meterThreads(): Int =
         Thread.getAllStackTraces().keys.count { it.name == "libsound-pipewire-meter" && it.isAlive }
+
+    /** The desktop's own client, for a device or an answer that is not this library's. */
+    private fun pactl(vararg words: String): String {
+        val process = ProcessBuilder(listOf("pactl") + words).redirectErrorStream(true).start()
+        return process.inputStream.bufferedReader().use { it.readText() }.trim()
+            .also { process.waitFor(5, TimeUnit.SECONDS) }
+    }
 
     private fun <T : Any> eventually(what: String, produce: () -> T?): T {
         val deadline = System.nanoTime() + APPEAR_TIMEOUT_NANOS

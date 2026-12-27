@@ -34,6 +34,9 @@ internal class GraphNode private constructor(private val key: String, private va
         shouldBeAt(*volumes)
     }
 
+    /** Where somebody asked for this stream to be, as the session manager reads it, or null where nobody did. */
+    fun target(): String? = Regex("\"subject\": ${id()}, \"key\": \"target.object\"[^}]*").find(run("pw-dump"))?.value
+
     private fun id(): String =
         checkNotNull(Regex("\"id\": (\\d+)").find(dumped())) { "a node with no id" }.groupValues[1]
 

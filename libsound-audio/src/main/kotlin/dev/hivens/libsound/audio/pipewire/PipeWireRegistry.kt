@@ -1099,10 +1099,21 @@ internal class PipeWireRegistry private constructor(
      * instead would be a second policy running beside the one the desktop
      * already has, and the two would disagree the first time anything else
      * moved.
+     *
+     * False, with nothing written, for a device the graph has not got or has
+     * only in the other direction. The metadata takes any name, and the session
+     * manager answers one it cannot find by linking the stream to the default,
+     * so writing it would take the stream off the device it is on.
      */
     fun moveStream(serial: Long, device: String): Boolean {
-        val node = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial } ?: return false
-        return setMetadata(node.key, SpaAbi.METADATA_KEY_TARGET_OBJECT, null, device)
+        val (id, stream) = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial } ?: return false
+        val recordsPlayback = stream.properties[SpaAbi.KEY_STREAM_CAPTURE_SINK]?.let { it == "true" || it == "1" } ?: false
+        val wanted = if (recordsPlayback) setOf(StreamDirection.PLAYBACK) else stream.directions
+        val there = nodes.values.any { node ->
+            !node.isStream && node.name == device && node.directions.any { it in wanted }
+        }
+        if (!there) return false
+        return setMetadata(id, SpaAbi.METADATA_KEY_TARGET_OBJECT, null, device)
     }
 
     /**
