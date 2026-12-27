@@ -33,6 +33,9 @@ private const val CONCURRENT_READERS = 8
 /** Generous: a wait for the server to act on a new default, not a timeout. */
 private const val DEFAULT_TIMEOUT_NANOS = 5_000_000_000L
 
+/** What an open may take to return once it has looked for a close for the last time. */
+private const val RETURN_NANOS = 1_000_000L
+
 private object PulseFixture {
     var backend: AudioBackend? = null
 
@@ -417,13 +420,37 @@ class PulseBackendTest {
     @Test
     fun `a sink closed while it opens leaves no stream behind`() {
         val name = "$APP_NAME raced ${System.nanoTime()}"
-        closeWhileOpening { checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name)) }
+        val raced = mutableListOf<RacedSink>()
+        closeWhileOpening {
+            RacedSink(checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name))).also { raced += it }
+        }
+        raced.count { it.isOpen || it.format != null } shouldBe 0
+        withClue("opens that returned on a sink that was closed") { raced.count { it.openedClosed } shouldBe 0 }
         checkNotNull(PulseMixer.openOrNull(APP_NAME)).use { mixer ->
             val deadline = System.nanoTime() + 5_000_000_000L
             while (mixer.streams().any { it.applicationName == name }) {
                 check(System.nanoTime() < deadline) { "a stream nobody owns is still on the server" }
                 Thread.sleep(50)
             }
+        }
+    }
+
+    /** Notes an open that returned although a close had been and gone. */
+    private class RacedSink(private val sink: AudioSink) : AudioSink by sink {
+        @Volatile
+        private var closedAt: Long? = null
+
+        var openedClosed = false
+            private set
+
+        override fun open(format: AudioFormat) {
+            sink.open(format)
+            openedClosed = closedAt?.let { System.nanoTime() - it > RETURN_NANOS } ?: false
+        }
+
+        override fun close() {
+            sink.close()
+            closedAt = System.nanoTime()
         }
     }
 

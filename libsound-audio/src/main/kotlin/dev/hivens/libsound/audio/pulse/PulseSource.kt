@@ -101,7 +101,10 @@ internal class PulseSource(
 
     private val closed = AtomicBoolean(false)
 
-    /** Guards the stream pointer swap, so a disconnect happens exactly once. */
+    /**
+     * Guards the stream pointer swap, so a disconnect happens exactly once, and
+     * the format an open leaves beside it against a close that runs meanwhile.
+     */
     private val streamLock = Any()
 
     /** Last real reading of the capture position, held so a failed query cannot report zero. */
@@ -307,7 +310,12 @@ internal class PulseSource(
             }
         }
 
-        openFormat = format
+        synchronized(streamLock) {
+            // A close that has been here already cleared it, and set now it
+            // would stay behind on a closed source.
+            if (closed.get()) throw AudioException("source is closed")
+            openFormat = format
+        }
         // What the server settled on, read back for the same reason the
         // playback side reads its own: a request is a request, and a consumer
         // that has to explain the latency it is seeing needs the number that
@@ -322,6 +330,9 @@ internal class PulseSource(
         // The contract's first rule: open starts the device. A consumer that
         // wants the microphone open and silent stops immediately after.
         cork(false)
+        // A close since then took the stream with it, and an open that returned
+        // would say there is one.
+        if (closed.get()) throw AudioException("source is closed")
         log.info(
             "capture open: {} asked for {} ms fragments, granted {} ms ({} bytes){}",
             format, targetNanos / 1_000_000, grantedFragment / 1_000_000, granted,
@@ -474,7 +485,7 @@ internal class PulseSource(
         disconnectStream()
         leftover = ByteArray(0)
         leftoverOffset = 0
-        openFormat = null
+        synchronized(streamLock) { openFormat = null }
     }
 
     // -- internals ------------------------------------------------------------

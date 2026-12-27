@@ -25,6 +25,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -77,10 +78,14 @@ class PulsePerStreamCaptureTest {
 
     @Test
     fun `one application's output is recorded, and nothing else`() {
+        (Capability.PER_STREAM_CAPTURE in checkNotNull(backend).capabilities) shouldBe true
+        whilePlaying(::recordAndExpectSound)
+    }
+
+    /** Runs [body] with the id of a stream of our own, a tone nobody hears. */
+    private fun whilePlaying(body: (StreamId) -> Unit) {
         val backend = checkNotNull(backend)
         val mixer = checkNotNull(mixer)
-        (Capability.PER_STREAM_CAPTURE in backend.capabilities) shouldBe true
-
         val quiet = checkNotNull(mixer.createVirtualSink("libsound_capture_target_${ProcessHandle.current().pid()}")) {
             "the server refused a null sink to play into"
         }
@@ -100,11 +105,60 @@ class PulsePerStreamCaptureTest {
             val id = eventually("our own stream in the mixer") {
                 mixer.streams().firstOrNull { it.applicationName == appName && it.isOurs }?.id
             }
-            recordAndExpectSound(id)
+            body(id)
         } finally {
             playing.set(false)
             player.join(5_000)
             runCatching { sink.close() }
+        }
+    }
+
+    @Test
+    fun `a recording closed while it opens leaves nothing behind`() = whilePlaying { id ->
+        val reader = "$appName raced"
+        val config = SourceConfig(applicationName = reader, captureStream = id)
+        fun source() = checkNotNull(backend).createSource(config)
+        val openNanos = source().use {
+            val before = System.nanoTime()
+            it.open(format)
+            System.nanoTime() - before
+        }
+        // A close at a different moment of each open, from its first line to
+        // after its last.
+        val raced = (0 until RACES).map { round ->
+            val source = RacedSource(source())
+            val closer = thread {
+                val at = System.nanoTime() + openNanos * round * 5 / (RACES * 4)
+                while (System.nanoTime() < at) Thread.onSpinWait()
+                source.close()
+            }
+            runCatching { source.open(format) }
+            closer.join()
+            source
+        }
+        raced.count { it.isOpen || it.format != null } shouldBe 0
+        withClue("opens that returned on a source that was closed") { raced.count { it.openedClosed } shouldBe 0 }
+        eventually<Boolean>("a server without the recordings") {
+            true.takeIf { checkNotNull(mixer).streams().none { it.applicationName == reader } }
+        }
+    }
+
+    /** Notes an open that returned although a close had been and gone. */
+    private class RacedSource(private val source: AudioSource) : AudioSource by source {
+        @Volatile
+        private var closedAt: Long? = null
+
+        var openedClosed = false
+            private set
+
+        override fun open(format: AudioFormat) {
+            source.open(format)
+            openedClosed = closedAt?.let { System.nanoTime() - it > RETURN_NANOS } ?: false
+        }
+
+        override fun close() {
+            source.close()
+            closedAt = System.nanoTime()
         }
     }
 
@@ -350,5 +404,10 @@ class PulsePerStreamCaptureTest {
 
         /** Long enough for the server to list a stream it accepted. */
         const val METER_SETTLE_MILLIS = 1_000L
+
+        const val RACES = 40
+
+        /** What an open may take to return once it has looked for a close for the last time. */
+        const val RETURN_NANOS = 1_000_000L
     }
 }
