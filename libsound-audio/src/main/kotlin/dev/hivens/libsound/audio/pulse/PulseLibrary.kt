@@ -118,6 +118,9 @@ internal class PulseLibrary private constructor(
             Triple("pa_context_set_sink_mute_by_name", ADDR, listOf(ADDR, ADDR, I32, ADDR, ADDR)),
             Triple("pa_context_set_source_volume_by_name", ADDR, listOf(ADDR, ADDR, ADDR, ADDR, ADDR)),
             Triple("pa_context_set_source_mute_by_name", ADDR, listOf(ADDR, ADDR, I32, ADDR, ADDR)),
+            // One device by name, for the value a setter is about to replace.
+            Triple("pa_context_get_sink_info_by_name", ADDR, listOf(ADDR, ADDR, ADDR, ADDR)),
+            Triple("pa_context_get_source_info_by_name", ADDR, listOf(ADDR, ADDR, ADDR, ADDR)),
             Triple("pa_context_set_default_sink", ADDR, listOf(ADDR, ADDR, ADDR, ADDR)),
             Triple("pa_context_set_default_source", ADDR, listOf(ADDR, ADDR, ADDR, ADDR)),
 

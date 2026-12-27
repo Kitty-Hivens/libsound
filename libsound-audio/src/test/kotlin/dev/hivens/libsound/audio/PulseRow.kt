@@ -62,7 +62,7 @@ internal class PulseRow private constructor(
             Assumptions.assumeTrue(remembers, "this server does not remember a volume per application")
         }
 
-        private fun pactl(vararg words: String): String {
+        fun pactl(vararg words: String): String {
             val process = ProcessBuilder(listOf("pactl") + words).redirectErrorStream(true)
                 .apply { environment()["LC_ALL"] = "C" }
                 .start()

@@ -210,6 +210,10 @@ internal class PulseMixer private constructor(
     @Volatile
     private var deviceLookupComplete = false
 
+    /** The last device any walk or lookup was answered with, which [deviceNow] reads. */
+    @Volatile
+    private var lastDeviceRow: DeviceRow? = null
+
     /**
      * Devices this process created, by the name they were given.
      *
@@ -397,7 +401,7 @@ internal class PulseMixer private constructor(
         if (closed.get()) return false
         val row = deviceRow(device) ?: return false
         return roundTrip.withLock {
-            rememberDeviceVolume(device, row)
+            rememberDeviceVolume(row)
             applyDeviceVolume(device, row, volume)
         }
     }
@@ -406,7 +410,7 @@ internal class PulseMixer private constructor(
         if (closed.get()) return false
         val row = deviceRow(device) ?: return false
         return roundTrip.withLock {
-            rememberDeviceMute(device, row)
+            rememberDeviceMute(row)
             applyDeviceMute(device, row, muted)
         }
     }
@@ -465,16 +469,18 @@ internal class PulseMixer private constructor(
     override fun setDevicePort(device: DeviceId, port: String): Boolean {
         if (closed.get()) return false
         val row = deviceRow(device) ?: return false
-        rememberDevicePort(device, row)
         val symbol = when (row.device.direction) {
             StreamDirection.PLAYBACK -> "pa_context_set_sink_port_by_name"
             StreamDirection.CAPTURE -> "pa_context_set_source_port_by_name"
         }
-        return awaitControl { call, token ->
-            lib.handle(symbol).invokeExact(
-                pulse.context, call.allocateUtf8(device.value), call.allocateUtf8(port),
-                successStub, token,
-            ) as MemorySegment
+        return roundTrip.withLock {
+            rememberDevicePort(row)
+            awaitControl { call, token ->
+                lib.handle(symbol).invokeExact(
+                    pulse.context, call.allocateUtf8(device.value), call.allocateUtf8(port),
+                    successStub, token,
+                ) as MemorySegment
+            }
         }
     }
 
@@ -838,6 +844,34 @@ internal class PulseMixer private constructor(
         return deviceRows[device.value]
     }
 
+    /**
+     * One device as the server describes it now, or null for one that is gone.
+     * Caller holds [roundTrip].
+     *
+     * What a setter reads before it records the value it replaces. The mixer
+     * hears about streams and not about devices, so [deviceRows] can be as old
+     * as the mixer is, and a value recorded from there puts back something a
+     * person has changed since.
+     */
+    private fun deviceNow(row: DeviceRow): AudioDevice? {
+        val (symbol, stub) = when (row.device.direction) {
+            StreamDirection.PLAYBACK -> "pa_context_get_sink_info_by_name" to sinkStub
+            StreamDirection.CAPTURE -> "pa_context_get_source_info_by_name" to sourceStub
+        }
+        return pulse.locked {
+            Arena.ofConfined().use { call ->
+                lastDeviceRow = null
+                deviceLookupComplete = false
+                val op = lib.handle(symbol).invokeExact(
+                    pulse.context, call.allocateUtf8(row.device.id.value), stub, beginRoundTrip(),
+                ) as MemorySegment
+                if (op.address() == 0L) return@locked null
+                pulse.releaseOperation(op)
+                if (!awaitFlag { deviceLookupComplete }) null else lastDeviceRow?.device
+            }
+        }
+    }
+
     private fun applyDeviceVolume(device: DeviceId, row: DeviceRow, volume: Float): Boolean {
         // Stereo where the count is not usable, which is the same fallback the
         // stream side takes and for the same reason: one channel of two is a
@@ -871,22 +905,24 @@ internal class PulseMixer private constructor(
         }
     }
 
-    private fun rememberDeviceVolume(device: DeviceId, row: DeviceRow) {
-        if (originalDeviceVolumes.containsKey(device.value)) return
-        originalDeviceVolumes.putIfAbsent(device.value, row.device.volume ?: return)
+    private fun rememberDeviceVolume(row: DeviceRow) {
+        val name = row.device.id.value
+        if (originalDeviceVolumes.containsKey(name)) return
+        originalDeviceVolumes.putIfAbsent(name, deviceNow(row)?.volume ?: return)
     }
 
-    private fun rememberDeviceMute(device: DeviceId, row: DeviceRow) {
-        if (originalDeviceMutes.containsKey(device.value)) return
-        originalDeviceMutes.putIfAbsent(device.value, row.device.muted ?: return)
+    private fun rememberDeviceMute(row: DeviceRow) {
+        val name = row.device.id.value
+        if (originalDeviceMutes.containsKey(name)) return
+        originalDeviceMutes.putIfAbsent(name, deviceNow(row)?.muted ?: return)
     }
 
     /**
      * The profile a card is on, before this process replaces it.
      *
-     * A round trip, unlike the device values, which the last walk already
-     * cached. Worth it: this runs once per card per process, and a profile
-     * recorded from a stale cache is the wrong one to put back.
+     * A round trip, like the device values. Worth it: this runs once per card
+     * per process, and a profile recorded from a stale cache is the wrong one
+     * to put back.
      */
     private fun rememberCardProfile(card: CardId) {
         if (originalCardProfiles.containsKey(card.value)) return
@@ -894,9 +930,10 @@ internal class PulseMixer private constructor(
         originalCardProfiles.putIfAbsent(card.value, active)
     }
 
-    private fun rememberDevicePort(device: DeviceId, row: DeviceRow) {
-        if (originalDevicePorts.containsKey(device.value)) return
-        originalDevicePorts.putIfAbsent(device.value, row.device.activePort ?: return)
+    private fun rememberDevicePort(row: DeviceRow) {
+        val name = row.device.id.value
+        if (originalDevicePorts.containsKey(name)) return
+        originalDevicePorts.putIfAbsent(name, deviceNow(row)?.activePort ?: return)
     }
 
     // -- control, each waiting for the server's own answer ----------------------
@@ -1070,10 +1107,12 @@ internal class PulseMixer private constructor(
             // The whole row, not only the name: a control needs the facility to
             // call into and the channel count to send, and a restore needs the
             // value that was there first.
-            deviceRows[device.id.value] = DeviceRow(
+            val row = DeviceRow(
                 device,
                 reader.channels(info.reinterpret(PulseAbi.SINK_INFO_HEAD), PulseAbi.SINK_INFO_VOLUME),
             )
+            deviceRows[device.id.value] = row
+            lastDeviceRow = row
         }.onFailure { log.warn("sink callback threw: {}", it.message) }
     }
 
@@ -1090,10 +1129,12 @@ internal class PulseMixer private constructor(
             val index = info.reinterpret(PulseAbi.SOURCE_INFO_HEAD)
                 .get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_INFO_INDEX)
             sourceNames[index] = device.id.value
-            deviceRows[device.id.value] = DeviceRow(
+            val row = DeviceRow(
                 device,
                 reader.channels(info.reinterpret(PulseAbi.SOURCE_INFO_HEAD), PulseAbi.SOURCE_INFO_VOLUME),
             )
+            deviceRows[device.id.value] = row
+            lastDeviceRow = row
         }.onFailure { log.warn("source callback threw: {}", it.message) }
     }
 

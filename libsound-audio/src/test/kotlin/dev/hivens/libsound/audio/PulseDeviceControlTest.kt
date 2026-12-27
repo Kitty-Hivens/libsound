@@ -94,10 +94,28 @@ class PulseDeviceControlTest {
         throw AssertionError("the server never reported: $what\nwhat it did report:\n$seen\npactl:\n$pactl")
     }
 
+    /** The device called [name] as `pactl` describes it, which asks the server and not this library. */
+    private fun listed(): String? = PulseRow.pactl("list", "sinks").split("Sink #")
+        .firstOrNull { "Name: $name\n" in it }
+
+    /** Every channel of it, in the server's own numbers. */
+    private fun levels(): List<Int> {
+        val line = listed().orEmpty().lines().firstOrNull { it.trim().startsWith("Volume:") }.orEmpty()
+        return Regex(": +(\\d+) /").findAll(line).map { it.groupValues[1].toInt() }.toList()
+    }
+
+    private fun levelsAre(vararg expected: Int): Boolean {
+        val levels = levels()
+        return levels.size == expected.size && levels.zip(expected.toList()).all { (seen, meant) -> abs(seen - meant) <= 2 }
+    }
+
     private companion object {
         /** Generous: this is a wait for another connection to catch up, not a timeout. */
         const val SETTLE_TIMEOUT_NANOS = 5_000_000_000L
         const val SETTLE_POLL_MILLIS = 50L
+
+        /** Long enough for the session manager to have had its say about a device that just appeared. */
+        const val ADOPTION_MILLIS = 1_000L
     }
 
     @Test
@@ -203,6 +221,29 @@ class PulseDeviceControlTest {
         // restoreAll removes what this process created before it restores
         // anything, so the device is gone rather than merely restored.
         eventually("the device gone") { devices().none { it.id == id } }
+    }
+
+    @Test
+    fun `a device goes back to what it was when it was set, not to what it was when the mixer opened`() {
+        // Made by one mixer and set by another: a restore removes the devices
+        // of its own first, and there would be nothing left to read.
+        val id = checkNotNull(checkNotNull(mixer).createVirtualSink(name))
+        Thread.sleep(ADOPTION_MILLIS)
+        checkNotNull(VolumeMixers.open("libsound device test late")).use { late ->
+            // What a person does in the desktop's mixer meanwhile.
+            PulseRow.pactl("set-sink-volume", name, "26214")
+            PulseRow.pactl("set-sink-mute", name, "1")
+            eventually("the device where the person put it") { levelsAre(26214, 26214) && "Mute: yes" in listed().orEmpty() }
+
+            late.setDeviceVolume(id, 0.9f) shouldBe true
+            late.setDeviceMuted(id, false) shouldBe true
+            eventually("the device where the mixer put it") { !levelsAre(26214, 26214) && "Mute: no" in listed().orEmpty() }
+
+            late.restoreAll()
+            eventually("the device back where the person put it") {
+                levelsAre(26214, 26214) && "Mute: yes" in listed().orEmpty()
+            }
+        }
     }
 
     @Test
