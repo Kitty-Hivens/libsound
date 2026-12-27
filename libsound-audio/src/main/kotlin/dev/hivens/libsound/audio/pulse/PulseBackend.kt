@@ -229,7 +229,8 @@ internal class PulseBackend private constructor(
                 if (op.address() == 0L) return@locked emptyList()
                 pulse.releaseOperation(op)
                 if (!awaitFlag { collectComplete }) return@locked emptyList()
-                collected.map { it.copy(isDefault = it.id.value == default) }
+                // A stable sort, so the rest stay as the server lists them.
+                collected.map { it.copy(isDefault = it.id.value == default) }.sortedByDescending { it.isDefault }
             }
         }
     }
@@ -358,7 +359,8 @@ internal class PulseBackend private constructor(
                 if (op.address() == 0L) return@locked emptyList()
                 pulse.releaseOperation(op)
                 if (!awaitFlag { collectComplete }) return@locked emptyList()
-                collected.map { it.copy(isDefault = it.id.value == default) }
+                // A stable sort, so the rest stay as the server lists them.
+                collected.map { it.copy(isDefault = it.id.value == default) }.sortedByDescending { it.isDefault }
             }
         }
     }

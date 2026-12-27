@@ -105,6 +105,7 @@ class CoreAudioBackendTest {
         val devices = backend.devices()
         (default.id in devices.map { it.id }) shouldBe true
         devices.count { it.isDefault } shouldBe 1
+        devices.first().isDefault shouldBe true
     }
 
     @Test

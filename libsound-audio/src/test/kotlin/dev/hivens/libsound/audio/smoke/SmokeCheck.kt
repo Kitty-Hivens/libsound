@@ -90,6 +90,7 @@ private fun devices(backend: AudioBackend) {
     check("devices() returns at least one device", devices.isNotEmpty())
     check("every device has a non-blank name", devices.all { it.name.isNotBlank() })
     check("exactly one device is the default", devices.count { it.isDefault } == 1)
+    check("the default device is listed first", devices.firstOrNull()?.isDefault == true)
     check("defaultDevice() agrees with the list", backend.defaultDevice()?.isDefault == true)
 }
 

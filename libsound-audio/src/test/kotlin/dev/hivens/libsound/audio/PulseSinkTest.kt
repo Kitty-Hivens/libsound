@@ -29,6 +29,9 @@ private const val APP_NAME = "libsound contract suite"
 
 private const val CONCURRENT_READERS = 8
 
+/** Generous: a wait for the server to act on a new default, not a timeout. */
+private const val DEFAULT_TIMEOUT_NANOS = 5_000_000_000L
+
 private object PulseFixture {
     var backend: AudioBackend? = null
 
@@ -222,6 +225,60 @@ class PulseBackendTest {
         (default.id in devices.map { it.id }) shouldBe true
         devices.single { it.id == default.id }.isDefault shouldBe true
         devices.count { it.isDefault } shouldBe 1
+    }
+
+    @Test
+    fun `the default device is listed first, and the rest keep the server's order`() {
+        // Made the default after the machine's own devices were there, so in the
+        // server's own order neither of the two comes first.
+        val backend = checkNotNull(PulseFixture.backend)
+        val name = "libsound_order_${ProcessHandle.current().pid()}_${System.nanoTime()}"
+        val sinkBefore = defaultOf("Sink")
+        val sourceBefore = defaultOf("Source")
+        val modules = mutableListOf<String>()
+        try {
+            modules += PulseRow.pactl("load-module", "module-null-sink", "sink_name=${name}_a").trim()
+            modules += PulseRow.pactl("load-module", "module-null-sink", "sink_name=${name}_b").trim()
+            // A source of its own and not a monitor, which pipewire-pulse does
+            // not report as the default input.
+            modules += PulseRow.pactl(
+                "load-module", "module-remap-source", "source_name=${name}_in", "master=${name}_a.monitor",
+            ).trim()
+            makeDefault("Sink", "${name}_b")
+            makeDefault("Source", "${name}_in")
+
+            shouldSettleAs({ defaultFirst("sinks", "${name}_b") }) { backend.devices().map { it.id.value } }
+            shouldSettleAs({ defaultFirst("sources", "${name}_in") }) { backend.captureDevices().map { it.id.value } }
+        } finally {
+            sinkBefore?.let { PulseRow.pactl("set-default-sink", it) }
+            sourceBefore?.let { PulseRow.pactl("set-default-source", it) }
+            modules.asReversed().forEach { PulseRow.pactl("unload-module", it) }
+        }
+    }
+
+    private fun defaultOf(kind: String): String? =
+        Regex("Default $kind: (\\S+)").find(PulseRow.pactl("info"))?.groupValues?.get(1)
+
+    /** Asked again until it holds, because a device can be loaded a moment before it can be chosen. */
+    private fun makeDefault(kind: String, name: String) {
+        val deadline = System.nanoTime() + DEFAULT_TIMEOUT_NANOS
+        while (defaultOf(kind) != name && System.nanoTime() < deadline) {
+            PulseRow.pactl("set-default-${kind.lowercase()}", name)
+            Thread.sleep(100)
+        }
+        defaultOf(kind) shouldBe name
+    }
+
+    /** What the server lists, in its order, with [default] taken to the front. */
+    private fun defaultFirst(list: String, default: String): List<String> {
+        val names = PulseRow.pactl("list", list, "short").lines().mapNotNull { it.split('\t').getOrNull(1) }
+        return listOf(default) + (names - default)
+    }
+
+    private fun shouldSettleAs(expected: () -> List<String>, seen: () -> List<String>) {
+        val deadline = System.nanoTime() + DEFAULT_TIMEOUT_NANOS
+        while (seen() != expected() && System.nanoTime() < deadline) Thread.sleep(50)
+        seen() shouldBe expected()
     }
 
     @Test

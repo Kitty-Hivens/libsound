@@ -101,7 +101,8 @@ internal class CoreAudioBackend private constructor(
                 name = stringProperty(id, CoreAudioAbi.PROPERTY_NAME) ?: uid,
                 isDefault = id == default,
             )
-        }
+            // A stable sort, so the rest stay as the system lists them.
+        }.sortedByDescending { it.isDefault }
     }
 
     override fun defaultDevice(): AudioDevice? = devices().firstOrNull { it.isDefault }

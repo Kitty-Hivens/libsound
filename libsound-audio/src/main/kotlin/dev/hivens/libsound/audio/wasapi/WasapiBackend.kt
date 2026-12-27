@@ -107,7 +107,8 @@ internal class WasapiBackend private constructor(
                     } finally {
                         com.release(device)
                     }
-                }
+                    // A stable sort, so the rest stay as the system lists them.
+                }.sortedByDescending { it.isDefault }
             } finally {
                 com.release(collection)
             }
