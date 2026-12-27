@@ -45,6 +45,13 @@ Same run as above. Nothing extra to type.
 anywhere: wine answers `E_NOTIMPL`, so the path is written and unproven. On real
 hardware it either delivers events or it does not.
 
+A sink in a volume group listens to its own session through the same call, which
+is how an application hears that somebody moved its slider or muted it. The smoke
+check opens such groups, and moves and mutes them itself. The other half needs a
+hand: play through a sink with a `volumeGroup`, move its row in `sndvol`, press
+the mute under it, and see whether `onVolumeChanged` and `onMutedChanged` report
+it, and whether the slider stays under the pointer while it is dragged.
+
 What to look for in the output: anything naming session notification, and any
 `WARN` line at all. A run where the mixer suite passes and says nothing about
 notifications is itself an answer worth sending.

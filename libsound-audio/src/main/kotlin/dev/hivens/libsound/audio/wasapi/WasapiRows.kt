@@ -19,7 +19,7 @@ internal class WasapiRows {
     private var leftMuted = false
 
     /** Whether every row is muted, so that one that opens beside them has to be. */
-    fun areMuted(): Boolean = if (open.isEmpty()) leftMuted else open.all { it.isMuted() }
+    fun areMuted(): Boolean = if (open.isEmpty()) leftMuted else open.all { it.isRowMuted() }
 
     fun join(sink: WasapiSink) {
         open.addIfAbsent(sink)

@@ -13,6 +13,7 @@ import dev.hivens.libsound.SampleId
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.audio.BufferRequests
+import dev.hivens.libsound.audio.GroupVolumes
 import dev.hivens.libsound.audio.OpenChannels
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
@@ -64,6 +65,9 @@ internal class WasapiBackend private constructor(
 
     private val channels = OpenChannels()
 
+    private val volumes = GroupVolumes()
+
+    private val sessionEvents = WasapiSessionEvents(com)
     private val rows = WasapiRows()
     private val deviceListeners = CopyOnWriteArrayList<() -> Unit>()
 
@@ -84,7 +88,7 @@ internal class WasapiBackend private constructor(
 
     override fun createSink(config: SinkConfig): AudioSink {
         BufferRequests.note(config)
-        return channels.register(WasapiSink(com, enumerator, config, SINK_CAPABILITIES, rows))
+        return channels.register(WasapiSink(com, enumerator, config, SINK_CAPABILITIES, rows, volumes, sessionEvents))
     }
 
     override fun devices(): List<AudioDevice> {
@@ -98,7 +102,7 @@ internal class WasapiBackend private constructor(
                 (0 until count).mapNotNull { index ->
                     val device = collectionItem(call, collection, index) ?: return@mapNotNull null
                     try {
-                        val id = deviceId(device) ?: return@mapNotNull null
+                        val id = com.deviceId(device) ?: return@mapNotNull null
                         AudioDevice(
                             id = DeviceId(id),
                             // Falls back to the id, which is ugly but unique;
@@ -155,6 +159,7 @@ internal class WasapiBackend private constructor(
     override fun close() {
         if (!channels.claim()) return
         channels.closeAll()
+        volumes.close()
         deviceListeners.clear()
         eventDispatch.shutdownNow()
         ignoringFailure { unregisterNotifications() }
@@ -310,20 +315,6 @@ internal class WasapiBackend private constructor(
         return if (pointer.address() == 0L) null else pointer
     }
 
-    private fun deviceId(device: MemorySegment): String? = Arena.ofConfined().use { call ->
-        val out = call.allocate(ValueLayout.ADDRESS)
-        val hr = com.method(
-            device, WasapiAbi.DEVICE_GET_ID,
-            WasapiShapes.OUT,
-        ).invokeExact(device, out) as Int
-        if (hr < 0) return@use null
-        val pointer = out.get(ValueLayout.ADDRESS, 0)
-        val id = WasapiCom.readWide(pointer)
-        // GetId hands over shell-allocated memory, and the caller owns it.
-        com.coTaskMemFree(pointer)
-        id
-    }
-
     private fun defaultDeviceId(): String? {
         com.ensureComOnThisThread()
         return Arena.ofConfined().use { call ->
@@ -336,7 +327,7 @@ internal class WasapiBackend private constructor(
             val device = out.get(ValueLayout.ADDRESS, 0)
             if (device.address() == 0L) return@use null
             try {
-                deviceId(device)
+                com.deviceId(device)
             } finally {
                 com.release(device)
             }
@@ -389,6 +380,7 @@ internal class WasapiBackend private constructor(
         /** Everything before the endpoint notification is asked for. */
         private val BASE_CAPABILITIES = Capabilities.of(
             Capability.STREAM_VOLUME,
+            Capability.VOLUME_GROUPS,
             Capability.STREAM_IDENTITY,
             Capability.DEVICE_ENUMERATION,
             Capability.DEVICE_SELECTION,
@@ -405,6 +397,7 @@ internal class WasapiBackend private constructor(
         /** A sink cannot enumerate, select or subscribe. Only the backend can. */
         private val SINK_CAPABILITIES = Capabilities.of(
             Capability.STREAM_VOLUME,
+            Capability.VOLUME_GROUPS,
             Capability.STREAM_IDENTITY,
             Capability.DEVICE_POSITION,
             // GetStreamLatency is asked as well as the padding, so the number is

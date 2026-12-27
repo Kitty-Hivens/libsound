@@ -116,11 +116,26 @@ internal object WasapiShapes {
         UpcallTarget(WasapiMixer::class.java, "onSessionDisconnected", INT),
     )
 
+    /** The same interface again, for a sink listening to its own session. */
+    val SINK_SESSION_EVENTS: List<UpcallTarget> = listOf(
+        UpcallTarget(WasapiSessionListener::class.java, "onQueryInterface", IN_OUT),
+        UpcallTarget(WasapiSessionListener::class.java, "onAddRef", SELF),
+        UpcallTarget(WasapiSessionListener::class.java, "onRelease", SELF),
+        UpcallTarget(WasapiSessionListener::class.java, "onDisplayNameChanged", IN_OUT),
+        UpcallTarget(WasapiSessionListener::class.java, "onIconPathChanged", IN_OUT),
+        UpcallTarget(WasapiSessionListener::class.java, "onSimpleVolumeChanged", VOLUME_EVENT),
+        UpcallTarget(WasapiSessionListener::class.java, "onChannelVolumeChanged", CHANNEL_VOLUME_EVENT),
+        UpcallTarget(WasapiSessionListener::class.java, "onGroupingParamChanged", IN_OUT),
+        UpcallTarget(WasapiSessionListener::class.java, "onStateChanged", INT),
+        UpcallTarget(WasapiSessionListener::class.java, "onSessionDisconnected", INT),
+    )
+
     /** `IAudioSessionNotification`, the one call that says a session appeared. */
     val SESSION_NOTIFICATION: List<UpcallTarget> = listOf(
         UpcallTarget(WasapiMixer::class.java, "onSessionCreated", OUT),
     )
 
-    /** All three, for the module's declared surface. */
-    val UPCALLS: List<UpcallTarget> = DEVICE_NOTIFICATIONS + SESSION_EVENTS + SESSION_NOTIFICATION
+    /** All four, for the module's declared surface. */
+    val UPCALLS: List<UpcallTarget> =
+        DEVICE_NOTIFICATIONS + SESSION_EVENTS + SINK_SESSION_EVENTS + SESSION_NOTIFICATION
 }

@@ -7,6 +7,7 @@ import dev.hivens.libsound.AudioStream
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.VolumeGroup
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.AudioBackends
 import dev.hivens.libsound.audio.VolumeMixers
@@ -225,6 +226,7 @@ private fun mixer(backend: AudioBackend) {
         closeWhileOpening { backend.createSink(SinkConfig(applicationName = APP)) }
         Thread.sleep(300)
         check("a sink closed while it opens leaves no row behind", mixer.streams().count { it.isOurs } == rows)
+        aSliderPerGroup(backend, mixer)
         // Everybody else's rows are read and never written: a diagnostic that
         // quietly changed the volume of whatever the tester had playing would
         // be an unpleasant surprise on a machine that is not ours.
@@ -305,6 +307,74 @@ private fun aVolumePerStream(backend: AudioBackend, mixer: VolumeMixer, first: A
     Thread.sleep(300)
     check("a stream that was closed leaves the mixer's list", ourRows().keys == before.keys)
     first.setVolume(1f)
+}
+
+/**
+ * One slider for each volume group, moved and muted from the mixer the way a
+ * person does it and heard by the sinks under it.
+ */
+private fun aSliderPerGroup(backend: AudioBackend, mixer: VolumeMixer) {
+    if (Capability.VOLUME_GROUPS !in backend.capabilities) return
+    val music = VolumeGroup("music", "Smoke music")
+    val sounds = VolumeGroup("sounds", "Smoke sounds")
+    val opened = mutableListOf<AudioSink>()
+    fun open(group: VolumeGroup): AudioSink {
+        val sink = backend.createSink(SinkConfig(applicationName = APP, volumeGroup = group)).also(opened::add)
+        val format = AudioFormat(48_000, 2)
+        sink.open(format)
+        val silence = ByteArray(format.sampleRate / 4 * format.bytesPerFrame)
+        sink.write(silence, 0, silence.size)
+        Thread.sleep(300)
+        return sink
+    }
+    fun rowsOf(group: VolumeGroup) = mixer.streams().filter {
+        it.isOurs && (it.mediaName == group.name || it.applicationName?.endsWith(group.name) == true)
+    }
+    fun AudioSink.isAt(wanted: Float) = abs(volume() - wanted) < 0.01f
+    fun rowsAreMuted(group: VolumeGroup, wanted: Boolean) =
+        rowsOf(group).let { rows -> rows.isNotEmpty() && rows.all { it.muted == wanted } }
+    try {
+        val first = open(music)
+        val row = rowsOf(music).singleOrNull()
+        check("a volume group has a row that says its name", row != null)
+        if (row == null || Capability.STREAM_CONTROL !in mixer.capabilities) return
+        mixer.setVolume(row.id, QUIET_VOLUME)
+        Thread.sleep(300)
+        check("a slider moved in the mixer is where the sink says it is", first.isAt(QUIET_VOLUME))
+        val second = open(music)
+        check("the next sink of the group starts where the slider was left", second.isAt(QUIET_VOLUME))
+        check("a sink that opens in a group leaves its slider alone", first.isAt(QUIET_VOLUME))
+        val other = open(sounds)
+        check("another group has a slider of its own", other.isAt(1f) && first.isAt(QUIET_VOLUME))
+        second.setVolume(0.5f)
+        Thread.sleep(300)
+        check("a volume set on one sink of a group is the volume of all", first.isAt(0.5f) && other.isAt(1f))
+        check("and the mixer shows it", rowsOf(music).let { rows -> rows.isNotEmpty() && rows.all { abs(it.volume - 0.5f) < 0.01f } })
+        first.setMuted(false)
+        mixer.setMuted(rowsOf(music).first().id, true)
+        Thread.sleep(300)
+        check("a slider muted in the mixer is muted where the sinks say it is", first.isMuted() && second.isMuted())
+        check("a mute leaves the volume where it was", first.isAt(0.5f) && second.isAt(0.5f))
+        check("another group is not muted with it", !other.isMuted())
+        second.setMuted(false)
+        Thread.sleep(300)
+        check("a mute taken off one sink of a group is off for all", !first.isMuted() && rowsAreMuted(music, false))
+        first.setMuted(true)
+        Thread.sleep(300)
+        check("a mute set on one sink of a group is the mute of all", second.isMuted() && rowsAreMuted(music, true))
+        first.close()
+        second.close()
+        val next = open(music)
+        check("a group comes back at its volume and as muted as it was", next.isAt(0.5f) && next.isMuted() && rowsAreMuted(music, true))
+        // The mixer on Linux remembers both for the next run of this check.
+        next.setMuted(false)
+        next.setVolume(1f)
+        Thread.sleep(300)
+    } catch (e: Throwable) {
+        check("the sinks of a group open (${e.message})", false)
+    } finally {
+        opened.asReversed().forEach { runCatching { it.close() } }
+    }
 }
 
 /** A fade at each end, so the check reports on the backend and not on a click. */

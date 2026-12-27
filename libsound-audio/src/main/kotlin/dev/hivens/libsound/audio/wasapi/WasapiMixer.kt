@@ -623,7 +623,7 @@ internal class WasapiMixer private constructor(
      * which identifier is truthful for it.
      */
     fun onQueryInterface(self: MemorySegment, iid: MemorySegment, out: MemorySegment): Int = runCatching {
-        val wanted = readGuid(iid)
+        val wanted = WasapiCom.readGuid(iid)
         val isNotification = self.address() == sessionNotification.address()
         val mine = wanted == WasapiAbi.IID_UNKNOWN ||
             wanted == if (isNotification) WasapiAbi.IID_AUDIO_SESSION_NOTIFICATION else WasapiAbi.IID_AUDIO_SESSION_EVENTS
@@ -631,16 +631,6 @@ internal class WasapiMixer private constructor(
         out.reinterpret(ADDR.byteSize()).set(ADDR, 0, self)
         WasapiAbi.S_OK
     }.getOrDefault(E_FAIL)
-
-    /** A `GUID` back into the canonical text the ABI table stores. */
-    private fun readGuid(iid: MemorySegment): String {
-        val g = iid.reinterpret(16)
-        val d1 = g.get(ValueLayout.JAVA_INT, 0).toUInt()
-        val d2 = g.get(ValueLayout.JAVA_SHORT, 4).toUShort()
-        val d3 = g.get(ValueLayout.JAVA_SHORT, 6).toUShort()
-        val tail = (0 until 8).joinToString("") { "%02X".format(g.get(ValueLayout.JAVA_BYTE, 8L + it).toInt() and 0xFF) }
-        return "%08X-%04X-%04X-%s-%s".format(d1.toInt(), d2.toInt(), d3.toInt(), tail.take(4), tail.drop(4))
-    }
 
     /** The objects live in an arena we close on teardown, after unregistering. */
     fun onAddRef(unusedSelf: MemorySegment): Int = 1
