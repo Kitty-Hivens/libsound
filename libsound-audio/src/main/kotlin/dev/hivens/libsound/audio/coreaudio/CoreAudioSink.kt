@@ -7,6 +7,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.PcmRingBuffer
 import dev.hivens.libsound.SinkConfig
+import dev.hivens.libsound.audio.GroupVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -48,8 +49,10 @@ internal class CoreAudioSink(
     private val lib: CoreAudioLibrary,
     private val config: SinkConfig,
     override val capabilities: Capabilities,
+    /** The volume and the mute, which are the group's for a sink in one. */
+    private val slider: GroupVolume,
     private val deviceIdOf: (String) -> Int?,
-) : AudioSink {
+) : AudioSink, GroupVolume.Member {
 
     private val log = LoggerFactory.getLogger("libsound.CoreAudio")
 
@@ -80,9 +83,6 @@ internal class CoreAudioSink(
 
     @Volatile
     private var running = false
-
-    @Volatile
-    private var volumeValue = 1f
 
     /**
      * Frames of real audio the callback has handed to the device.
@@ -294,12 +294,13 @@ internal class CoreAudioSink(
         // line found no unit to dispose of, and has freed the callback this one
         // would be started with.
         val late = synchronized(unitLock) {
-            closed.get().also {
-                if (!it) {
-                    unit = fresh
-                    openFormat = format
-                }
+            val ended = closed.get()
+            if (!ended) {
+                unit = fresh
+                openFormat = format
+                slider.join(this)
             }
+            ended
         }
         if (late) {
             ignoringFailure { lib.handle("AudioComponentInstanceDispose").invokeExact(fresh) as Int }
@@ -396,12 +397,24 @@ internal class CoreAudioSink(
      */
     override fun underrunCount(): Long = underruns.get()
 
-    override fun setVolume(volume: Float) {
-        volumeValue = volume.coerceIn(0f, 1f)
-        applyVolume()
-    }
+    /** Under the slider's monitor, which is taken before [unitLock] and never after it. */
+    override fun setVolume(volume: Float) = synchronized(slider) { slider.set(volume.coerceIn(0f, 1f)) }
 
-    override fun volume(): Float = volumeValue
+    override fun volume(): Float = slider.volume ?: 1f
+
+    /** The gain at nothing, since the unit has no mute of its own. */
+    override fun setMuted(muted: Boolean) = synchronized(slider) { slider.setMuted(muted) }
+
+    override fun isMuted(): Boolean = slider.muted ?: false
+
+    override fun play(volume: Float) = applyVolume()
+
+    override fun mute(muted: Boolean) = applyVolume()
+
+    /** Never called, for want of a mixer somebody else could move it in. The same goes for [muteChanged]. */
+    override fun moved(volume: Float) = Unit
+
+    override fun muteChanged(muted: Boolean) = Unit
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -547,7 +560,7 @@ internal class CoreAudioSink(
     private fun applyVolume() = withUnit(Unit) { current ->
         val rc = lib.handle("AudioUnitSetParameter").invokeExact(
             current, CoreAudioAbi.HAL_PARAM_VOLUME,
-            CoreAudioAbi.SCOPE_GLOBAL, CoreAudioAbi.ELEMENT_OUTPUT, volumeValue, 0,
+            CoreAudioAbi.SCOPE_GLOBAL, CoreAudioAbi.ELEMENT_OUTPUT, if (isMuted()) 0f else volume(), 0,
         ) as Int
         // Best effort by contract: a unit that refuses its own gain parameter is
         // not a reason to fail a call the caller cannot do anything about.
@@ -561,6 +574,7 @@ internal class CoreAudioSink(
             held
         }
         running = false
+        slider.leave(this)
         if (current.address() == 0L) return
         runCatching {
             lib.handle("AudioOutputUnitStop").invokeExact(current) as Int

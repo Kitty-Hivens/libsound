@@ -12,6 +12,7 @@ import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.assertThrows
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -479,6 +480,46 @@ public abstract class AudioSinkContract {
             sink.volume() shouldBe 1f
             sink.setVolume(0.5f)
             sink.volume() shouldBe 0.5f
+        }
+    }
+
+    @Test
+    public fun `a mute leaves the volume alone and holds over a reopen`() {
+        newSink().use { sink ->
+            sink.isMuted() shouldBe false
+            sink.setVolume(0.5f)
+            sink.setMuted(true)
+            sink.open(format)
+            withClue("muted before the open") { sink.isMuted() shouldBe true }
+            sink.volume() shouldBe 0.5f
+
+            sink.open(format)
+            withClue("after a reopen") { sink.isMuted() shouldBe true }
+            // A volume set meanwhile is where the sink comes back to, and does
+            // not bring it back by itself.
+            sink.setVolume(0.75f)
+            sink.isMuted() shouldBe true
+            sink.setMuted(false)
+            sink.isMuted() shouldBe false
+            sink.volume() shouldBe 0.75f
+        }
+    }
+
+    @Test
+    public fun `a muted sink goes on playing, and nobody else hears of what was set here`() {
+        // Not a pause. A consumer's clock rides on the position, and a video
+        // whose sound was muted has to go on.
+        newSink().use { sink ->
+            val told = CopyOnWriteArrayList<Any>()
+            sink.onVolumeChanged(told::add)
+            sink.onMutedChanged(told::add)
+            sink.open(format)
+            sink.setMuted(true)
+            sink.setVolume(0.5f)
+            writeHalfSecond(sink)
+            advance(sink, halfSecondFrames() / 2)
+            sink.framePosition() shouldBeGreaterThan 0L
+            withClue("the application was told of its own change") { told.isEmpty() shouldBe true }
         }
     }
 

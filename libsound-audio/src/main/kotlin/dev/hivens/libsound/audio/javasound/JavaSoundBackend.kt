@@ -12,6 +12,8 @@ import dev.hivens.libsound.SampleId
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.audio.BufferRequests
+import dev.hivens.libsound.audio.GroupVolume
+import dev.hivens.libsound.audio.GroupVolumes
 import dev.hivens.libsound.audio.OpenChannels
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem
@@ -56,6 +58,8 @@ internal class JavaSoundBackend private constructor(
 
     private val channels = OpenChannels()
 
+    private val volumes = GroupVolumes()
+
     /** The backend's own depth, held to the same rule a config's is. */
     private val ownBufferNanos: Long? = bufferNanos?.let(BufferLimits::hold)
         .also { BufferRequests.note(bufferNanos, it) }
@@ -76,6 +80,7 @@ internal class JavaSoundBackend private constructor(
         return channels.register(
             JavaSoundSink(
                 bufferNanos = config.effectiveBufferNanos ?: ownBufferNanos ?: JavaSoundSink.DEFAULT_BUFFER_NANOS,
+                slider = volumes.of(config) ?: GroupVolume(),
             ),
         )
     }
@@ -117,6 +122,7 @@ internal class JavaSoundBackend private constructor(
     override fun close() {
         if (!channels.claim()) return
         channels.closeAll()
+        volumes.close()
     }
 
     internal companion object {
