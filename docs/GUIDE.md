@@ -81,9 +81,13 @@ address. Without them you are an anonymous client labelled with the JVM's
 process name.
 
 **`write` blocks until the device has taken the bytes.** That is the whole
-pacing mechanism, and it is why a write loop needs no timer. The one escape from
-a write that will never drain -- a stopped device, a server that died -- is
-`close`, and it is guaranteed to work: every backend is tested for it.
+pacing mechanism, and it is why a write loop needs no timer. A device you
+stopped takes nothing, so a write against it waits until you start it again. A
+server that died takes nothing either, and there the backends differ: PipeWire,
+libpulse and WASAPI hear of it and the write throws `AudioException`, while on
+CoreAudio and the JavaSound fallback it goes on waiting. A `read` does the same
+on the backends that record. `close` ends the wait in every one of these cases,
+and every backend is tested for it.
 
 ## Handing PCM over
 
@@ -262,16 +266,25 @@ if (Capability.REALTIME_THREAD !in sink.capabilities) {
 return sink
 ```
 
-**A profile is a request and a ceiling, not a promise.** PipeWire's graph
-quantum is a floor: a client asking for less than `clock.quantum` gets the
-quantum, and the default of 1024 frames is 21 ms. Measured against
-pipewire-pulse on a 48 kHz graph, a 200 ms request came back as 150 ms, 40 ms
-as 30, and 10 ms as 16, which was that machine's quantum. The sink logs what it
-asked for and what it was granted at open, and `latencyNanos` reports it at any
-time. Whether that number covers the device's own path or only what this client
-has queued is `Capability.TOTAL_LATENCY`: the PipeWire, libpulse and WASAPI
-backends report the whole path, and CoreAudio and the JavaSound fallback have no
-way to ask the hardware and say so by withholding it.
+**A short profile is not yours alone.** PipeWire runs everything on a device at
+one quantum and takes the shortest that any running stream there asks for. On a
+desktop left at its defaults `LOW` takes the device from 1024 frames to 256 and
+`LOWEST` takes it to 128, for every application playing through it, until your
+stream is stopped or closed. That is the ordinary way to ask and nothing is
+forced, but the machine wakes more often for it, and a program that was
+comfortable at 1024 can start to crackle. Ask for the longest profile that does
+the job.
+
+**A profile is a request and a ceiling, not a promise.** The floor is the
+graph's `clock.min-quantum`, which is 32 frames as shipped and 1024 in a virtual
+machine, where the two short profiles leave the device as it was. Measured
+against pipewire-pulse on a 48 kHz graph, a 200 ms request came back as 150 ms,
+40 ms as 30, and 10 ms as 16. The sink logs what it asked for and what it was
+granted at open, and `latencyNanos` reports it at any time. Whether that number
+covers the device's own path or only what this client has queued is
+`Capability.TOTAL_LATENCY`: the PipeWire, libpulse and WASAPI backends report
+the whole path, and CoreAudio and the JavaSound fallback have no way to ask the
+hardware and say so by withholding it.
 
 **`realtime` asks the system for a writing thread that wakes on time.** It is
 off by default because the grant is process-wide: RealtimeKit requires a limit

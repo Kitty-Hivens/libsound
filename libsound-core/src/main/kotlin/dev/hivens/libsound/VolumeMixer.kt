@@ -46,7 +46,13 @@ public data class AudioStream(
     public val mediaRole: MediaRole? = null,
     /** The device it is currently playing to. */
     public val device: DeviceId? = null,
-    /** Linear 0..1, as the desktop's mixer would show it. */
+    /**
+     * Linear amplitude, 0..1, which on Linux is not the number the desktop's
+     * mixer shows. The slider there is the cube root of this: half way up is
+     * 0.125 here, and 0.5 here is a slider at 79 percent. A panel that has to
+     * agree with the desktop's own draws `cbrt(volume)` and hands
+     * [VolumeMixer.setVolume] the slider's position cubed.
+     */
     public val volume: Float = 1f,
     /** Muted separately from the volume, and restored separately for the same reason. */
     public val muted: Boolean = false,

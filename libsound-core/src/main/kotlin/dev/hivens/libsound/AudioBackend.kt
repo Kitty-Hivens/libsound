@@ -66,7 +66,18 @@ public data class SinkConfig(
      * [Capability.DUCKS_OTHERS] says whether this desktop acts on it at all.
      */
     public val mediaRole: MediaRole = MediaRole.MUSIC,
-    /** Null follows the system default, including when the default moves. */
+    /**
+     * Null follows the system default, including when the default moves. On
+     * Linux somebody's own choice comes before it: where this application was
+     * moved to another device in the desktop's mixer, the server remembers that
+     * and starts its next streams there.
+     *
+     * A device named here comes before both at every [AudioSink.open]. On Linux
+     * it does not hold the stream while it is the default as well: the server
+     * then counts the stream among those that follow, and moves it along when
+     * the default goes elsewhere. The next open is back on the device named
+     * here.
+     */
     public val device: DeviceId? = null,
     /**
      * How long the path to the speaker may be. A request the server tries to
@@ -158,7 +169,11 @@ public data class SourceConfig(
      * [Capability.DUCKS_OTHERS] says whether this desktop acts on it at all.
      */
     public val mediaRole: MediaRole = MediaRole.MUSIC,
-    /** Null follows the system default input, including when the default moves. */
+    /**
+     * Null follows the system default input, including when the default moves.
+     * What [SinkConfig.device] says about a choice made in the desktop's mixer,
+     * and about a named device that is the default as well, holds here too.
+     */
     public val device: DeviceId? = null,
     /**
      * Record one application's output instead of a device.

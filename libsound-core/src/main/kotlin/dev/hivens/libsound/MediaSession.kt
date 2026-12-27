@@ -84,9 +84,12 @@ public data class TrackMetadata(
  * Published as a unit means every field, every time. A field left out of a
  * later state is not carried over from the last one, it is that field's
  * default, and for [loop], [shuffle] and [fullscreen] the default is absent.
- * Where the platform can say so, which today is MPRIS, the desktop is told the
- * player no longer has the property and the button drawn from it goes away.
  * Build each state from the one before it rather than from scratch.
+ *
+ * Absent keeps a control from being drawn, and does not reliably take back one
+ * that was. On MPRIS a property that leaves is announced as changed with no
+ * value, and a desktop that looks again finds none. Plasma and shells built on
+ * Quickshell do look, and keep the value and the button they had.
  */
 public data class SessionState(
     /** Playing, paused or stopped, which is what a widget draws its button from. */

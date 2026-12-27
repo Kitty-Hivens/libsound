@@ -3,10 +3,12 @@ package dev.hivens.libsound
 /**
  * Somebody else's player, as the desktop reports it.
  *
- * [id] is the bus name or its platform equivalent -- stable while the player
- * lives, reused by nobody, and the key to correlate two snapshots of the same
- * player. [identity] is what the player calls itself and is fit for display and
- * nothing else, since two windows of one browser share it.
+ * [id] is the bus name or its platform equivalent, stable while the player
+ * lives, and the key to correlate two snapshots of the same player. It names
+ * nothing past that life: on MPRIS a player that is started again usually takes
+ * the name it had, so an id kept after a [PlayerEvent.Gone] reaches the new run.
+ * [identity] is what the player calls itself and is fit for display and nothing
+ * else, since two windows of one browser share it.
  */
 public data class ForeignPlayer(
     /** What [SessionReader.control] takes to name this player. */
