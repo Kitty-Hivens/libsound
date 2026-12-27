@@ -266,15 +266,23 @@ class PipeWireMixerTest {
             mixer.streams().firstOrNull { it.applicationName == appName && it.device != null }
         }
         val stream = GraphNode.ofApplication(appName)
-        // Muted along with it, so that the row says when the mixer has heard:
-        // a volume past full reads as full there.
-        stream.setTo(muted = true, 1.5f, 0.4f)
-        eventually("the mixer to hear of the balance") { mixer.streams().firstOrNull { it.id == row.id && it.muted } }
+        try {
+            // Muted along with it, so that the row says when the mixer has
+            // heard: a volume past full reads as full there.
+            stream.setTo(muted = true, 1.5f, 0.4f)
+            eventually("the mixer to hear of the balance") {
+                mixer.streams().firstOrNull { it.id == row.id && it.muted }
+            }
 
-        mixer.setVolume(row.id, 0.1f) shouldBe true
-        stream.shouldBeAt(0.1f, 0.1f)
-        mixer.restoreAll()
-        stream.shouldBeAt(1.5f, 0.4f)
+            mixer.setVolume(row.id, 0.1f) shouldBe true
+            stream.shouldBeAt(0.1f, 0.1f)
+            mixer.restoreAll()
+            stream.shouldBeAt(1.5f, 0.4f)
+        } finally {
+            // What the application is left at is what the session manager
+            // hands the next stream of its name, which is the next case's.
+            stream.setTo(muted = false, 1f, 1f)
+        }
     }
 
     @Test
@@ -337,7 +345,13 @@ class PipeWireMixerTest {
             fading.set(false)
             fade.join(JOIN_MILLIS)
         }
-        stream.shouldBeAt(0.8f, 0.8f)
+        try {
+            stream.shouldBeAt(0.8f, 0.8f)
+        } finally {
+            // For the next stream of this name, which is handed what this one
+            // was left at.
+            stream.setTo(muted = false, 1f, 1f)
+        }
     }
 
     @Test
@@ -364,6 +378,9 @@ class PipeWireMixerTest {
                 seen.filterIsInstance<StreamEvent.Changed>()
                     .firstOrNull { it.stream.id == id && abs(it.stream.volume - 0.4f) < TOLERANCE }
             }
+            // While there is still a stream to put back. The next one of this
+            // name is handed what this one was left at.
+            mixer.restoreAll()
             player?.stop()
             player = null
             eventually("a departure") {
