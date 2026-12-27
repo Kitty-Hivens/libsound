@@ -508,9 +508,9 @@ internal class MprisSession private constructor(
                 Mpris.PROP_FULLSCREEN -> {
                     // The property is readable wherever there is a screen state
                     // to report and writable only where the consumer said the
-                    // desktop may change it, which is what CanSetFullscreen
-                    // advertises beside it.
-                    if (!config.canSetFullscreen) {
+                    // desktop may change it and is listening for the request,
+                    // which is what CanSetFullscreen advertises beside it.
+                    if (!driveable(config.canSetFullscreen)) {
                         replyError(message, ERROR_NOT_SUPPORTED, "CanSetFullscreen is false")
                         return
                     }

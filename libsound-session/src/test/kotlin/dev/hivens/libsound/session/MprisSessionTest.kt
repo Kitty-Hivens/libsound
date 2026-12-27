@@ -357,6 +357,23 @@ class MprisSessionTest {
     }
 
     @Test
+    fun `a player nobody is driving refuses fullscreen as well`() {
+        // It is the root's property and not the player's, so CanControl does
+        // not cover it. CanSetFullscreen does, and it is false here although
+        // the configuration allows it.
+        val (deaf, address) = openWith("Blind", listen = false) { app ->
+            SessionConfig(applicationName = app, canSetFullscreen = true)
+        }
+        deaf.publish(SessionState(playback = PlaybackState.PLAYING, fullscreen = false))
+        val out = gdbus(
+            "call", "--dest", address, "--object-path", Mpris.OBJECT_PATH,
+            "--method", "org.freedesktop.DBus.Properties.Set",
+            Mpris.ROOT_INTERFACE, Mpris.PROP_FULLSCREEN, "<true>",
+        )
+        ("NotSupported" in out) shouldBe true
+    }
+
+    @Test
     fun `the session says which of the new surfaces it carries`() {
         // Queried, never discovered by failing. SessionState is shared by three
         // platforms and only this one carries any of these, so a consumer that
