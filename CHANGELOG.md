@@ -3,6 +3,15 @@
 All notable changes to libsound will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Fixed
+- A libpulse sink or source that was never given a volume leaves the slider in
+  the desktop's mixer alone. Every `open` sent the default of 1.0 as though it
+  had been asked for, so a person who had turned an application down found it at
+  full again on the next stream, and the server remembered the full one. A
+  volume that was set is still sent at every open.
+
 ## [0.4.2] - 2026-12-27
 
 ### Fixed

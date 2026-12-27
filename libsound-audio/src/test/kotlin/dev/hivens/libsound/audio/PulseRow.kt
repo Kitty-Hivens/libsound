@@ -1,0 +1,73 @@
+package dev.hivens.libsound.audio
+
+import io.kotest.assertions.withClue
+import io.kotest.matchers.shouldBe
+import org.junit.jupiter.api.Assumptions
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.pow
+
+/**
+ * One application's row in the desktop's mixer, read and moved with `pactl`.
+ *
+ * Asked of the server and not of the sink or the source, which answer with the
+ * volume they were told whatever the row says. Volumes are linear here, which
+ * is the library's scale: the server prints its own, whose cube they are.
+ */
+internal class PulseRow private constructor(
+    private val application: String,
+    private val list: String,
+    private val title: String,
+    private val setter: String,
+) {
+
+    fun shouldBeAt(expected: Float) {
+        val row = row()
+        val level = checkNotNull(Regex("Volume: [^:]+: (\\d+)").find(row)) { "a row with no volume" }.groupValues[1]
+        val volume = (level.toDouble() / FULL).pow(3).toFloat()
+        withClue("the mixer has $application at $volume and not at $expected") {
+            (abs(volume - expected) < TOLERANCE) shouldBe true
+        }
+    }
+
+    /** What a person does with the slider. */
+    fun moveTo(volume: Float) {
+        val index = checkNotNull(Regex("^(\\d+)").find(row())) { "a row with no index" }.groupValues[1]
+        pactl(setter, index, (volume.toDouble().pow(1.0 / 3) * FULL).toInt().toString())
+        shouldBeAt(volume)
+    }
+
+    private fun row(): String = pactl("list", list).split("$title #").single {
+        "application.name = \"$application\"" in it
+    }
+
+    companion object {
+        private const val FULL = 65_536
+        private const val TOLERANCE = 0.01f
+
+        fun playing(application: String): PulseRow =
+            PulseRow(application, "sink-inputs", "Sink Input", "set-sink-input-volume")
+
+        fun recording(application: String): PulseRow =
+            PulseRow(application, "source-outputs", "Source Output", "set-source-output-volume")
+
+        /**
+         * Skips where nothing hands a new stream the volume its application was
+         * left at. WirePlumber does behind pipewire-pulse, and on PulseAudio it
+         * is a module a server can run without.
+         */
+        fun assumeRemembered() {
+            val remembers = "on PipeWire" in pactl("info") ||
+                "module-stream-restore" in pactl("list", "modules", "short")
+            Assumptions.assumeTrue(remembers, "this server does not remember a volume per application")
+        }
+
+        private fun pactl(vararg words: String): String {
+            val process = ProcessBuilder(listOf("pactl") + words).redirectErrorStream(true)
+                .apply { environment()["LC_ALL"] = "C" }
+                .start()
+            return process.inputStream.bufferedReader().use { it.readText() }
+                .also { process.waitFor(5, TimeUnit.SECONDS) }
+        }
+    }
+}

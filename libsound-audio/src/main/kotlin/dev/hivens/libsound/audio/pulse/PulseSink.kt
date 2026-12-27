@@ -114,8 +114,15 @@ internal class PulseSink(
     @Volatile
     private var framesWritten = 0L
 
+    /**
+     * The volume last set, or null until somebody sets one.
+     *
+     * Kept apart from full, because the server hands a new stream the volume a
+     * person left this application at, and sending a full nobody asked for
+     * would put their slider back up at every open.
+     */
     @Volatile
-    private var volumeValue = 1f
+    private var volumeValue: Float? = null
 
     /**
      * Times the server ran out of audio to play since the last [open].
@@ -484,7 +491,7 @@ internal class PulseSink(
         applyVolume()
     }
 
-    override fun volume(): Float = volumeValue
+    override fun volume(): Float = volumeValue ?: 1f
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -589,6 +596,7 @@ internal class PulseSink(
     }
 
     private fun applyVolume() {
+        val volume = volumeValue ?: return
         val format = openFormat ?: return
         pulse.locked {
             val current = stream
@@ -600,7 +608,7 @@ internal class PulseSink(
                 // hand-filled pa_cvolume cannot disagree with a layout it did
                 // not write, but it can disagree with a scale it did not choose.
                 val level = lib.handle("pa_sw_volume_from_linear")
-                    .invokeExact(volumeValue.toDouble()) as Int
+                    .invokeExact(volume.toDouble()) as Int
                 lib.handle("pa_cvolume_set").invokeExact(cvolume, format.channels, level) as MemorySegment
                 val op = lib.handle("pa_context_set_sink_input_volume").invokeExact(
                     pulse.context, index, cvolume, MemorySegment.NULL, MemorySegment.NULL,

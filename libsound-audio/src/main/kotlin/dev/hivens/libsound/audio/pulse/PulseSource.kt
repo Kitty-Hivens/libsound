@@ -121,8 +121,12 @@ internal class PulseSource(
      */
     internal val grantedFragmentNanos: Long get() = grantedFragment
 
+    /**
+     * The volume last set, or null until somebody sets one, for the reason
+     * [PulseSink] keeps the two apart.
+     */
     @Volatile
-    private var volumeValue = 1f
+    private var volumeValue: Float? = null
 
     /**
      * The tail of a fragment the last read could not fit.
@@ -431,7 +435,7 @@ internal class PulseSource(
         applyVolume()
     }
 
-    override fun volume(): Float = volumeValue
+    override fun volume(): Float = volumeValue ?: 1f
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -546,6 +550,7 @@ internal class PulseSource(
     }
 
     private fun applyVolume() {
+        val volume = volumeValue ?: return
         val format = openFormat ?: return
         pulse.locked {
             val current = stream
@@ -554,7 +559,7 @@ internal class PulseSource(
             Arena.ofConfined().use { call ->
                 val cvolume = call.allocate(PulseAbi.CVOLUME_SIZE, 4)
                 val level = lib.handle("pa_sw_volume_from_linear")
-                    .invokeExact(volumeValue.toDouble()) as Int
+                    .invokeExact(volume.toDouble()) as Int
                 lib.handle("pa_cvolume_set").invokeExact(cvolume, format.channels, level) as MemorySegment
                 val op = lib.handle("pa_context_set_source_output_volume").invokeExact(
                     pulse.context, index, cvolume, MemorySegment.NULL, MemorySegment.NULL,

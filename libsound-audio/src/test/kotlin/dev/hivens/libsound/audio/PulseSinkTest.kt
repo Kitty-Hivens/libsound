@@ -327,6 +327,36 @@ class PulseBackendTest {
     }
 
     @Test
+    fun `a volume nobody set leaves the slider in the mixer where it was`() {
+        PulseRow.assumeRemembered()
+        val name = "$APP_NAME untouched ${ProcessHandle.current().pid()}"
+        val row = PulseRow.playing(name)
+        checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+            sink.open(format)
+            sink.write(tenth, 0, tenth.size)
+            row.moveTo(0.3f)
+            sink.write(tenth, 0, tenth.size)
+
+            sink.open(format)
+            sink.write(tenth, 0, tenth.size)
+            row.shouldBeAt(0.3f)
+        }
+    }
+
+    @Test
+    fun `a volume set before the open is where the slider in the mixer is`() {
+        val name = "$APP_NAME volume ${ProcessHandle.current().pid()}"
+        checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+            sink.setVolume(0.2f)
+            sink.open(format)
+            sink.write(tenth, 0, tenth.size)
+            PulseRow.playing(name).shouldBeAt(0.2f)
+        }
+    }
+
+    @Test
     fun `the playhead answers immediately after open`() {
         // Without the timing flags and the explicit first update, pa_stream_get_time
         // answers NODATA for the life of the stream and this reads as a device
