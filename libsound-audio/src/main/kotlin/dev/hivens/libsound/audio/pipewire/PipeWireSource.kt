@@ -101,6 +101,13 @@ internal class PipeWireSource(
     private var volumeValue = 1f
 
     /**
+     * Whether this open has yet to send the stream its volume, read and written
+     * under the loop lock. It waits for the first STREAMING for the reasons
+     * [PipeWireSink] gives.
+     */
+    private var volumeOwed = false
+
+    /**
      * Frames the graph has handed this stream since [open], whether the ring had
      * room for them or not, which is the device clock the contract asks for.
      */
@@ -193,6 +200,7 @@ internal class PipeWireSource(
                 // and frees the arena holding the upcall stubs while a live
                 // stream is still calling into them.
                 stream = created
+                volumeOwed = true
             }
         }
 
@@ -201,7 +209,6 @@ internal class PipeWireSource(
             openFormat = format
             // The contract's first rule: open starts the device. A consumer
             // that wants the microphone open and idle stops immediately after.
-            applyVolume()
             start()
         }.onFailure { failure ->
             openFormat = null
@@ -286,18 +293,19 @@ internal class PipeWireSource(
         applyVolume()
     }
 
-    private fun applyVolume() {
-        loop.locked {
-            val current = stream
-            if (current.address() == 0L) return@locked
-            runCatching {
-                Arena.ofConfined().use { call ->
-                    val values = call.allocate(ValueLayout.JAVA_FLOAT)
-                    values.set(ValueLayout.JAVA_FLOAT, 0L, volumeValue)
-                    lib.setControl.invokeExact(current, SpaAbi.PROP_VOLUME, 1, values, 0) as Int
-                }
-            }.onFailure { log.debug("set_control(volume) threw: {}", it.message) }
-        }
+    private fun applyVolume() = loop.locked { sendVolume() }
+
+    /** Hands the volume to the stream. Under the loop lock. */
+    private fun sendVolume() {
+        val current = stream
+        if (current.address() == 0L) return
+        runCatching {
+            Arena.ofConfined().use { call ->
+                val values = call.allocate(ValueLayout.JAVA_FLOAT)
+                values.set(ValueLayout.JAVA_FLOAT, 0L, volumeValue)
+                lib.setControl.invokeExact(current, SpaAbi.PROP_VOLUME, 1, values, 0) as Int
+            }
+        }.onFailure { log.debug("set_control(volume) threw: {}", it.message) }
     }
 
     override fun volume(): Float = volumeValue
@@ -428,10 +436,16 @@ internal class PipeWireSource(
     fun onStateChanged(
         unusedData: MemorySegment,
         unusedOld: Int,
-        unusedState: Int,
+        state: Int,
         unusedError: MemorySegment,
     ) {
-        ignoringFailure { loop.signal() }
+        ignoringFailure {
+            if (state == SpaAbi.STREAM_STATE_STREAMING && volumeOwed) {
+                volumeOwed = false
+                sendVolume()
+            }
+            loop.signal()
+        }
     }
 
     fun onParamChanged(unusedData: MemorySegment, unusedId: Int, unusedParam: MemorySegment) = Unit
