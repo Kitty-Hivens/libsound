@@ -27,7 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A stream on PipeWire that the server has ended fails its reads and writes. A
   parked call waited for ever where the application being recorded had quit or
   the daemon had restarted. It throws `AudioException` with the server's reason,
-  as the libpulse backend does, and the sink or the source can be opened again.
+  as the libpulse backend does. A sink or a source can be opened again, but for a
+  recording of one application, whose stream is gone for good.
 - Capture over libpulse has its volume before it starts, so the first fragments
   are at the level asked for.
 - `VolumeMixer.restoreAll` and `close` put a volume back channel by channel, on
@@ -40,9 +41,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A restore the server refused is logged and tried again by the next
   `restoreAll` on the libpulse mixer. A headset that was off at that moment kept
   the lowered volume for good.
-- A volume changed while `restoreAll` or `close` runs can no longer take the
-  place of the value to be restored, on the native mixer, and neither can a card
-  profile on the libpulse one.
+- A volume changed while `restoreAll` runs can no longer take the place of the
+  value to be restored, on the native mixer, and neither can a card profile on
+  the libpulse one. On both, a change still waiting its turn when the mixer closes
+  is refused. It was made after everything had been put back, and an application
+  lowered by a fade stayed low for good.
 - `VolumeMixer.moveTo` on the native mixer answers false for a device that is not
   there or only records. It answered true, and the stream went to the default
   device.
@@ -62,7 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The default device comes first in the device lists on libpulse, WASAPI and
   CoreAudio, as `AudioBackend` says.
 - A desktop learns when a player starts or stops listening for commands.
-  `CanControl` and the other `Can` properties answer whether a handler is
+  `CanControl` and the player's other `Can` properties answer whether a handler is
   registered, and a desktop has usually asked before `open` returns, so Plasma
   and Quickshell could keep every button dead for the life of the player, and
   GNOME could leave the player out. The first handler and the last one to go now
@@ -83,10 +86,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The Windows mixer lets go of a session whose last stream has closed, and
   reports it as gone. An application that quit stayed in the list as though it
   were paused, for as long as the mixer was open.
+- The Windows mixer announces every session that appears. Of two that came
+  together it reported one, and nothing at all before the list had been read once.
+  A volume it could not put back is logged and tried again by the next
+  `restoreAll`.
 - Every stream on Windows has a volume and a row of its own. Windows keeps both
   for a session, and every sink of a process played in the one it has by
   default: setting one stream's volume set them all, and a stream that opened
-  put the others back to full.
+  put the others back to full. Where a person has muted all of them, the next one
+  opens muted.
 - Closing a sink or a source from another thread while it opens no longer leaves
   a stream behind that nobody can end, and for a source that is an open
   microphone. PulseAudio, Windows, macOS and the JavaSound fallback had it.

@@ -67,13 +67,15 @@ internal object SessionSamples {
         session.seeked(positionMicros)
     }
 
-    fun obeyTheDesktop(session: MediaSession, pause: () -> Unit, resume: () -> Unit) {
+    fun obeyTheDesktop(session: MediaSession, pause: () -> Unit, resume: () -> Unit, toggle: () -> Unit) {
         // The desktop's media keys and panel widgets arrive here. The handler
         // runs on a thread the library owns, so hop before touching UI state.
         session.onCommand { command ->
             when (command) {
                 SessionCommand.Pause -> pause()
                 SessionCommand.Play -> resume()
+                // What a keyboard has, one key for both.
+                SessionCommand.PlayPause -> toggle()
                 else -> Unit
             }
         }

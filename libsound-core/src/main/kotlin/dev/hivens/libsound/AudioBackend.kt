@@ -67,8 +67,9 @@ public data class SinkConfig(
      */
     public val mediaRole: MediaRole = MediaRole.MUSIC,
     /**
-     * Null follows the system default, including when the default moves. On
-     * Linux somebody's own choice comes before it: where this application was
+     * Null follows the system default, including when the default moves, but for
+     * Windows, where the default is taken at every [AudioSink.open] and the
+     * stream stays there. On Linux somebody's own choice comes before it: where this application was
      * moved to another device in the desktop's mixer, the server remembers that
      * and starts its next streams there.
      *

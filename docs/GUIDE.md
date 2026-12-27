@@ -273,14 +273,18 @@ desktop left at its defaults `LOW` takes the device from 1024 frames to 256 and
 stream is stopped or closed. That is the ordinary way to ask and nothing is
 forced, but the machine wakes more often for it, and a program that was
 comfortable at 1024 can start to crackle. Ask for the longest profile that does
-the job.
+the job. Those are the native backend's numbers. Through libpulse the server
+asks for you and never for less than 256, and `BALANCED` already gets that.
 
 **A profile is a request and a ceiling, not a promise.** The floor is the
 graph's `clock.min-quantum`, which is 32 frames as shipped and 1024 in a virtual
-machine, where the two short profiles leave the device as it was. Measured
-against pipewire-pulse on a 48 kHz graph, a 200 ms request came back as 150 ms,
-40 ms as 30, and 10 ms as 16. The sink logs what it asked for and what it was
-granted at open, and `latencyNanos` reports it at any time. Whether that number
+machine, where the two short profiles leave the device as it was. The native
+PipeWire backend has a floor of its own as well: it never queues less than 4096
+frames, 85 ms at 48 kHz, so everything below `RELAXED` is equally long there.
+Measured against pipewire-pulse on a 48 kHz graph, a 200 ms request came back as
+150 ms, 40 ms as 30, and 10 ms as 16, and the libpulse sink logs what it asked
+for and what it was granted at open. `latencyNanos` reports it at any time on
+either. Whether that number
 covers the device's own path or only what this client has queued is
 `Capability.TOTAL_LATENCY`: the PipeWire, libpulse and WASAPI backends report
 the whole path, and CoreAudio and the JavaSound fallback have no way to ask the
@@ -589,6 +593,8 @@ session.onCommand { command ->
     when (command) {
         SessionCommand.Pause -> pause()
         SessionCommand.Play -> resume()
+        // What a keyboard has, one key for both.
+        SessionCommand.PlayPause -> toggle()
         else -> Unit
     }
 }

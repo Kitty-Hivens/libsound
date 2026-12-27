@@ -365,8 +365,8 @@ public interface MediaSession : AutoCloseable {
      *
      * Register before the first [publish] if the desktop is meant to offer
      * transport controls. MPRIS answers `CanControl` and every other `Can`
-     * property from whether anything is listening at all. A desktop is told
-     * when that changes, but the specification calls `CanControl` a property
+     * property of the player from whether anything is listening at all. A
+     * desktop is told when that changes, but the specification calls `CanControl` a property
      * that does not, and a reader that takes it at its word keeps the first
      * answer it got.
      */
