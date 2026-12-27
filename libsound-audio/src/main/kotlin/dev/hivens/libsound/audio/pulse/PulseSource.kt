@@ -291,10 +291,12 @@ internal class PulseSource(
         grantedFragment = format.nanosFor(format.framesIn(granted.toLong()))
         awaitTimingInfo()
         if (config.realtime) promoteThisThread()
+        // Before the uncork, or the first fragments arrive at the level the
+        // server chose.
+        applyVolume()
         // The contract's first rule: open starts the device. A consumer that
         // wants the microphone open and silent stops immediately after.
         cork(false)
-        applyVolume()
         log.info(
             "capture open: {} asked for {} ms fragments, granted {} ms ({} bytes){}",
             format, targetNanos / 1_000_000, grantedFragment / 1_000_000, granted,
