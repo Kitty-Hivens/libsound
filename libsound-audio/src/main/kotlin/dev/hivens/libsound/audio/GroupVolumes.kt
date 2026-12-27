@@ -218,8 +218,10 @@ internal class GroupVolume {
  * What the system is told the application is, for the sliders to be kept apart.
  *
  * A session manager files a volume under the application's id, so a group is an
- * id of its own below it. What people have set is filed under this string, so
- * another way to build it is every slider back at full.
+ * id of its own below it. After a slash, which no application's id has: a dot
+ * would make it the id another application may really go by. What people have
+ * set is filed under this string, so another way to build it is every slider
+ * back at full.
  */
 internal val SinkConfig.identityOfVolume: String?
-    get() = volumeGroup?.let { "${applicationId ?: applicationName}.${it.id}" } ?: applicationId
+    get() = volumeGroup?.let { "${applicationId ?: applicationName}/${it.id}" } ?: applicationId

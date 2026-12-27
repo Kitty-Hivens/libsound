@@ -103,9 +103,9 @@ class GroupVolumesTest {
     @Test
     fun `a stream in a group goes by the application's id and the group's`() {
         val music = VolumeGroup("music", "Music")
-        SinkConfig("Example", applicationId = "com.example", volumeGroup = music).identityOfVolume shouldBe "com.example.music"
+        SinkConfig("Example", applicationId = "com.example", volumeGroup = music).identityOfVolume shouldBe "com.example/music"
         // The name where there is no id. Another string here is every slider people have set, back at full.
-        SinkConfig("Example", volumeGroup = music).identityOfVolume shouldBe "Example.music"
+        SinkConfig("Example", volumeGroup = music).identityOfVolume shouldBe "Example/music"
         SinkConfig("Example", applicationId = "com.example").identityOfVolume shouldBe "com.example"
         SinkConfig("Example").identityOfVolume shouldBe null
     }

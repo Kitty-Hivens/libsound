@@ -289,7 +289,7 @@ class PipeWireVolumeGroupTest {
     @Test
     fun `a stream in no group leaves the slider and the group's volume alone`() {
         val alone = backend().createSink(
-            SinkConfig(APP_NAME, applicationId = "$application.${music.id}", mediaName = "Alone $application"),
+            SinkConfig(APP_NAME, applicationId = "$application/${music.id}", mediaName = "Alone $application"),
         ).also(opened::add)
         alone.setVolume(0.3f)
         alone.play()

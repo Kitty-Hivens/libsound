@@ -88,11 +88,11 @@ class PulseVolumeGroupTest {
         // Found by the name already, which nobody gave the stream itself.
         val row = PlayingRow.of(music.name)
         withClue(row) {
-            ("application.id = \"$application.music\"" in row) shouldBe true
+            ("application.id = \"$application/music\"" in row) shouldBe true
             withClue("a role is what a server mutes music by while a call lasts") { ("media.role" in row) shouldBe false }
             // pipewire-pulse works this one out by itself and writes it over ours.
             if ("on PipeWire" !in PulseRow.pactl("info")) {
-                val key = "sink-input-by-application-id:$application.music"
+                val key = "sink-input-by-application-id:$application/music"
                 ("module-stream-restore.id = \"$key\"" in row) shouldBe true
             }
         }
