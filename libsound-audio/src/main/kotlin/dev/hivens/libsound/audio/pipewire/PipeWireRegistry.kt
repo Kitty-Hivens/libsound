@@ -336,6 +336,17 @@ internal class PipeWireRegistry private constructor(
     private var syncFailed = false
 
     /**
+     * Whether the server is still at the other end, false for good once it is
+     * not.
+     *
+     * Asked before a request goes out, because one made over a connection that
+     * has gone is taken without complaint and answered by nobody.
+     */
+    @Volatile
+    var isConnected = true
+        private set
+
+    /**
      * The proxy a write is waiting on, and whether the graph refused that
      * write.
      *
@@ -819,7 +830,8 @@ internal class PipeWireRegistry private constructor(
      * Without it a connection the server has rejected costs the full timeout at
      * connect and says nothing about why.
      *
-     * The end of the connection arrives here too, and nowhere else.
+     * The end of the connection arrives here too, and nowhere else. It ends
+     * whatever is being waited for, because the answer to that is not coming.
      */
     fun onCoreError(
         unusedData: MemorySegment,
@@ -830,7 +842,11 @@ internal class PipeWireRegistry private constructor(
     ) {
         ignoringFailure {
             log.debug("the graph refused id {}: {} ({})", id, message.readCString(), result)
-            if (id == SpaAbi.ID_CORE && result == CONNECTION_LOST) forgetGraph()
+            val lost = id == SpaAbi.ID_CORE && result == CONNECTION_LOST
+            if (lost) {
+                isConnected = false
+                forgetGraph()
+            }
             // A refusal of the write a setter is waiting on, which is how that
             // setter answers false rather than reporting the request it sent.
             if (id == watchedProxy) proxyRefused = true
@@ -838,7 +854,7 @@ internal class PipeWireRegistry private constructor(
             // any core error at all would let an unrelated refusal, on another
             // object, cut the wait short and leave settle satisfied with a
             // device list the graph had not finished sending, silently.
-            if (id != SpaAbi.ID_CORE || seq != pendingSeq) return
+            if (!lost && (id != SpaAbi.ID_CORE || seq != pendingSeq)) return
             syncFailed = true
             syncDone = true
             loop.signal()
@@ -1207,7 +1223,7 @@ internal class PipeWireRegistry private constructor(
                     // would end up naming two devices, and the call that takes
                     // one back would report success having removed the other.
                     if (createdSinks.containsKey(name) || createdModules.containsKey(name)) return@locked false
-                    if (isTaken(name)) return@locked false
+                    if (isTaken(name) || !isConnected) return@locked false
                     val proxy = createObject(SpaAbi.FACTORY_ADAPTER, nodeType, SpaAbi.VERSION_NODE, entries)
                     if (proxy.address() == 0L) return@locked false
                     createdSinks[name] = proxy
@@ -1264,7 +1280,7 @@ internal class PipeWireRegistry private constructor(
         runCatching {
             loop.locked {
                 if (createdModules.containsKey(name) || createdSinks.containsKey(name)) return@locked false
-                if (isTaken(name)) return@locked false
+                if (isTaken(name) || !isConnected) return@locked false
                 Arena.ofConfined().use { call ->
                     val module = lib.handle("pw_context_load_module").invokeExact(
                         context, call.allocateFrom(SpaAbi.MODULE_COMBINE_STREAM),
@@ -1989,6 +2005,7 @@ internal class PipeWireRegistry private constructor(
 
     /** The wait itself, for a caller already holding both locks. */
     private fun roundTripLocked(): Boolean {
+        if (!isConnected) return false
         val method = interfaceMethod(core, SpaAbi.CORE_METHOD_SYNC, "sync")
         syncDone = false
         syncFailed = false

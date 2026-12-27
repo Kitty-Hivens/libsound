@@ -393,7 +393,7 @@ internal class PipeWireMixer private constructor(
      */
     private fun awaitDevice(name: String, channels: Int?): DeviceId? {
         val deadline = System.nanoTime() + APPEAR_TIMEOUT_NANOS
-        while (System.nanoTime() < deadline) {
+        while (registry.isConnected && System.nanoTime() < deadline) {
             val laid = registry.deviceChannels(name)
             if (laid != null) {
                 if (channels == null || laid == channels) return DeviceId(name)

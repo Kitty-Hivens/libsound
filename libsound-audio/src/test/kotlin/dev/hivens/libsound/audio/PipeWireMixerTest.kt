@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -411,6 +412,42 @@ class PipeWireMixerTest {
             eventually("the list to empty") { dropped.streams().isEmpty().takeIf { it } }
             eventually("the row to be reported gone") { gone.firstOrNull { it == row.id } }
             dropped.setVolume(row.id, 0.5f) shouldBe false
+        }
+    }
+
+    @Test
+    fun `a call the server will not answer any more comes back as soon as the server has gone`() {
+        play()
+        // Linked, so that the player has made its own connection before the
+        // relay takes every one this process makes.
+        eventually("the stream to be linked to something") {
+            checkNotNull(mixer).streams().firstOrNull { it.applicationName == appName && it.device != null }
+        }
+        val name = "libsound_pw_unanswered_${ProcessHandle.current().pid()}"
+        listOf<Pair<String, (VolumeMixer, StreamId) -> Any?>>(
+            "a volume" to { mixer, row -> mixer.setVolume(row, 0.5f).takeIf { it } },
+            "a new device" to { mixer, _ -> mixer.createVirtualSink(name) },
+        ).forEach { (what, call) ->
+            GraphRelay.toTheServer().use { relay ->
+                checkNotNull(relay.through { PipeWireMixer.openOrNull("$appName relayed") }).use { mixer ->
+                    val row = eventually("our own row") {
+                        mixer.streams().firstOrNull { it.applicationName == appName && it.device != null }
+                    }.id
+                    relay.hold()
+                    val underWay = CompletableFuture.supplyAsync { call(mixer, row) }
+                    eventually("$what to be asked for") { true.takeIf { relay.hasHeldSomething() } }
+                    relay.drop()
+                    // Two seconds for the one and five for the other is what
+                    // each gives a server that is there and says nothing.
+                    withClue("$what, asked for before the server went") {
+                        underWay.completeOnTimeout("nothing within a second", 1, TimeUnit.SECONDS).get() shouldBe null
+                    }
+                    val afterwards = CompletableFuture.supplyAsync { call(mixer, row) }
+                    withClue("$what, asked for after the server went") {
+                        afterwards.completeOnTimeout("nothing within a second", 1, TimeUnit.SECONDS).get() shouldBe null
+                    }
+                }
+            }
         }
     }
 
