@@ -218,12 +218,17 @@ class PulseMixerTest {
         // left out for that it would stay as loud as the mixer made it.
         val row = PulseRow.playing(appName)
         row.moveChannelsTo(0, 0)
+        try {
+            mixer!!.setVolume(checkNotNull(ours()).id, 0.5f) shouldBe true
+            row.channelsShouldSettleAt(52016, 52016)
 
-        mixer!!.setVolume(checkNotNull(ours()).id, 0.5f) shouldBe true
-        row.channelsShouldSettleAt(52016, 52016)
-
-        mixer!!.restoreAll()
-        row.channelsShouldSettleAt(0, 0)
+            mixer!!.restoreAll()
+            row.channelsShouldSettleAt(0, 0)
+        } finally {
+            // PulseAudio, and WirePlumber up to 0.5.14, remember it for every
+            // stream that plays music, and the next one would start silent.
+            row.moveChannelsTo(65536, 65536)
+        }
     }
 
     @Test

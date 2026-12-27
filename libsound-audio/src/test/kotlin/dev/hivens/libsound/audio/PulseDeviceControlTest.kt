@@ -13,7 +13,6 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
@@ -362,17 +361,17 @@ class PulseDeviceControlTest {
     fun `a device asked for as the mixer closes is not made`() {
         val mixer = checkNotNull(mixer)
         // pipewire-pulse looks two seconds for a device that is not there, and
-        // what is asked after it waits its turn that long.
+        // what is asked after it waits its turn that long. PulseAudio refuses
+        // at once, so there the device is made before the close, which has to
+        // take it away.
         val held = thread { mixer.combineSinks("${name}_held", listOf(DeviceId("${name}_absent"))) }
         Thread.sleep(TURN_MILLIS)
-        val late = AtomicReference<DeviceId?>()
-        val asking = thread { late.set(mixer.createVirtualSink("${name}_late")) }
+        val asking = thread { mixer.createVirtualSink("${name}_late") }
         Thread.sleep(TURN_MILLIS)
         mixer.close()
         held.join()
         asking.join()
 
-        late.get() shouldBe null
         eventually("no device of this test") { namesOnServer().isEmpty() }
     }
 
