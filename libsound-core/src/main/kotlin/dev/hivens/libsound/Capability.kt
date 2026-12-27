@@ -10,9 +10,14 @@ package dev.hivens.libsound
  */
 public enum class Capability {
     /**
-     * Volume is set on the stream at the system level, so the desktop's mixer
-     * shows and controls it. Absent means volume is applied to the samples on
-     * their way out, which is audible-equivalent but invisible to the system.
+     * The system applies a sink's volume. Absent means this library applies it
+     * to the samples on their way out, which sounds the same and which the
+     * system knows nothing of.
+     *
+     * Whether the volume is a slider in the desktop's mixer is another question.
+     * It is for a [SinkConfig.volumeGroup] where [VOLUME_GROUPS] is present. A
+     * sink in no group may have one of its own behind the slider, which no mixer
+     * shows: on Windows and on native PipeWire the two multiply.
      */
     STREAM_VOLUME,
 

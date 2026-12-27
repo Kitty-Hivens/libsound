@@ -52,6 +52,19 @@ hand: play through a sink with a `volumeGroup`, move its row in `sndvol`, press
 the mute under it, and see whether `onVolumeChanged` and `onMutedChanged` report
 it, and whether the slider stays under the pointer while it is dragged.
 
+Three more things about the rows, for which wine is no witness:
+
+- Turn the application down in the mixer and mute it, close every sink it has, and
+  open one again without ending the program. Are both still as they were left? On
+  wine they are.
+- Does `setVolume` on a sink in no group make it quieter where the stream is not
+  in the device's own format, such as 44.1 kHz on a device at 48? The capability
+  `STREAM_VOLUME` on the open sink says whether Windows took the volume or the
+  samples carry it.
+- How do Settings, System, Sound, Volume mixer on Windows 11 draw an application
+  with two volume groups: a row for each, with the names they were given, or one
+  slider for the program?
+
 What to look for in the output: anything naming session notification, and any
 `WARN` line at all. A run where the mixer suite passes and says nothing about
 notifications is itself an answer worth sending.

@@ -329,19 +329,22 @@ public interface AudioSink : AutoCloseable {
     public fun setVolume(volume: Float)
 
     /**
-     * The volume last set, clamped. Defaults to 1.0.
+     * The volume last set, clamped. Defaults to 1.0, and a mute does not change
+     * it.
      *
      * For a sink in a [SinkConfig.volumeGroup] it is the group's, whichever sink
      * it was set on, and where [Capability.VOLUME_GROUPS] is present it follows
-     * a person at the slider. Where the system remembers a slider for the group,
-     * that is known once a sink of it has opened, and the answer before is 1.0.
+     * somebody else who moves the slider, as a rule a person at the system's
+     * mixer. Where the system remembers a slider for the group, that is known
+     * once a sink of it has opened, and the answer before is 1.0.
      */
     public fun volume(): Float
 
     /**
-     * Subscribe to the volume being changed by somebody else, which is a person
-     * moving this stream's slider in the system's mixer. What the application
-     * sets itself is not reported back to it.
+     * Subscribe to the volume being changed by somebody else, as a rule a person
+     * at the system's mixer who moves this stream's slider. Another program can
+     * do it too, and so can a policy of the system. What the application sets
+     * itself is not reported back to it.
      *
      * Also called when a sink opens in a group nobody has set a volume for and
      * the system puts its slider back where it was left. An application that
@@ -363,8 +366,8 @@ public interface AudioSink : AutoCloseable {
      *
      * For a sink in a [SinkConfig.volumeGroup] it is the group's, whichever sink
      * it was set on, and where [Capability.VOLUME_GROUPS] is present it follows
-     * a person who presses the mute beside the slider, or one the system
-     * remembers.
+     * somebody else who mutes the slider, as a rule a person at the system's
+     * mixer, and a mute the system remembers.
      */
     public fun isMuted(): Boolean = false
 
@@ -376,9 +379,17 @@ public interface AudioSink : AutoCloseable {
      * sink takes audio at the pace it always does and its position moves on.
      *
      * For a sink in a [SinkConfig.volumeGroup] it is the group's, on every sink
-     * of it, and the mute of its slider in the system's mixer. For one in no
-     * group, a system that keeps a mute for the whole application may keep this
-     * one: libpulse does, and native PipeWire does not.
+     * of it, and the mute of its slider in the system's mixer.
+     *
+     * For one in no group it is this sink's alone, and no mixer shows it. A mute
+     * somebody sets at the mixer is another one beside it: [isMuted] does not say
+     * so, and a mute taken off here leaves theirs on.
+     *
+     * On Linux that is silence in the samples and the server is told nothing,
+     * since most servers would remember it for every application that plays the
+     * same kind of sound, and start the next stream of another one silent. What
+     * the server has queued already is still heard. On Windows it is the volume
+     * of the one stream, because the mute there is that of the whole application.
      *
      * Until somebody calls this, nothing about a mute is sent anywhere, so an
      * application a person has muted stays muted.
@@ -386,8 +397,9 @@ public interface AudioSink : AutoCloseable {
     public fun setMuted(muted: Boolean) {}
 
     /**
-     * Subscribe to the sink being muted or unmuted by somebody else, which is a
-     * person at the system's mixer, on the terms of [onVolumeChanged].
+     * Subscribe to the sink being muted or unmuted by somebody else, as a rule a
+     * person at the system's mixer, on the terms of [onVolumeChanged]. So a sink
+     * in no group never calls the handler, whoever mutes its stream.
      */
     public fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit = {}
 

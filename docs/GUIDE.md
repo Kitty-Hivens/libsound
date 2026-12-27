@@ -342,7 +342,8 @@ heard through `onVolumeChanged` and `volume`. The mute button beside it goes the
 same way, with `setMuted`, `onMutedChanged` and `isMuted`, and leaves the volume
 alone. Store what the two handlers say, or the next start puts the slider back.
 They are also called when a sink opens and the system puts the slider where it was
-left, if nobody here has set it.
+left, if nobody here has set it. As a rule it is a person they tell of, and now
+and then another program or a policy of the system.
 
 Windows draws one row for a group. Linux draws one for each open sink, and they
 move together. The height is a matter of scale: a volume here is linear, and a
@@ -355,25 +356,39 @@ also means that a fade is not a volume here. It would move the slider, and
 `GainSink` below is what it wants instead.
 
 The `id` is what the system files the volume under and nobody sees it. The `name`
-is what a person reads beside the application, in their language. On Linux the
-stream goes under `com.example.player.music`, because an application's id is all a
-volume can be filed under there, so it matches no `.desktop` entry. Keep both
-halves for good, and give the application its id before the first release with a
-group in it: another one later is every slider back at full.
+is what a person reads beside the application, in their language. Keep the
+application's id and the group's for good, and give the application its id before
+the first release with a group in it: another one later is every slider back at
+full. How well a system remembers a group from one run to the next is up to the
+system, which is why your own settings keep it as well.
 
 All of this works on every backend but for the mixer. `Capability.VOLUME_GROUPS`
 says whether the group is a slider there and a person moving it is heard. Where it
 is absent, as on macOS, the sinks of a group still share their volume and their
 mute, and only your own settings can change them.
 
-Where PipeWire is the server a sink in a group goes there without its
-`mediaRole`. Most versions of the session manager remember one volume for each
-role, and turning your music down would turn down everybody's.
+A sink in a group may go to the server without its `mediaRole` and under an id
+that is not your application's, so build on neither. On Linux today the id is
+`com.example.player/music`, because an application's id is all a volume can be
+filed under there, and it matches no `.desktop` entry. The role stays behind
+because a server acts on it for everybody: most versions of PipeWire's session
+manager remember one volume for each role, so turning your music down would turn
+down everybody's, and PulseAudio mutes music while a call lasts, which would look
+like a mute somebody chose for your group.
 
 A sink that names no group has a volume of its own, and `setMuted` works on it
-too. On native PipeWire that volume is not the slider in the mixer but a second
-one behind it, so the two multiply, and a mute shows nowhere. On libpulse it is
-the row's own mute, which the desktop remembers for the application.
+too. On Windows and on native PipeWire that volume is not the slider in the mixer
+but a second one behind it, so the two multiply. Windows has one row for all such
+sinks of an application, and none of them moves it. Over libpulse the volume is
+the slider of the stream's own row.
+
+The mute of such a sink shows in no mixer. On both Linux paths it is silence in
+the samples, and the server is told nothing: most servers would remember it for
+everything that plays music, and somebody else's player would start silent. Over
+libpulse what is queued already is still heard, at most the latency you asked
+for. The mute button in the mixer stays the person's own. A press on it is not
+reported, and `setMuted(false)` does not undo it. An application whose mute should
+be that button names a group.
 
 ## Recording
 
@@ -524,9 +539,10 @@ return GainSink(
 ```
 
 **A gain is not a volume.** `setVolume` goes to the system where the backend can
-put it there, so the desktop's mixer shows it and the user can move it. A gain
-is arithmetic on the buffer and invisible outside this process. Reach for the
-volume first, and for the gain when the volume cannot express what you mean.
+put it there, and for a sink in a volume group it is a slider in the desktop's
+mixer that the user can move. A gain is arithmetic on the buffer and invisible
+outside this process. Reach for the volume first, and for the gain when the
+volume cannot express what you mean.
 
 **None of these adds latency**, which is why they can be stacked without a
 consumer's audio drifting away from its video. They process a write in place and
@@ -794,7 +810,7 @@ backend closes the sinks it handed out. Closing a mixer restores what it changed
 | Capture                         | libpulse, PipeWire natively, and JavaSound everywhere     | **not yet**                  | **no** -- a bundle, a signature and a live session |
 | Latency profiles honoured       | yes                                                       | **not yet** -- IAudioClient3 | **not yet**                                        |
 | Real-time writing thread        | yes, through RealtimeKit                                  | **no**                       | **no**                                             |
-| Volume the system shows         | yes                                                       | yes                          | **no** -- applied inside the audio unit            |
+| Volume the system applies       | yes                                                       | yes                          | **no** -- applied inside the audio unit            |
 | A slider for each volume group  | yes                                                       | yes                          | **no**                                             |
 | Stream identity                 | yes                                                       | yes                          | **no**                                             |
 | Device selection and events     | yes                                                       | yes                          | yes                                                |

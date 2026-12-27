@@ -71,9 +71,11 @@ are the ones no automatic check can answer:
 2. **Did a row named `libsound smoke check` appear in the mixer?** The name and
    the icon are half of why this library exists, so a row labelled `Java` or
    `javaw.exe` is a defect worth reporting even though sound came out.
-3. **Did the tone get quieter, and did the mixer's slider move with it?** The
-   volume must be applied by the system, not by us quietly scaling the samples:
-   if you hear the change but the slider stays where it was, that is the defect.
+3. **Did the tone get quieter, and did the mixer's slider stay where it was?**
+   The row belongs to the whole application and to you, and the volume of one
+   stream is applied behind it. A slider that moves by itself is the defect, and
+   so is a tone that stays as loud as it was. Over libpulse on Linux the slider
+   is the stream's own and has to move, and the check asks for that there.
 4. **Was it silent while the check said it was stopping?** Two seconds of true
    silence. A tone that keeps playing, or a click at either end, is a defect.
 5. **Did the list of other applications match the system mixer?** The check

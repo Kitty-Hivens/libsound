@@ -8,11 +8,11 @@ import dev.hivens.libsound.Capability
  *
  * Not the same thing as [AudioSink.setVolume], and the difference is the whole
  * reason [Capability.STREAM_VOLUME] exists. A volume goes to the system where
- * the backend can put it there: the desktop's mixer shows it, the user can move
- * it, and it survives this process. A gain is arithmetic on the buffer, invisible
- * to everything outside, and it is what a consumer wants for a fade, for
- * ducking one of its own streams against another, or for trimming a source that
- * was mastered too hot.
+ * the backend can put it there, and that of a volume group is a slider in the
+ * desktop's mixer that the user can move. A gain is arithmetic on the buffer,
+ * invisible to everything outside, and it is what a consumer wants for a fade,
+ * for ducking one of its own streams against another, or for trimming a source
+ * that was mastered too hot.
  *
  * Reach for the volume first. This is for the cases the volume cannot express.
  */
