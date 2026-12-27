@@ -16,6 +16,17 @@ public enum class Capability {
      */
     STREAM_VOLUME,
 
+    /**
+     * A [SinkConfig.volumeGroup] is a slider of its own in the system's mixer,
+     * and a person who moves it or mutes it there is heard here, through
+     * [AudioSink.onVolumeChanged] and [AudioSink.onMutedChanged].
+     *
+     * That is all this says. The sinks of a group share their volume and their
+     * mute on every backend, so an application keeps one code path and one set
+     * of sliders in its settings. Absent means that nobody else can see them.
+     */
+    VOLUME_GROUPS,
+
     /** Output devices can be listed. */
     DEVICE_ENUMERATION,
 

@@ -7,6 +7,7 @@ import dev.hivens.libsound.PcmEncoding
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -185,6 +186,48 @@ public abstract class AudioSinkDecoratorContract {
             val remaining = device.writableFrames().toInt()
             if (remaining > 0) sink.write(frames(remaining), 0, remaining * format.bytesPerFrame)
             device.writableFrames() shouldBe 0L
+        }
+    }
+
+    @Test
+    public fun `the volume and the mute are the wrapped sink's`() {
+        // Rule five. The interface has a body for the mute, so a decorator that
+        // leaves it out compiles, says it is not muted and goes on playing.
+        decorate(device).use { sink ->
+            sink.open(format)
+            sink.setVolume(0.25f)
+            device.volume() shouldBe 0.25f
+            sink.volume() shouldBe 0.25f
+            sink.setMuted(true)
+            device.isMuted() shouldBe true
+            sink.isMuted() shouldBe true
+            sink.setMuted(false)
+            device.isMuted() shouldBe false
+        }
+    }
+
+    @Test
+    public fun `a person at the wrapped sink's slider is heard, until nobody asks any more`() {
+        decorate(device).use { sink ->
+            sink.open(format)
+            val volumes = CopyOnWriteArrayList<Float>()
+            val mutes = CopyOnWriteArrayList<Boolean>()
+            val stopVolumes = sink.onVolumeChanged(volumes::add)
+            val stopMutes = sink.onMutedChanged(mutes::add)
+
+            device.moveSlider(0.5f)
+            device.pressMute(true)
+            volumes shouldBe listOf(0.5f)
+            mutes shouldBe listOf(true)
+            sink.volume() shouldBe 0.5f
+            sink.isMuted() shouldBe true
+
+            stopVolumes()
+            stopMutes()
+            device.moveSlider(0.75f)
+            device.pressMute(false)
+            volumes shouldBe listOf(0.5f)
+            mutes shouldBe listOf(true)
         }
     }
 

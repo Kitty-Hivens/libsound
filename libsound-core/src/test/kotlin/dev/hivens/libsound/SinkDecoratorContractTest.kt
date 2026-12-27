@@ -93,6 +93,14 @@ private class BufferedPassThroughSink(
 
     override fun volume(): Float = inner.volume()
 
+    override fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit = inner.onVolumeChanged(handler)
+
+    override fun setMuted(muted: Boolean): Unit = inner.setMuted(muted)
+
+    override fun isMuted(): Boolean = inner.isMuted()
+
+    override fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit = inner.onMutedChanged(handler)
+
     override fun close() {
         held = ByteArray(0)
         inner.close()

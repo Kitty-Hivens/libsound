@@ -32,7 +32,12 @@ public data class SinkConfig(
      * process name.
      */
     public val applicationName: String,
-    /** Reverse-DNS id, matched against a `.desktop` entry where the platform has one. */
+    /**
+     * Reverse-DNS id, matched against a `.desktop` entry where the platform has
+     * one. A stream in a [volumeGroup] carries it with the group's id after it on
+     * Linux, which matches none, and [VolumeGroup] says why neither may change
+     * once an application has been released.
+     */
     public val applicationId: String? = null,
     /** Freedesktop icon name. Backends that want raw bytes resolve it themselves. */
     public val iconName: String? = null,
@@ -112,6 +117,13 @@ public data class SinkConfig(
      * screen can say why the lowest profile is not on offer.
      */
     public val realtime: Boolean = false,
+    /**
+     * Which of the application's own volume sliders this stream is under, with
+     * the volume and the mute it shares with the rest of the group. Null for an
+     * application with one volume for everything, where the system remembers one
+     * for the application.
+     */
+    public val volumeGroup: VolumeGroup? = null,
 ) {
     init {
         require(applicationName.isNotBlank()) { "applicationName must not be blank" }

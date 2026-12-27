@@ -32,7 +32,11 @@ public data class AudioStream(
     public val id: StreamId,
     /** What the application called itself, or null when it never said. */
     public val applicationName: String?,
-    /** Reverse-DNS id, where one was given -- what matches a `.desktop` entry. */
+    /**
+     * Reverse-DNS id, where one was given, which is what matches a `.desktop`
+     * entry. A stream in a [VolumeGroup] has the group's id after it and matches
+     * none.
+     */
     public val applicationId: String? = null,
     /** Icon name from the desktop's theme, where the stream named one. */
     public val iconName: String? = null,
