@@ -1,6 +1,7 @@
 package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.AudioBackend
+import dev.hivens.libsound.AudioException
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
 import dev.hivens.libsound.AudioSource
@@ -28,12 +29,18 @@ import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.math.abs
 
 private const val APP_NAME = "libsound pipewire suite"
 
 /** One step of the pulse protocol's own volume scale is far finer than this. */
 private const val VOLUME_TOLERANCE = 0.01f
+
+/** How long a parked write has to come back once something has ended it. */
+private const val PARKED_SECONDS = 10L
 
 private object PipeWireFixture {
     var backend: AudioBackend? = null
@@ -526,6 +533,49 @@ class PipeWireBackendTest {
             GraphVolume.shouldBe(name, 0.6f)
         }
     }
+
+    @Test
+    fun `a write on a stream the server has ended fails, and a reopen plays again`() {
+        val name = "$APP_NAME ended ${ProcessHandle.current().pid()}"
+        val shape = AudioFormat(48_000, 2)
+        val silence = ByteArray(4_800 * shape.bytesPerFrame)
+        checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            sink.open(shape)
+            sink.write(silence, 0, silence.size)
+            sink.stop()
+            val parked = parkedWrite(sink, shape)
+            GraphVolume.endStream(name)
+            val ended = parked.get(PARKED_SECONDS, TimeUnit.SECONDS)
+            withClue("a write parked when the server ended the stream came back with $ended") {
+                (ended is AudioException) shouldBe true
+            }
+            withClue("a write after the server ended the stream was taken") {
+                val later = runCatching { sink.write(silence, 0, silence.size) }.exceptionOrNull()
+                (later is AudioException) shouldBe true
+            }
+
+            // Neither the reopen's own disconnect nor the close is the server's
+            // doing, so the new stream plays and the close says it was a close.
+            sink.open(shape)
+            sink.write(silence, 0, silence.size)
+            eventually("the reopened stream to play") { true.takeIf { sink.framePosition() > 0L } }
+            sink.stop()
+            val again = parkedWrite(sink, shape)
+            sink.close()
+            again.get(PARKED_SECONDS, TimeUnit.SECONDS)?.message shouldNotBe ended?.message
+        }
+    }
+
+    /** A write that parks, since nothing drains a stopped sink, and what it comes back with. */
+    private fun parkedWrite(sink: AudioSink, shape: AudioFormat): CompletableFuture<Throwable?> {
+        val second = ByteArray(shape.sampleRate * shape.bytesPerFrame)
+        val outcome = CompletableFuture<Throwable?>()
+        thread(name = "libsound-parked-write", isDaemon = true) {
+            outcome.complete(runCatching { sink.write(second, 0, second.size) }.exceptionOrNull())
+        }
+        eventually("a write that filled the ring") { true.takeIf { sink.writableFrames() == 0L } }
+        return outcome
+    }
 }
 
 /**
@@ -536,6 +586,11 @@ class PipeWireBackendTest {
  */
 private object GraphVolume {
 
+    /** Takes the stream off the graph from outside, which is what a server ending one looks like. */
+    fun endStream(application: String) {
+        command("pw-cli", "destroy", idOf(application))
+    }
+
     fun shouldBe(application: String, expected: Float) {
         val volume = checkNotNull(Regex("\"volume\": ([0-9.]+)").find(nodeOf(application))) { "a node with no volume" }
             .groupValues[1].toFloat()
@@ -545,10 +600,12 @@ private object GraphVolume {
     }
 
     fun set(application: String, volume: Float) {
-        val id = checkNotNull(Regex("\"id\": (\\d+)").find(nodeOf(application))) { "a node with no id" }.groupValues[1]
-        command("pw-cli", "set-param", id, "Props", "{ volume: $volume }")
+        command("pw-cli", "set-param", idOf(application), "Props", "{ volume: $volume }")
         shouldBe(application, volume)
     }
+
+    private fun idOf(application: String): String =
+        checkNotNull(Regex("\"id\": (\\d+)").find(nodeOf(application))) { "a node with no id" }.groupValues[1]
 
     private fun nodeOf(application: String): String = command("pw-dump").split(Regex("\n  \\{\n")).single {
         "\"PipeWire:Interface:Node\"" in it && "\"application.name\": \"$application\"" in it

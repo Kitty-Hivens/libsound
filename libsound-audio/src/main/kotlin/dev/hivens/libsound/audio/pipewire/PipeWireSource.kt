@@ -129,6 +129,19 @@ internal class PipeWireSource(
     @Volatile
     private var captureFailure: String? = null
 
+    /**
+     * Why the server ended this stream, or null while it has not. Set before
+     * the ring is closed, so a reader the close wakes finds it.
+     */
+    @Volatile
+    private var endedBecause: String? = null
+
+    /**
+     * What the server last complained of, read and written under the loop lock
+     * and kept for the reason [PipeWireSink] gives.
+     */
+    private var complaint: String? = null
+
     /** Holds the events struct and its stubs, closed only after the stream is destroyed. */
     private val stubArena: Arena = Arena.ofShared()
 
@@ -162,6 +175,7 @@ internal class PipeWireSource(
         scratch = ByteArray(MAX_FRAMES_PER_PERIOD * frameBytes)
         framesCaptured.set(0)
         overruns.set(0)
+        endedBecause = null
 
         Arena.ofConfined().use { setup ->
             val props = properties(setup, format)
@@ -201,6 +215,7 @@ internal class PipeWireSource(
                 // stream is still calling into them.
                 stream = created
                 volumeOwed = true
+                complaint = null
             }
         }
 
@@ -232,7 +247,9 @@ internal class PipeWireSource(
         // The pacing point, holding no lock of ours: the ring parks on its own
         // condition, so the position stays answerable while this is parked.
         if (!current.readFully(dst, offset, length)) {
-            throw AudioException("source closed while reading")
+            throw AudioException(
+                endedBecause?.let { "the server ended the stream: $it" } ?: "source closed while reading",
+            )
         }
     }
 
@@ -437,12 +454,21 @@ internal class PipeWireSource(
         unusedData: MemorySegment,
         unusedOld: Int,
         state: Int,
-        unusedError: MemorySegment,
+        error: MemorySegment,
     ) {
         ignoringFailure {
             if (state == SpaAbi.STREAM_STATE_STREAMING && volumeOwed) {
                 volumeOwed = false
                 sendVolume()
+            }
+            when (state) {
+                SpaAbi.STREAM_STATE_ERROR -> complaint = error.readCString()
+                SpaAbi.STREAM_STATE_STREAMING -> complaint = null
+                // Never our own disconnect, for the reason the sink gives.
+                SpaAbi.STREAM_STATE_UNCONNECTED -> if (stream.address() != 0L) {
+                    endedBecause = error.readCString() ?: complaint ?: "it gave no reason"
+                    ring?.close()
+                }
             }
             loop.signal()
         }

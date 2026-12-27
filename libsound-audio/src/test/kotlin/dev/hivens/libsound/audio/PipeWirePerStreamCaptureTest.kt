@@ -1,6 +1,7 @@
 package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.AudioBackend
+import dev.hivens.libsound.AudioException
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
 import dev.hivens.libsound.Capability
@@ -17,8 +18,10 @@ import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -144,6 +147,44 @@ class PipeWirePerStreamCaptureTest {
         runCatching { wrongWay.use { it.open(format) } }.isFailure shouldBe true
     }
 
+    @Test
+    fun `a recording fails when the application it follows quits`() {
+        val backend = checkNotNull(backend)
+        val mixer = checkNotNull(mixer)
+        val quiet = checkNotNull(
+            mixer.createVirtualSink("libsound_pw_quits_${ProcessHandle.current().pid()}"),
+        ) { "the server refused a null sink to play into" }
+        val name = "$appName quits"
+        val player = play(backend, quiet, name, tone(LOUD_AMPLITUDE))
+        try {
+            backend.createSource(
+                SourceConfig(applicationName = "$appName reader", captureStream = idOf(mixer, name)),
+            ).use { source ->
+                source.open(format)
+                val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+                source.read(tenth, 0, tenth.size)
+                val outcome = CompletableFuture<Throwable?>()
+                thread(name = "libsound-pw-capture-reader", isDaemon = true) {
+                    outcome.complete(
+                        runCatching { while (!outcome.isDone) source.read(tenth, 0, tenth.size) }.exceptionOrNull(),
+                    )
+                }
+
+                player.stop()
+                val failure = outcome.get(QUIT_SECONDS, TimeUnit.SECONDS)
+                withClue("the reader of an application that has quit came back with $failure") {
+                    (failure is AudioException) shouldBe true
+                }
+                withClue("a read after the application quit was answered") {
+                    val later = runCatching { source.read(tenth, 0, tenth.size) }.exceptionOrNull()
+                    (later is AudioException) shouldBe true
+                }
+            }
+        } finally {
+            player.stop()
+        }
+    }
+
     // -- the machinery --------------------------------------------------------
 
     private fun idOf(mixer: VolumeMixer, name: String): StreamId = eventually(name) {
@@ -245,5 +286,8 @@ class PipeWirePerStreamCaptureTest {
 
         /** How long a silent target is listened to, once the tone beside it is known to be playing. */
         const val SILENT_WINDOW_NANOS = 500_000_000L
+
+        /** How long a reader has to come back once the application it follows is gone. */
+        const val QUIT_SECONDS = 10L
     }
 }

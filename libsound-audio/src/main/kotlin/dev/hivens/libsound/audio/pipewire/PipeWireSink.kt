@@ -205,6 +205,23 @@ internal class PipeWireSink(
     private var renderFailure: String? = null
 
     /**
+     * Why the server ended this stream, or null while it has not.
+     *
+     * Set before the ring is closed, so a writer the close wakes finds it.
+     */
+    @Volatile
+    private var endedBecause: String? = null
+
+    /**
+     * What the server last complained of, read and written under the loop lock.
+     *
+     * Not an end by itself: a stream with nowhere to play is told so, and plays
+     * once there is somewhere. Kept because an end that follows a complaint
+     * arrives without a reason of its own.
+     */
+    private var complaint: String? = null
+
+    /**
      * Holds the events struct and its upcall stubs, and outlives every callback
      * by construction: it is closed only after the stream has been destroyed
      * under the loop lock, which is the point past which none can be in flight.
@@ -270,6 +287,7 @@ internal class PipeWireSink(
         // gone and the next state change names the new one.
         nodeId = SpaAbi.ID_ANY
         fed = false
+        endedBecause = null
 
         Arena.ofConfined().use { setup ->
             val props = properties(setup, format)
@@ -310,6 +328,7 @@ internal class PipeWireSink(
                 // upcall stubs, and left a live stream calling into it.
                 stream = created
                 volumeOwed = true
+                complaint = null
             }
         }
 
@@ -351,7 +370,9 @@ internal class PipeWireSink(
         // own condition, so reading the playhead while this is parked costs
         // nothing, which is what the contract asks for.
         if (!current.writeFully(data, offset, length)) {
-            throw AudioException("sink closed while writing")
+            throw AudioException(
+                endedBecause?.let { "the server ended the stream: $it" } ?: "sink closed while writing",
+            )
         }
     }
 
@@ -654,12 +675,15 @@ internal class PipeWireSink(
         if (real < wanted && fed) underruns.incrementAndGet()
     }
 
-    /** Wakes whoever is waiting for the stream to reach a state. */
+    /**
+     * Wakes whoever is waiting for the stream to reach a state, and a writer
+     * whose stream the server has ended.
+     */
     fun onStateChanged(
         unusedData: MemorySegment,
         unusedOld: Int,
         state: Int,
-        unusedError: MemorySegment,
+        error: MemorySegment,
     ) {
         ignoringFailure {
             // On the loop's own thread with its lock held, which is the only
@@ -674,6 +698,16 @@ internal class PipeWireSink(
             if (state == SpaAbi.STREAM_STATE_STREAMING && volumeOwed) {
                 volumeOwed = false
                 sendVolume()
+            }
+            when (state) {
+                SpaAbi.STREAM_STATE_ERROR -> complaint = error.readCString()
+                SpaAbi.STREAM_STATE_STREAMING -> complaint = null
+                // The server's doing and never ours: a disconnect here takes
+                // the pointer away before the library announces this state.
+                SpaAbi.STREAM_STATE_UNCONNECTED -> if (stream.address() != 0L) {
+                    endedBecause = error.readCString() ?: complaint ?: "it gave no reason"
+                    ring?.close()
+                }
             }
             loop.signal()
         }
