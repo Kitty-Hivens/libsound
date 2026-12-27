@@ -216,6 +216,10 @@ internal class PulseMixer private constructor(
     @Volatile
     private var lastDeviceRow: DeviceRow? = null
 
+    /** Why the last walk or lookup was refused, or zero where it was not. */
+    @Volatile
+    private var deviceLookupError = 0
+
     /**
      * Devices this process created, by the name they were given.
      *
@@ -517,7 +521,7 @@ internal class PulseMixer private constructor(
         // caller that could ask for it by name would be one call away from
         // removing a user's own configuration.
         val index = ownedModules.remove(id.value) ?: return false
-        return unloadModule(index)
+        return roundTrip.withLock { removeDevice(id.value, index) }
     }
 
     /**
@@ -760,17 +764,22 @@ internal class PulseMixer private constructor(
     }
 
     private fun removeOwnedModules() {
-        undo(ownedModules, "the creation of device", canReturn = false) { _, index -> unloadModule(index) }
+        undo(ownedModules, "the creation of device", canReturn = false, ::removeDevice)
     }
 
     /**
-     * Load a module and remember what it made, or null when the server refused.
+     * Load a module and remember what it made, or null when the server refused
+     * or would call the device something else.
      *
      * The index comes back through a callback rather than a return value, which
      * is why this waits: a caller that got a device id without knowing the load
      * succeeded would have a name for something that does not exist.
      */
     private fun loadModule(name: String, module: String, argument: String): DeviceId? = roundTrip.withLock {
+        if (!isFree(name)) {
+            log.info("no device called {}: the name is taken, or not one this server gives", name)
+            return@withLock null
+        }
         val index = pulse.locked {
             Arena.ofConfined().use { call ->
                 loadedModuleIndex = PulseAbi.INVALID_INDEX
@@ -793,10 +802,62 @@ internal class PulseMixer private constructor(
             return@withLock null
         }
         ownedModules[name] = index
+        if (!awaitListed(name, present = true)) {
+            // A name can belong to a card or a cached sample too, which nothing
+            // above asked about, and the device has another one then.
+            log.info("the server did not call its device {}; taking it away again", name)
+            if (unloadModule(index)) ownedModules.remove(name)
+            return@withLock null
+        }
         // The device list changed, so the cached rows are one device short
         // until somebody walks it again.
         primeDeviceNames()
         DeviceId(name)
+    }
+
+    /**
+     * Whether a device made as [name] would have that name to itself. Caller
+     * holds [roundTrip].
+     *
+     * The id handed back is the name, so it has to mean the new device and
+     * nothing else. pipewire-pulse makes a second device of a name it already
+     * has, and an id would then reach either one. PulseAudio gives the second
+     * another name, and does the same to a name with characters it does not
+     * take, which it also refuses to look up.
+     */
+    private fun isFree(name: String): Boolean {
+        if (ownedModules.containsKey(name)) return false
+        return StreamDirection.entries.none { direction ->
+            deviceNow(name, direction)?.device?.id?.value == name || deviceLookupError == PulseAbi.ERR_INVALID
+        }
+    }
+
+    /**
+     * Whether a sink called [name] came to be listed, or stopped being where
+     * [present] is false. Caller holds [roundTrip].
+     *
+     * Waited for because pipewire-pulse can answer a load and an unload a moment
+     * before its list has followed.
+     */
+    private fun awaitListed(name: String, present: Boolean): Boolean {
+        val deadline = System.nanoTime() + INTROSPECT_TIMEOUT_NANOS
+        while ((deviceNow(name, StreamDirection.PLAYBACK)?.device?.id?.value == name) != present) {
+            if (System.nanoTime() > deadline) return false
+            try {
+                Thread.sleep(DEVICE_POLL_MILLIS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return true
+    }
+
+    /** Unload what made a device, and see its name free again. Caller holds [roundTrip]. */
+    private fun removeDevice(name: String, index: Int): Boolean {
+        if (!unloadModule(index)) return false
+        if (!awaitListed(name, present = false)) log.debug("a device called {} is still listed after its removal", name)
+        return true
     }
 
     private fun unloadModule(index: Int): Boolean = awaitControl { _, token ->
@@ -876,17 +937,20 @@ internal class PulseMixer private constructor(
      * as the mixer is, and a value recorded from there puts back something a
      * person has changed since.
      */
-    private fun deviceNow(row: DeviceRow): DeviceRow? {
-        val (symbol, stub) = when (row.device.direction) {
+    private fun deviceNow(row: DeviceRow): DeviceRow? = deviceNow(row.device.id.value, row.device.direction)
+
+    private fun deviceNow(name: String, direction: StreamDirection): DeviceRow? {
+        val (symbol, stub) = when (direction) {
             StreamDirection.PLAYBACK -> "pa_context_get_sink_info_by_name" to sinkStub
             StreamDirection.CAPTURE -> "pa_context_get_source_info_by_name" to sourceStub
         }
         return pulse.locked {
             Arena.ofConfined().use { call ->
                 lastDeviceRow = null
+                deviceLookupError = 0
                 deviceLookupComplete = false
                 val op = lib.handle(symbol).invokeExact(
-                    pulse.context, call.allocateUtf8(row.device.id.value), stub, beginRoundTrip(),
+                    pulse.context, call.allocateUtf8(name), stub, beginRoundTrip(),
                 ) as MemorySegment
                 if (op.address() == 0L) return@locked null
                 pulse.releaseOperation(op)
@@ -1152,6 +1216,7 @@ internal class PulseMixer private constructor(
         runCatching {
             if (!ours(userData)) return@runCatching
             if (eol != 0) {
+                deviceLookupError = if (eol < 0) pulse.errno() else 0
                 deviceLookupComplete = true
                 pulse.signal()
                 return@runCatching
@@ -1179,6 +1244,7 @@ internal class PulseMixer private constructor(
         runCatching {
             if (!ours(userData)) return@runCatching
             if (eol != 0) {
+                deviceLookupError = if (eol < 0) pulse.errno() else 0
                 deviceLookupComplete = true
                 pulse.signal()
                 return@runCatching
@@ -1504,6 +1570,9 @@ internal class PulseMixer private constructor(
         private const val FALLBACK_CHANNELS = 2
 
         private const val INTROSPECT_TIMEOUT_NANOS = 2_000_000_000L
+
+        /** One round trip per poll while a device is on its way into the list or out of it. */
+        private const val DEVICE_POLL_MILLIS = 20L
 
         /** Long enough for a description, short enough not to be an argument list. */
         private const val MAX_DEVICE_NAME = 64

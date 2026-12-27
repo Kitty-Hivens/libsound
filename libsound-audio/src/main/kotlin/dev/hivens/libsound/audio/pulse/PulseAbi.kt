@@ -458,6 +458,9 @@ internal object PulseAbi {
     /** `pa_stream_writable_size` returns this on failure. */
     const val SIZE_ERROR = -1L
 
+    /** What PulseAudio refuses a question about a name with, when no device can have that name. */
+    const val ERR_INVALID = 3
+
     /** What a request about a stream, a device or a module that is not there is refused with. */
     const val ERR_NOENTITY = 5
     const val ERR_NODATA = 16

@@ -367,6 +367,39 @@ class PulseDeviceControlTest {
     }
 
     @Test
+    fun `a name that is taken makes no second device`() {
+        // An id is a name, so two devices of one name share an id. One server
+        // makes the second all the same and the other calls it something else,
+        // and a caller holding the id it asked for has the wrong device on both.
+        val mixer = checkNotNull(mixer)
+        val id = checkNotNull(mixer.createVirtualSink(name))
+        mixer.createVirtualSink(name) shouldBe null
+        mixer.createVirtualSink("$name.monitor") shouldBe null
+        // From a mixer that did not make it, which has only the server to ask.
+        checkNotNull(VolumeMixers.open("libsound device test other")).use { other ->
+            other.createVirtualSink(name) shouldBe null
+        }
+        namesOnServer() shouldBe listOf(name)
+        // And it is free again as soon as the first is gone.
+        mixer.removeVirtualSink(id) shouldBe true
+        mixer.createVirtualSink(name) shouldBe id
+        namesOnServer() shouldBe listOf(name)
+    }
+
+    @Test
+    fun `an id is the name the device has, or there is no device`() {
+        // PulseAudio takes ASCII only and would replace every other letter,
+        // while pipewire-pulse keeps them. Either answer is honest, and an id
+        // for a device that is called something else is not.
+        val id = checkNotNull(mixer).createVirtualSink("${name}_\u0437\u0432\u0443\u043a")
+        namesOnServer() shouldBe listOfNotNull(id?.value)
+    }
+
+    /** Every sink whose name begins with [name], as `pactl` lists them. */
+    private fun namesOnServer(): List<String> = PulseRow.pactl("list", "sinks", "short").lines()
+        .mapNotNull { it.split('\t').getOrNull(1) }.filter { it.startsWith(name) }
+
+    @Test
     fun `control of something that is gone answers false rather than pretending`() {
         val mixer = checkNotNull(mixer)
         val absent = DeviceId("libsound_no_such_device")
