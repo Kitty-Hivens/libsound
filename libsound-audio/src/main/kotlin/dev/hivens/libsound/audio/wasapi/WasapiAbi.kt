@@ -82,6 +82,12 @@ internal object WasapiAbi {
     const val VOLUME_GET_MASTER = 4
     const val VOLUME_SET_MUTE = 5
 
+    // -- IAudioStreamVolume --------------------------------------------------
+
+    const val STREAM_VOLUME_GET_CHANNEL_COUNT = 3
+    const val STREAM_VOLUME_SET_ALL = 6
+    const val STREAM_VOLUME_GET_ALL = 7
+
     // -- IAudioSessionControl ------------------------------------------------
 
     const val SESSION_CONTROL_SET_DISPLAY_NAME = 5
@@ -156,6 +162,7 @@ internal object WasapiAbi {
     const val IID_AUDIO_RENDER_CLIENT = "F294ACFC-3146-4483-A7BF-ADDCA7C260E2"
     const val IID_AUDIO_CLOCK = "CD63314F-3FBA-4A1B-812C-EF96358728E7"
     const val IID_SIMPLE_AUDIO_VOLUME = "87CE5498-68D6-44E5-9215-6DA47EF883D8"
+    const val IID_AUDIO_STREAM_VOLUME = "93014887-242D-4068-8A15-CF5E93B90FE3"
     const val IID_AUDIO_SESSION_CONTROL = "F4B1A599-7266-4319-A8CA-E70ACB11E8CD"
     const val IID_AUDIO_SESSION_MANAGER2 = "77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"
     const val IID_AUDIO_SESSION_CONTROL2 = "BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"

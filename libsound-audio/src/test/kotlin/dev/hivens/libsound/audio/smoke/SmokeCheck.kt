@@ -12,6 +12,7 @@ import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.AudioBackends
 import dev.hivens.libsound.audio.VolumeMixers
 import dev.hivens.libsound.audio.closeWhileOpening
+import dev.hivens.libsound.audio.wasapi.WasapiSink
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -26,9 +27,9 @@ import kotlin.system.exitProcess
  * person runs instead: it exercises the same rules the contract asserts, prints
  * a pass or a failure for each, and stops at the questions no assertion can
  * answer -- whether a tone was audible, whether the desktop's mixer shows the
- * stream under our name, whether the slider moves with our volume, whether
- * stopping actually silences the device, and whether the applications we list
- * are the ones the system mixer shows.
+ * stream under our name, whether the slider follows our volume or stays where
+ * it belongs, whether stopping actually silences the device, and whether the
+ * applications we list are the ones the system mixer shows.
  *
  *     ./gradlew smoke
  *
@@ -143,7 +144,13 @@ private fun playback(backend: AudioBackend) {
         println()
         println("  -> setting volume to ${(QUIET_VOLUME * 100).roundToInt()}%")
         sink.setVolume(QUIET_VOLUME)
-        ask("3. Did the tone get QUIETER, and did the mixer's slider MOVE with it?")
+        ask(
+            if (backend.name == "wasapi" || backend.name == "pipewire") {
+                "3. Did the tone get QUIETER, and did the mixer's slider STAY where it was?"
+            } else {
+                "3. Did the tone get QUIETER, and did the mixer's slider MOVE with it?"
+            },
+        )
         sink.write(second, 0, second.size)
         check("volume() reports what was set", sink.volume() in (QUIET_VOLUME - 0.01f)..(QUIET_VOLUME + 0.01f))
         sink.setVolume(1f)
@@ -194,6 +201,11 @@ private fun mixer(backend: AudioBackend) {
         println(" volume in any public API; anywhere else it is a finding.)")
         return
     }
+    // Before anything of ours is open, since on Windows a stream left behind
+    // would hide in the row of one that is.
+    closeWhileOpening { backend.createSink(SinkConfig(applicationName = APP)) }
+    Thread.sleep(300)
+    check("a sink closed while it opens leaves no row behind", mixer.streams().none { it.isOurs })
     // A stream of our own, alive for this section. The list is otherwise empty
     // on a machine where nothing else happens to be playing, which is every
     // clean test runner -- and an empty list would read as a broken mixer
@@ -221,11 +233,7 @@ private fun mixer(backend: AudioBackend) {
         streams.firstOrNull { it.isOurs }
             ?.takeIf { Capability.STREAM_CONTROL in mixer.capabilities }
             ?.let { mine -> writeOurOwnRow(mixer, mine) }
-        aVolumePerStream(backend, mixer, ours)
-        val rows = mixer.streams().count { it.isOurs }
-        closeWhileOpening { backend.createSink(SinkConfig(applicationName = APP)) }
-        Thread.sleep(300)
-        check("a sink closed while it opens leaves no row behind", mixer.streams().count { it.isOurs } == rows)
+        if (backend.name == "wasapi") oneRowForTheApplication(backend, mixer, ours) else aRowPerStream(backend, mixer, ours)
         aSliderPerGroup(backend, mixer)
         // Everybody else's rows are read and never written: a diagnostic that
         // quietly changed the volume of whatever the tester had playing would
@@ -271,7 +279,7 @@ private fun writeOurOwnRow(mixer: VolumeMixer, mine: AudioStream) {
  * Read off the mixer rather than asked of the sinks, because a sink answers
  * with what it was told and not with what the system plays it at.
  */
-private fun aVolumePerStream(backend: AudioBackend, mixer: VolumeMixer, first: AudioSink) {
+private fun aRowPerStream(backend: AudioBackend, mixer: VolumeMixer, first: AudioSink) {
     fun ourRows() = mixer.streams().filter { it.isOurs }.associate { it.id to it.volume }
     first.setVolume(QUIET_VOLUME)
     Thread.sleep(300)
@@ -286,15 +294,6 @@ private fun aVolumePerStream(backend: AudioBackend, mixer: VolumeMixer, first: A
         Thread.sleep(300)
         val both = ourRows()
         check("a second stream has a row of its own", both.size == before.size + 1)
-        if (backend.name == "wasapi") {
-            // The other two platforms have this from the server, or have no mixer.
-            ourRows().keys.forEach { mixer.setMuted(it, true) }
-            backend.createSink(SinkConfig(applicationName = APP)).use { third ->
-                third.open(format)
-                check("a stream that opens in a muted application is muted", mixer.streams().filter { it.isOurs }.all { it.muted })
-            }
-            both.keys.forEach { mixer.setMuted(it, false) }
-        }
         check(
             "a second stream leaves the first one's volume alone",
             before.isNotEmpty() && before.all { (id, volume) -> both[id]?.let { abs(it - volume) < 0.01f } == true },
@@ -307,6 +306,64 @@ private fun aVolumePerStream(backend: AudioBackend, mixer: VolumeMixer, first: A
     Thread.sleep(300)
     check("a stream that was closed leaves the mixer's list", ourRows().keys == before.keys)
     first.setVolume(1f)
+}
+
+/**
+ * The one row Windows has for everything of the application in no volume group.
+ *
+ * The row is the person's, so it is moved and muted from the mixer only. What a
+ * sink sets for itself reaches its own stream, which no mixer shows, so that
+ * half is read off the stream.
+ */
+private fun oneRowForTheApplication(backend: AudioBackend, mixer: VolumeMixer, first: AudioSink) {
+    val format = AudioFormat(48_000, 2)
+    val opened = mutableListOf<AudioSink>()
+    fun open(): AudioSink {
+        val sink = backend.createSink(SinkConfig(applicationName = APP, mediaRole = MediaRole.EVENT)).also(opened::add)
+        sink.open(format)
+        return sink
+    }
+    fun ourRows() = mixer.streams().filter { it.isOurs }
+    fun rowsAreAt(volume: Float) = ourRows().let { rows -> rows.isNotEmpty() && rows.all { abs(it.volume - volume) < 0.01f } }
+    fun rowsAreMuted(wanted: Boolean) = ourRows().let { rows -> rows.isNotEmpty() && rows.all { it.muted == wanted } }
+    fun AudioSink.playsAt(volume: Float) =
+        (this as WasapiSink).channelVolumes().let { it != null && it.size == format.channels && it.all { level -> abs(level - volume) < 0.01f } }
+    val row = ourRows().firstOrNull()
+    check("the application has a row under its name", row?.applicationName == APP)
+    if (row == null) return
+    try {
+        mixer.setVolume(row.id, 0.5f)
+        val second = open()
+        check("two sinks in no group share one row", ourRows().map { it.id } == listOf(row.id))
+        check("a sink that opens leaves the row where a person has put it", rowsAreAt(0.5f))
+        first.open(format)
+        check("so does one that opens again", rowsAreAt(0.5f))
+        second.setVolume(QUIET_VOLUME)
+        check("a volume set on one sink does not move the row", rowsAreAt(0.5f))
+        mixer.setMuted(row.id, true)
+        val third = open()
+        check("a row muted in the mixer covers a sink that opens later", rowsAreMuted(true))
+        third.setMuted(false)
+        third.setVolume(1f)
+        check("no sink takes a person's mute off the row", rowsAreMuted(true))
+        mixer.setMuted(row.id, false)
+        second.setMuted(true)
+        check("a mute set on one sink does not mute the row", rowsAreMuted(false))
+        check("a muted sink is silent", second.playsAt(0f))
+        check("and the one beside it is as it was", first.playsAt(1f) && first.volume() == 1f && !first.isMuted())
+        second.open(format)
+        check("a mute holds over a reopen", second.isMuted() && second.playsAt(0f))
+        second.setMuted(false)
+        check("a sink let be heard again is at the volume it had", second.volume() == QUIET_VOLUME && second.playsAt(QUIET_VOLUME))
+        second.open(format)
+        check("a volume holds over a reopen", second.volume() == QUIET_VOLUME && second.playsAt(QUIET_VOLUME))
+        check("none of it has moved the row", rowsAreAt(0.5f) && rowsAreMuted(false))
+    } catch (e: Throwable) {
+        check("the sinks of one row open and answer (${e.message})", false)
+    } finally {
+        opened.asReversed().forEach { runCatching { it.close() } }
+        mixer.restoreAll()
+    }
 }
 
 /**

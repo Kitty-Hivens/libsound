@@ -35,7 +35,7 @@ internal object WasapiShapes {
     /** `HRESULT f(this, in, out)`: QueryInterface, GetValue, OnPropertyValueChanged. */
     val IN_OUT: FunctionDescriptor = FunctionDescriptor.of(I32, ADDR, ADDR, ADDR)
 
-    /** `HRESULT f(this, int, out)`: Item, OpenPropertyStore, SetMute with its context. */
+    /** `HRESULT f(this, int, pointer)`: Item, OpenPropertyStore, SetMute with its context, SetAllVolumes. */
     val INT_OUT: FunctionDescriptor = FunctionDescriptor.of(I32, ADDR, I32, ADDR)
 
     /** `HRESULT f(this, int, int, out)`: EnumAudioEndpoints, GetDefaultAudioEndpoint. */

@@ -9,6 +9,7 @@ import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.GroupVolume
 import dev.hivens.libsound.audio.GroupVolumes
+import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.identityOfVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
@@ -25,9 +26,24 @@ import kotlin.math.abs
  * An [AudioSink] over WASAPI in shared mode.
  *
  * Better than the fallback in every dimension that matters here: `IAudioClock`
- * is a sample-accurate playhead, `ISimpleAudioVolume` is the per-application
- * volume the Windows mixer shows and follows, and `IAudioSessionControl` gives
- * the session the name a user sees instead of the JVM's.
+ * is a sample-accurate playhead, the system applies the volume, and
+ * `IAudioSessionControl` gives the session the name a user sees instead of the
+ * JVM's.
+ *
+ * ## Two volumes, and the mixer shows one of them
+ *
+ * Windows plays a stream at the product of its session's volume and its own.
+ * A session is a row in the mixer and the row shows the session's.
+ *
+ * Every sink in no volume group plays in the session the process has by
+ * default, so an application is one row however many streams it opens, and what
+ * a person does to that row holds for all of them. It is theirs, and nothing
+ * here writes to it: [setVolume] and [setMuted] of such a sink go to the stream
+ * alone, through `IAudioStreamVolume`. Written to the session, a notification
+ * that opens at full would put the music back to full with it.
+ *
+ * A volume group is a session of its own, and there the slider is the volume of
+ * the group, through `ISimpleAudioVolume`.
  *
  * ## Two traps, both pinned in [WasapiAbi]
  *
@@ -51,8 +67,6 @@ internal class WasapiSink(
     private val enumerator: MemorySegment,
     private val config: SinkConfig,
     private val baseCapabilities: Capabilities,
-    /** The rows of the backend this sink came from. */
-    private val rows: WasapiRows,
     /** The volume groups of the backend this sink came from. */
     private val volumes: GroupVolumes,
     private val sessionEvents: WasapiSessionEvents,
@@ -64,8 +78,8 @@ internal class WasapiSink(
     private val volumeHandlers = volumes.handlers()
 
     /**
-     * Which session this sink is in while it is open: the endpoint's and the
-     * session's identifiers together, since each endpoint has its own.
+     * Which session a sink in a group is in while it is open: the endpoint's and
+     * the session's identifiers together, since each endpoint has its own.
      */
     @Volatile
     private var session: String? = null
@@ -78,23 +92,15 @@ internal class WasapiSink(
     private val closed = AtomicBoolean(false)
 
     /**
-     * The audio session this sink plays in, alone or with the rest of its
-     * volume group.
+     * The audio session of this sink's volume group, or null for the one the
+     * process has by default.
      *
-     * A volume on Windows belongs to a session rather than to a stream. A
-     * client that names none joins the one session its process has by default,
-     * and there every stream is at the level set last: a notification opening
-     * at full put the music back to full with it. The name and the icon belong
-     * to the session as well.
-     *
-     * One for the life of the sink, so a reopen comes back to the same row. For
-     * a group it is worked out from the names, so every sink of it arrives at
-     * the same one.
+     * Worked out from the names, so every sink of the group arrives at the same
+     * one.
      */
-    private val sessionId: String = when (config.volumeGroup) {
-        null -> UUID.randomUUID()
-        else -> UUID.nameUUIDFromBytes(checkNotNull(config.identityOfVolume).toByteArray())
-    }.toString()
+    private val sessionId: String? = config.volumeGroup?.let {
+        UUID.nameUUIDFromBytes(checkNotNull(config.identityOfVolume).toByteArray()).toString()
+    }
 
     /**
      * Held whenever a pointer below is dereferenced, and not merely while one
@@ -120,8 +126,13 @@ internal class WasapiSink(
     private var client = MemorySegment.NULL
     private var render = MemorySegment.NULL
     private var clock = MemorySegment.NULL
-    private var simpleVolume = MemorySegment.NULL
     private var sessionControl = MemorySegment.NULL
+
+    /** The slider of the group's session. A sink in no group never has it. */
+    private var simpleVolume = MemorySegment.NULL
+
+    /** The volume of this stream alone. A sink in a group never has it. */
+    private var streamVolume = MemorySegment.NULL
 
     /**
      * The calls a running stream makes on every write and every position read,
@@ -140,7 +151,7 @@ internal class WasapiSink(
      *
      * The volume and session interfaces are asked for when the stream opens and
      * an endpoint may refuse either. Reporting them from a constant meant a sink
-     * that never got `ISimpleAudioVolume` still claimed STREAM_VOLUME, and
+     * that never got its volume interface still claimed STREAM_VOLUME, and
      * setVolume then returned quietly while volume() echoed the value back --
      * the discovered-by-failing case this enum exists to prevent.
      *
@@ -172,10 +183,10 @@ internal class WasapiSink(
     @Volatile
     private var positionBase = 0L
 
+    /** The volume and the mute of a sink in no group, each null until somebody sets it. */
     @Volatile
-    private var volumeValue = 1f
+    private var volumeValue: Float? = null
 
-    /** The mute of a sink in no group, or null until somebody sets one. */
     @Volatile
     private var mutedValue: Boolean? = null
 
@@ -239,15 +250,12 @@ internal class WasapiSink(
         com.ensureComOnThisThread()
         // While the old session is still there to be asked.
         hearSlider()
-        // Asked before the lock below is taken, since it is asked of the others
-        // under theirs.
-        val muted = if (isOpen) isRowMuted() else wantedMute() == null && rows.areMuted()
         releaseInterfaces()
         positionBase = 0
         holdEnumerator()
 
         try {
-            openHeld(format, muted)
+            openHeld(format)
         } finally {
             com.release(enumerator)
         }
@@ -262,7 +270,7 @@ internal class WasapiSink(
         com.method(enumerator, WasapiAbi.ADD_REF, WasapiShapes.SELF).invokeExact(enumerator) as Int
     }
 
-    private fun openHeld(format: AudioFormat, muted: Boolean) {
+    private fun openHeld(format: AudioFormat) {
         Arena.ofConfined().use { call ->
             // Every interface taken on the way to a published sink, so that a
             // failure anywhere below gives all of it back. COM has no scope and
@@ -276,16 +284,18 @@ internal class WasapiSink(
                 val audioClient = activateClient(call, fresh).also(taken::add)
                 initialiseClient(call, audioClient, format)
 
+                val volumeInterface =
+                    if (group != null) WasapiAbi.IID_SIMPLE_AUDIO_VOLUME else WasapiAbi.IID_AUDIO_STREAM_VOLUME
                 val services = ServicePointers(
                     render = service(call, audioClient, WasapiAbi.IID_AUDIO_RENDER_CLIENT, "IAudioRenderClient")
                         .also(taken::add),
                     clock = service(call, audioClient, WasapiAbi.IID_AUDIO_CLOCK, "IAudioClock")
                         .also(taken::add),
-                    // The last two are conveniences, not requirements: a session
-                    // without a volume interface still plays, it just cannot be
-                    // moved from the mixer. Their absence is reported through the
-                    // capability set, never by refusing to open.
-                    volume = serviceOrNull(call, audioClient, WasapiAbi.IID_SIMPLE_AUDIO_VOLUME)
+                    // The last two are conveniences, not requirements: a stream
+                    // without a volume interface still plays. Their absence is
+                    // reported through the capability set, never by refusing to
+                    // open.
+                    volume = serviceOrNull(call, audioClient, volumeInterface)
                         ?.also(taken::add),
                     session = serviceOrNull(call, audioClient, WasapiAbi.IID_AUDIO_SESSION_CONTROL)
                         ?.also(taken::add),
@@ -306,7 +316,8 @@ internal class WasapiSink(
                     client = audioClient
                     render = services.render
                     clock = services.clock
-                    simpleVolume = services.volume ?: MemorySegment.NULL
+                    val volume = services.volume ?: MemorySegment.NULL
+                    if (group != null) simpleVolume = volume else streamVolume = volume
                     sessionControl = services.session ?: MemorySegment.NULL
                     paddingCall = com.method(audioClient, WasapiAbi.CLIENT_GET_CURRENT_PADDING, HR_OUT)
                     getBufferCall = com.method(services.render, WasapiAbi.RENDER_GET_BUFFER, GET_BUFFER)
@@ -316,7 +327,10 @@ internal class WasapiSink(
                     openCapabilities = Capabilities(
                         buildSet {
                             addAll(baseCapabilities.supported)
-                            if (services.volume == null) removeAll(setOf(Capability.STREAM_VOLUME, Capability.VOLUME_GROUPS))
+                            if (services.volume == null) {
+                                remove(Capability.STREAM_VOLUME)
+                                if (group != null) remove(Capability.VOLUME_GROUPS)
+                            }
                             if (services.session == null) remove(Capability.STREAM_IDENTITY)
                         },
                     )
@@ -333,16 +347,14 @@ internal class WasapiSink(
                     // released them out from under both.
                     try {
                         nameTheSession(call)
-                        session = com.deviceId(fresh)?.plus(sessionId)
+                        session = sessionId?.let { com.deviceId(fresh)?.plus(it) }
                         arriveAtVolume()
-                        if (muted) muteRow(true, MemorySegment.NULL)
                         if (group != null && sessionControl.address() != 0L) {
                             hearing = sessionEvents.register(sessionControl) { volumes.later(::hearSlider) }
                         }
                         // The contract's first rule: open starts the device.
                         hr(callClient(WasapiAbi.CLIENT_START), "IAudioClient::Start")
                         running = true
-                        rows.join(this)
                     } catch (failure: Throwable) {
                         // An open that failed leaves nothing open, and nothing in
                         // the volume group.
@@ -393,10 +405,12 @@ internal class WasapiSink(
                         return@use
                     }
                     val chunkFrames = minOf(free.toLong(), totalFrames - writtenFrames)
-                    val buffer = getBuffer(call, renderClient, chunkFrames.toInt())
                     val bytes = (chunkFrames * format.bytesPerFrame).toInt()
+                    val from = (offset + writtenFrames * format.bytesPerFrame).toInt()
+                    val scaled = scaledHere(data, from, bytes, format)
+                    val buffer = getBuffer(call, renderClient, chunkFrames.toInt())
                     MemorySegment.copy(
-                        data, (offset + writtenFrames * format.bytesPerFrame).toInt(),
+                        scaled ?: data, if (scaled == null) from else 0,
                         buffer.reinterpret(bytes.toLong()), ValueLayout.JAVA_BYTE, 0L, bytes,
                     )
                     releaseBuffer(renderClient, chunkFrames.toInt())
@@ -409,6 +423,18 @@ internal class WasapiSink(
             // close does not queue behind it.
             if (waitMillis > 0) Thread.sleep(waitMillis)
         }
+    }
+
+    /**
+     * The samples at this sink's own volume, or null where the stream has them
+     * scaled by the system or there is nothing to scale. Caller holds
+     * [interfaceLock].
+     */
+    private fun scaledHere(data: ByteArray, from: Int, bytes: Int, format: AudioFormat): ByteArray? {
+        if (group != null || streamVolume.address() != 0L) return null
+        val volume = ownVolume() ?: return null
+        return data.copyOfRange(from, from + bytes)
+            .also { SampleVolume.scale(it, 0, bytes, format.encoding, volume) }
     }
 
     override fun start() {
@@ -546,7 +572,7 @@ internal class WasapiSink(
             synchronized(group) { group.set(wanted) }
         } else {
             volumeValue = wanted
-            applyVolume()
+            applyOwnVolume()
         }
     }
 
@@ -555,19 +581,23 @@ internal class WasapiSink(
      * move as well.
      */
     override fun volume(): Float {
-        if (group == null) return volumeValue
+        if (group == null) return volumeValue ?: 1f
         hearSlider()
         return group.volume ?: 1f
     }
 
     override fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit = volumeHandlers.addVolume(handler)
 
+    /**
+     * The mute of the group's slider, or the stream's own volume at nothing for
+     * a sink in no group, since the only mute Windows has is the row's.
+     */
     override fun setMuted(muted: Boolean) {
         if (group != null) {
             synchronized(group) { group.setMuted(muted) }
         } else {
             mutedValue = muted
-            applyMute()
+            applyOwnVolume()
         }
     }
 
@@ -629,20 +659,32 @@ internal class WasapiSink(
     }
 
     /**
-     * Brings a stream that has just opened and its group to one volume. Under
-     * both locks.
+     * Brings a stream that has just opened to its own volume, or it and its
+     * group to one. Under both locks.
      *
-     * Another sink playing in the session has the slider a person may have just
-     * moved, so there the session is asked. Otherwise it is new, or left over
-     * from a stream that has closed, and is told.
+     * Another sink of the group playing in the session has the slider a person
+     * may have just moved, so there the session is asked. Otherwise it is new,
+     * or left over from a stream that has closed, and is told.
      */
     private fun arriveAtVolume() {
-        if (group != null) {
-            group.join(this)
-            if (group.others(this).any(::sharesSessionWith)) return hearSlider()
-        }
+        if (group == null) return arriveAtOwnVolume()
+        group.join(this)
+        if (group.others(this).any(::sharesSessionWith)) return hearSlider()
         applyVolume()
         applyMute()
+    }
+
+    /**
+     * Asked for at every open, whether or not anybody has set a volume, because
+     * an interface that was handed out can still refuse the call. The samples
+     * carry the volume from there, and the capability goes as it does where
+     * there is no interface at all. Caller holds [interfaceLock].
+     */
+    private fun arriveAtOwnVolume() {
+        if (streamVolume.address() == 0L || applyOwnVolume()) return
+        com.release(streamVolume)
+        streamVolume = MemorySegment.NULL
+        openCapabilities = Capabilities(openCapabilities.supported - Capability.STREAM_VOLUME)
     }
 
     /** What the session is at, or null where there is none to ask. */
@@ -675,7 +717,6 @@ internal class WasapiSink(
         hearSlider()
         ignoringFailure {
             com.ensureComOnThisThread()
-            rows.leave(this, isRowMuted())
             synchronized(interfaceLock) {
                 if (running && client.address() != 0L) callClient(WasapiAbi.CLIENT_STOP)
             }
@@ -795,7 +836,7 @@ internal class WasapiSink(
             WasapiShapes.CLIENT_INITIALIZE,
         ).invokeExact(
             audioClient, WasapiAbi.SHAREMODE_SHARED, flags,
-            duration, 0L, wfx, WasapiCom.guid(call, sessionId),
+            duration, 0L, wfx, sessionId?.let { WasapiCom.guid(call, it) } ?: MemorySegment.NULL,
         ) as Int
         if (result == WasapiAbi.AUDCLNT_E_UNSUPPORTED_FORMAT) {
             throw AudioException("the audio engine refused $format even with AUTOCONVERTPCM")
@@ -928,7 +969,7 @@ internal class WasapiSink(
     private fun applyVolume(): Unit = synchronized(interfaceLock) {
         val volume = simpleVolume
         if (volume.address() == 0L) return
-        val wanted = if (group != null) group.volume ?: return else volumeValue
+        val wanted = group?.volume ?: return
         runCatching {
             com.method(
                 volume, WasapiAbi.VOLUME_SET_MASTER,
@@ -941,23 +982,70 @@ internal class WasapiSink(
      * Apart from the volume, so that setting either never takes back what a
      * person has just done to the other.
      */
-    private fun applyMute() {
-        muteRow(wantedMute() ?: return, sessionEvents.context)
-    }
-
-    /** What the application, or the group, has said of the mute. Null where neither has. */
-    private fun wantedMute(): Boolean? = if (group != null) group.muted else mutedValue
-
-    /** Whether this sink's row is muted, whoever did it. False where there is none. */
-    fun isRowMuted(): Boolean = sessionMute() ?: false
-
-    private fun muteRow(muted: Boolean, context: MemorySegment): Unit = synchronized(interfaceLock) {
+    private fun applyMute(): Unit = synchronized(interfaceLock) {
         val volume = simpleVolume
         if (volume.address() == 0L) return
+        val wanted = group?.muted ?: return
         runCatching {
             com.method(volume, WasapiAbi.VOLUME_SET_MUTE, WasapiShapes.INT_OUT)
-                .invokeExact(volume, if (muted) 1 else 0, context) as Int
+                .invokeExact(volume, if (wanted) 1 else 0, sessionEvents.context) as Int
         }.onFailure { log.debug("SetMute failed: {}", it.message) }
+    }
+
+    /** What a sink in no group is to play at, or null where nobody has said anything. */
+    private fun ownVolume(): Float? = when (mutedValue) {
+        true -> 0f
+        false -> volumeValue ?: 1f
+        null -> volumeValue
+    }
+
+    /** Whether the system took it. False as well where there is no interface to tell. */
+    private fun applyOwnVolume(): Boolean = synchronized(interfaceLock) {
+        val volume = streamVolume
+        if (volume.address() == 0L) return false
+        val wanted = ownVolume() ?: 1f
+        runCatching {
+            Arena.ofConfined().use { call ->
+                val channels = channelCount(call, volume)
+                val levels = call.allocateFrom(ValueLayout.JAVA_FLOAT, *FloatArray(channels) { wanted })
+                hr(
+                    com.method(volume, WasapiAbi.STREAM_VOLUME_SET_ALL, WasapiShapes.INT_OUT)
+                        .invokeExact(volume, channels, levels) as Int,
+                    "IAudioStreamVolume::SetAllVolumes",
+                )
+            }
+        }.onFailure { log.debug("the stream keeps the volume it had: {}", it.message) }.isSuccess
+    }
+
+    /**
+     * What the system plays each channel of this stream alone at, or null where
+     * there is nobody to ask. [volume] answers with what was set and cannot tell
+     * whether it arrived.
+     */
+    fun channelVolumes(): List<Float>? = synchronized(interfaceLock) {
+        val volume = streamVolume
+        if (volume.address() == 0L) return null
+        Arena.ofConfined().use { call ->
+            val channels = channelCount(call, volume)
+            val levels = call.allocate(ValueLayout.JAVA_FLOAT, channels.toLong())
+            hr(
+                com.method(volume, WasapiAbi.STREAM_VOLUME_GET_ALL, WasapiShapes.INT_OUT)
+                    .invokeExact(volume, channels, levels) as Int,
+                "IAudioStreamVolume::GetAllVolumes",
+            )
+            levels.toArray(ValueLayout.JAVA_FLOAT).toList()
+        }
+    }
+
+    /** Asked of the stream, since both calls above are refused for any other number. */
+    private fun channelCount(call: Arena, volume: MemorySegment): Int {
+        val out = call.allocate(ValueLayout.JAVA_INT)
+        hr(
+            com.method(volume, WasapiAbi.STREAM_VOLUME_GET_CHANNEL_COUNT, WasapiShapes.OUT)
+                .invokeExact(volume, out) as Int,
+            "IAudioStreamVolume::GetChannelCount",
+        )
+        return out.get(ValueLayout.JAVA_INT, 0)
     }
 
     private fun releaseInterfaces() {
@@ -966,7 +1054,7 @@ internal class WasapiSink(
             session = null
             hearing?.let(sessionEvents::unregister)
             hearing = null
-            val held = listOf(sessionControl, simpleVolume, clock, render, client, device)
+            val held = listOf(sessionControl, simpleVolume, streamVolume, clock, render, client, device)
             // The bound calls go with the pointers they were bound to: kept, the
             // next open would call through the interfaces released below.
             paddingCall = null
@@ -976,6 +1064,7 @@ internal class WasapiSink(
             streamLatencyCall = null
             sessionControl = MemorySegment.NULL
             simpleVolume = MemorySegment.NULL
+            streamVolume = MemorySegment.NULL
             clock = MemorySegment.NULL
             render = MemorySegment.NULL
             client = MemorySegment.NULL

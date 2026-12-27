@@ -54,6 +54,7 @@ class WasapiComTest {
             WasapiAbi.IID_AUDIO_RENDER_CLIENT,
             WasapiAbi.IID_AUDIO_CLOCK,
             WasapiAbi.IID_SIMPLE_AUDIO_VOLUME,
+            WasapiAbi.IID_AUDIO_STREAM_VOLUME,
             WasapiAbi.IID_AUDIO_SESSION_CONTROL,
             WasapiAbi.IID_UNKNOWN,
             WasapiAbi.PKEY_DEVICE_FRIENDLY_NAME_FMTID,

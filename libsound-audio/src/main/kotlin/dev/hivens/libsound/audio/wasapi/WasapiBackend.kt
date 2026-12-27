@@ -68,7 +68,6 @@ internal class WasapiBackend private constructor(
     private val volumes = GroupVolumes()
 
     private val sessionEvents = WasapiSessionEvents(com)
-    private val rows = WasapiRows()
     private val deviceListeners = CopyOnWriteArrayList<() -> Unit>()
 
     /**
@@ -88,7 +87,7 @@ internal class WasapiBackend private constructor(
 
     override fun createSink(config: SinkConfig): AudioSink {
         BufferRequests.note(config)
-        return channels.register(WasapiSink(com, enumerator, config, SINK_CAPABILITIES, rows, volumes, sessionEvents))
+        return channels.register(WasapiSink(com, enumerator, config, SINK_CAPABILITIES, volumes, sessionEvents))
     }
 
     override fun devices(): List<AudioDevice> {
