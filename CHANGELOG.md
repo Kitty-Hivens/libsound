@@ -3,7 +3,7 @@
 All notable changes to libsound will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-27
 
 ### Fixed
 - A stream on PipeWire plays at the volume its sink was given before `open`. It
