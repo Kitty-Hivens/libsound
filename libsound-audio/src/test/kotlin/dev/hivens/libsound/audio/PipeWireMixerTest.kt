@@ -375,6 +375,29 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a mixer whose server has gone lists nothing, and reports its rows as gone`() {
+        play()
+        // Linked, so that every connection the player makes is there before
+        // the one to be dropped is told apart from the rest.
+        eventually("the stream to be linked to something") {
+            checkNotNull(mixer).streams().firstOrNull { it.applicationName == appName && it.device != null }
+        }
+        val pid = ProcessHandle.current().pid()
+        val others = GraphClients.ofProcess(pid)
+        checkNotNull(PipeWireMixer.openOrNull("$appName dropped")).use { dropped ->
+            val connection = (GraphClients.ofProcess(pid) - others).single()
+            val row = eventually("our own row") { dropped.streams().firstOrNull { it.applicationName == appName } }
+            val gone = CopyOnWriteArrayList<StreamId>()
+            dropped.onStreamsChanged { if (it is StreamEvent.Gone) gone.add(it.id) }
+
+            GraphClients.drop(connection)
+            eventually("the list to empty") { dropped.streams().isEmpty().takeIf { it } }
+            eventually("the row to be reported gone") { gone.firstOrNull { it == row.id } }
+            dropped.setVolume(row.id, 0.5f) shouldBe false
+        }
+    }
+
+    @Test
     fun `a meter on a row reports the level of what is playing`() {
         // Loud audio through a stream of this suite's own, metered by id. What
         // is asserted is that the level moves, because a meter that never moves

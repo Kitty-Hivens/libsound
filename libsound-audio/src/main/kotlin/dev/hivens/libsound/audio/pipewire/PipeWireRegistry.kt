@@ -814,6 +814,8 @@ internal class PipeWireRegistry private constructor(
      * Bound so a barrier ends when the answer it is waiting for will not come.
      * Without it a connection the server has rejected costs the full timeout at
      * connect and says nothing about why.
+     *
+     * The end of the connection arrives here too, and nowhere else.
      */
     fun onCoreError(
         unusedData: MemorySegment,
@@ -824,6 +826,7 @@ internal class PipeWireRegistry private constructor(
     ) {
         ignoringFailure {
             log.debug("the graph refused id {}: {} ({})", id, message.readCString(), result)
+            if (id == SpaAbi.ID_CORE && result == CONNECTION_LOST) forgetGraph()
             // A refusal of the write a setter is waiting on, which is how that
             // setter answers false rather than reporting the request it sent.
             if (id == watchedProxy) proxyRefused = true
@@ -839,6 +842,21 @@ internal class PipeWireRegistry private constructor(
     }
 
     // -- internals ------------------------------------------------------------
+
+    /**
+     * Empty what was heard over a connection that has gone.
+     *
+     * No object is reported leaving when the server itself does, so these would
+     * answer for its last moment for as long as anybody asked.
+     */
+    private fun forgetGraph() {
+        nodes.clear()
+        links.clear()
+        playing.clear()
+        defaultSinkName = null
+        defaultSourceName = null
+        fire()
+    }
 
     private fun defaultName(direction: StreamDirection): String? = when (direction) {
         StreamDirection.PLAYBACK -> defaultSinkName
@@ -1776,6 +1794,9 @@ internal class PipeWireRegistry private constructor(
 
         /** No serial. Real ones are assigned by the graph and positive. */
         private const val NO_SERIAL = 0L
+
+        /** `-EPIPE`, which the client library reports on the core when the server is no longer there. */
+        private const val CONNECTION_LOST = -32
 
         /**
          * How long a connect waits for the graph to answer a sync.

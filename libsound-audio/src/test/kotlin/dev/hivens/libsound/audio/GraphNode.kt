@@ -50,11 +50,25 @@ internal class GraphNode private constructor(private val key: String, private va
         fun ofApplication(name: String): GraphNode = GraphNode("application.name", name)
 
         fun ofDevice(name: String): GraphNode = GraphNode("node.name", name)
-
-        private fun run(vararg words: String): String {
-            val process = ProcessBuilder(*words).redirectErrorStream(true).start()
-            return process.inputStream.bufferedReader().use { it.readText() }
-                .also { process.waitFor(5, TimeUnit.SECONDS) }
-        }
     }
+}
+
+/** The connections the server has, by the process at the other end of them. */
+internal object GraphClients {
+
+    fun ofProcess(pid: Long): Set<String> = run("pw-dump").split(Regex("\n  \\{\n"))
+        .filter { "\"type\": \"PipeWire:Interface:Client\"" in it && Regex("\"pipewire.sec.pid\": \"?$pid\\b") in it }
+        .map { checkNotNull(Regex("\"id\": (\\d+)").find(it)) { "a client with no id" }.groupValues[1] }
+        .toSet()
+
+    /** Has the server close one, which from the other end is the server going away. */
+    fun drop(client: String) {
+        run("pw-cli", "destroy", client)
+    }
+}
+
+private fun run(vararg words: String): String {
+    val process = ProcessBuilder(*words).redirectErrorStream(true).start()
+    return process.inputStream.bufferedReader().use { it.readText() }
+        .also { process.waitFor(5, TimeUnit.SECONDS) }
 }
