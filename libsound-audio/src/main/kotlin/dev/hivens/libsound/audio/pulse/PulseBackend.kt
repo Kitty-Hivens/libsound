@@ -148,13 +148,6 @@ internal class PulseBackend private constructor(
 
     @Volatile
     private var defaultSinkName: String? = null
-    private var serverName: String? = null
-
-    /** Whether the server is pipewire-pulse, asked once and only by whoever needs to know. */
-    private val isPipeWire: Boolean by lazy {
-        roundTrip.withLock { queryServerInfo() }
-        "PipeWire" in serverName.orEmpty()
-    }
 
     @Volatile
     private var defaultSourceName: String? = null
@@ -230,8 +223,7 @@ internal class PulseBackend private constructor(
 
     override fun createSink(config: SinkConfig): AudioSink {
         BufferRequests.note(config)
-        val sendsRole = config.volumeGroup == null || !isPipeWire
-        return channels.register(PulseSink(pulse, config, SINK_CAPABILITIES, volumes, sinkInputs, sendsRole))
+        return channels.register(PulseSink(pulse, config, SINK_CAPABILITIES, volumes, sinkInputs))
     }
 
     override fun devices(): List<AudioDevice> {
@@ -534,7 +526,6 @@ internal class PulseBackend private constructor(
         if (!ours(userData)) return
         runCatching {
             val head = if (info.address() == 0L) null else info.reinterpret(PulseAbi.SERVER_INFO_HEAD)
-            serverName = head?.get(ValueLayout.ADDRESS, PulseAbi.SERVER_INFO_SERVER_NAME)?.readCString()
             defaultSinkName = head?.get(ValueLayout.ADDRESS, PulseAbi.SERVER_INFO_DEFAULT_SINK_NAME)?.readCString()
             defaultSourceName = head?.get(ValueLayout.ADDRESS, PulseAbi.SERVER_INFO_DEFAULT_SOURCE_NAME)?.readCString()
             serverInfoComplete = true

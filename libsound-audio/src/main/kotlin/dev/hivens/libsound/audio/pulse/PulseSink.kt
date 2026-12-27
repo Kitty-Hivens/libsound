@@ -43,15 +43,6 @@ internal class PulseSink(
     /** The volume groups of the backend this sink came from. */
     volumes: GroupVolumes,
     sinkInputs: PulseSinkInputEvents,
-    /**
-     * Whether the server is told what the stream is for.
-     *
-     * Not for a stream in a volume group where PipeWire is the server. Its
-     * session manager files a volume under the role first, in most versions, and
-     * the slider of a group would be shared with every application that plays the
-     * same kind of sound. PulseAudio takes a key of the group's own instead.
-     */
-    private val sendsRole: Boolean = true,
 ) : AudioSink {
 
     /** The slider this sink is under, or null where it has a volume of its own. */
@@ -299,7 +290,12 @@ internal class PulseSink(
             // half existed.
             val mediaName = config.mediaName ?: config.volumeGroup?.name
             mediaName?.let { propSet(setup, proplist, PulseAbi.PROP_MEDIA_NAME, it) }
-            if (sendsRole) propSet(setup, proplist, PulseAbi.PROP_MEDIA_ROLE, config.mediaRole.wireName)
+            // Not for a stream in a group, whose slider and mute are its own.
+            // PulseAudio mutes music and video while a call lasts, which would
+            // be taken for somebody's choice, told to the application and put on
+            // the next stream after the call. And most session managers behind
+            // pipewire-pulse file a volume under the role first.
+            if (slider == null) propSet(setup, proplist, PulseAbi.PROP_MEDIA_ROLE, config.mediaRole.wireName)
 
             // No stream name where there is a media name, and that is the whole
             // of it. pa_stream_new_with_proplist writes its name argument

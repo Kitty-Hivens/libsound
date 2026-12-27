@@ -247,7 +247,6 @@ internal object PulseAbi {
 
     // -- pa_server_info, for which devices are currently default -------------
 
-    const val SERVER_INFO_SERVER_NAME = 24L
     const val SERVER_INFO_DEFAULT_SINK_NAME = 48L
     const val SERVER_INFO_DEFAULT_SOURCE_NAME = 56L
 
