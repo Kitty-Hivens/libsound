@@ -458,6 +458,8 @@ internal object PulseAbi {
     /** `pa_stream_writable_size` returns this on failure. */
     const val SIZE_ERROR = -1L
 
+    /** What a request about a stream, a device or a module that is not there is refused with. */
+    const val ERR_NOENTITY = 5
     const val ERR_NODATA = 16
 
     // -- subscription --------------------------------------------------------

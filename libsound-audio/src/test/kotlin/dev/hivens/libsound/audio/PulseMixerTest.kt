@@ -213,6 +213,27 @@ class PulseMixerTest {
     }
 
     @Test
+    fun `a stream that has ended is not asked about at every restore`() {
+        // What a server refuses is kept for the next restore, and a stream that
+        // has ended will be refused for ever: its number is not given out again.
+        val counted = checkNotNull(PulseMixer.openOrNull("libsound mixer ended test") as? PulseMixer)
+        try {
+            val id = checkNotNull(counted.streams().firstOrNull { it.applicationName == appName }).id
+            counted.setVolume(id, 0.4f) shouldBe true
+            checkNotNull(sink).close()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (counted.streams().any { it.id == id } && System.nanoTime() < deadline) Thread.sleep(20)
+
+            counted.restoreAll()
+            val before = counted.roundTripsSoFar()
+            counted.restoreAll()
+            counted.roundTripsSoFar() shouldBe before
+        } finally {
+            counted.close()
+        }
+    }
+
+    @Test
     fun `a new stream reaches a subscriber`() {
         val appeared = CountDownLatch(1)
         mixer!!.onStreamsChanged { if (it is StreamEvent.Appeared || it is StreamEvent.Changed) appeared.countDown() }

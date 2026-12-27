@@ -242,6 +242,9 @@ internal class PulseMixer private constructor(
 
     private var controlSuccess = false
 
+    /** Why the server refused the last control, or zero where it did not or never answered. */
+    private var controlError = 0
+
     private lateinit var sinkInputStub: MemorySegment
     private lateinit var sourceOutputStub: MemorySegment
     private lateinit var sinkStub: MemorySegment
@@ -539,6 +542,13 @@ internal class PulseMixer private constructor(
     }
 
     override fun restoreAll() {
+        // A close puts everything back itself, and after it there is no server
+        // to ask.
+        if (closed.get()) return
+        undoEverything()
+    }
+
+    private fun undoEverything() {
         // The order is load-bearing throughout, and it goes from what makes
         // devices exist to what is set on them.
         //
@@ -553,17 +563,43 @@ internal class PulseMixer private constructor(
         restoreCardProfiles()
         restoreDevicePorts()
         restoreDevices()
-        val volumes = originalVolumes.entries.map { it.key to it.value }
-        volumes.forEach { originalVolumes.remove(it.first) }
-        val mutes = originalMutes.entries.map { it.key to it.value }
-        mutes.forEach { originalMutes.remove(it.first) }
-        volumes.forEach { (handle, found) ->
-            runCatching { putBackVolume(handle, found) }
-                .onFailure { log.debug("could not restore volume of stream {}: {}", handle, it.message) }
-        }
-        mutes.forEach { (handle, muted) ->
-            runCatching { applyMute(handle, muted) }
-                .onFailure { log.debug("could not restore mute of stream {}: {}", handle, it.message) }
+        undo(originalVolumes, "the volume of stream", canReturn = false, ::putBackVolume)
+        undo(originalMutes, "the mute of stream", canReturn = false, ::applyMute)
+    }
+
+    /**
+     * Put back what [records] holds, and forget each value the server has taken.
+     *
+     * A refusal is logged and its record stays, so the next [restoreAll] asks
+     * again. A headset that is off when a video ends comes back later, and what
+     * it was set to before is known to nobody else. Something that cannot
+     * return is forgotten once the server says it is gone: a stream or a module
+     * has a number that is not given out twice.
+     *
+     * One value at a time under [roundTrip], which the setters hold while they
+     * record, so none of them finds a value recorded and already put back.
+     */
+    private fun <K : Any, V : Any> undo(
+        records: ConcurrentHashMap<K, V>,
+        what: String,
+        canReturn: Boolean,
+        putBack: (K, V) -> Boolean,
+    ) {
+        records.keys.toList().forEach { key ->
+            roundTrip.withLock {
+                val found = records[key] ?: return@withLock
+                controlError = 0
+                val taken = runCatching { putBack(key, found) }
+                    .onFailure { log.warn("could not undo {} {}: {}", what, key, it.message) }
+                    .getOrNull() ?: return@withLock
+                val gone = !canReturn && controlError == PulseAbi.ERR_NOENTITY
+                if (taken || gone) {
+                    records.remove(key)
+                    return@withLock
+                }
+                val reason = if (controlError == 0) "no answer" else lib.strerror(controlError)
+                log.info("the server did not undo {} {}: {}", what, key, reason)
+            }
         }
     }
 
@@ -678,18 +714,14 @@ internal class PulseMixer private constructor(
      * replace and leave the map holding a profile this process chose.
      */
     private fun restoreCardProfiles() {
-        val profiles = originalCardProfiles.entries.map { it.key to it.value }
-        profiles.forEach { originalCardProfiles.remove(it.first) }
-        if (profiles.isEmpty()) return
-        profiles.forEach { (card, profile) ->
-            runCatching {
-                awaitControl { call, token ->
-                    lib.handle("pa_context_set_card_profile_by_name").invokeExact(
-                        pulse.context, call.allocateUtf8(card), call.allocateUtf8(profile),
-                        successStub, token,
-                    ) as MemorySegment
-                }
-            }.onFailure { log.warn("could not put card {} back on {}: {}", card, profile, it.message) }
+        if (originalCardProfiles.isEmpty()) return
+        undo(originalCardProfiles, "the profile of card", canReturn = true) { card, profile ->
+            awaitControl { call, token ->
+                lib.handle("pa_context_set_card_profile_by_name").invokeExact(
+                    pulse.context, call.allocateUtf8(card), call.allocateUtf8(profile),
+                    successStub, token,
+                ) as MemorySegment
+            }
         }
         // The devices a card offers changed with the profile, so the cached
         // rows name sinks that no longer exist and the volume restore below
@@ -699,49 +731,36 @@ internal class PulseMixer private constructor(
 
     /** The same, for the connector a device was playing out of. */
     private fun restoreDevicePorts() {
-        val ports = originalDevicePorts.entries.map { it.key to it.value }
-        ports.forEach { originalDevicePorts.remove(it.first) }
-        ports.forEach { (name, port) ->
-            val row = deviceRows[name] ?: return@forEach
+        undo(originalDevicePorts, "the port of device", canReturn = true) { name, port ->
+            val row = deviceRows[name] ?: return@undo false
             val symbol = when (row.device.direction) {
                 StreamDirection.PLAYBACK -> "pa_context_set_sink_port_by_name"
                 StreamDirection.CAPTURE -> "pa_context_set_source_port_by_name"
             }
-            runCatching {
-                awaitControl { call, token ->
-                    lib.handle(symbol).invokeExact(
-                        pulse.context, call.allocateUtf8(name), call.allocateUtf8(port),
-                        successStub, token,
-                    ) as MemorySegment
-                }
-            }.onFailure { log.warn("could not put device {} back on port {}: {}", name, port, it.message) }
+            awaitControl { call, token ->
+                lib.handle(symbol).invokeExact(
+                    pulse.context, call.allocateUtf8(name), call.allocateUtf8(port),
+                    successStub, token,
+                ) as MemorySegment
+            }
         }
     }
 
     private fun restoreDevices() {
-        val volumes = originalDeviceVolumes.entries.map { it.key to it.value }
-        volumes.forEach { originalDeviceVolumes.remove(it.first) }
-        val mutes = originalDeviceMutes.entries.map { it.key to it.value }
-        mutes.forEach { originalDeviceMutes.remove(it.first) }
-        volumes.forEach { (name, found) ->
-            val row = deviceRows[name] ?: return@forEach
-            runCatching { putBackDeviceVolume(DeviceId(name), row, found) }
-                .onFailure { log.debug("could not restore volume of device {}: {}", name, it.message) }
+        undo(originalDeviceVolumes, "the volume of device", canReturn = true) { name, found ->
+            val row = deviceRows[name] ?: return@undo false
+            // Read again, because one that went and came back can have another
+            // channel count than the row that was cached.
+            putBackDeviceVolume(DeviceId(name), deviceNow(row) ?: row, found)
         }
-        mutes.forEach { (name, muted) ->
-            val row = deviceRows[name] ?: return@forEach
-            runCatching { applyDeviceMute(DeviceId(name), row, muted) }
-                .onFailure { log.debug("could not restore mute of device {}: {}", name, it.message) }
+        undo(originalDeviceMutes, "the mute of device", canReturn = true) { name, muted ->
+            val row = deviceRows[name] ?: return@undo false
+            applyDeviceMute(DeviceId(name), row, muted)
         }
     }
 
     private fun removeOwnedModules() {
-        val owned = ownedModules.entries.map { it.key to it.value }
-        owned.forEach { ownedModules.remove(it.first) }
-        owned.forEach { (name, index) ->
-            runCatching { unloadModule(index) }
-                .onFailure { log.warn("could not remove the virtual device {}: {}", name, it.message) }
-        }
+        undo(ownedModules, "the creation of device", canReturn = false) { _, index -> unloadModule(index) }
     }
 
     /**
@@ -820,7 +839,7 @@ internal class PulseMixer private constructor(
             originalCardProfiles.size + originalDevicePorts.size
         if (outstanding == 0) return
         log.info("restoring {} setting(s) this process changed", outstanding)
-        restoreAll()
+        undoEverything()
     }
 
     // -- devices ----------------------------------------------------------------
@@ -927,15 +946,24 @@ internal class PulseMixer private constructor(
         }
     }
 
+    /**
+     * Whether what a device is at has still to go into [records].
+     *
+     * Never for a device of our own, or for its monitor. A restore takes those
+     * away, and a value kept for one would be refused at every restore after.
+     */
+    private fun unrecorded(records: Map<String, *>, name: String): Boolean =
+        !records.containsKey(name) && !ownedModules.containsKey(name.removeSuffix(MONITOR_SUFFIX))
+
     private fun rememberDeviceVolume(row: DeviceRow) {
         val name = row.device.id.value
-        if (originalDeviceVolumes.containsKey(name)) return
+        if (!unrecorded(originalDeviceVolumes, name)) return
         originalDeviceVolumes.putIfAbsent(name, deviceNow(row)?.cvolume ?: return)
     }
 
     private fun rememberDeviceMute(row: DeviceRow) {
         val name = row.device.id.value
-        if (originalDeviceMutes.containsKey(name)) return
+        if (!unrecorded(originalDeviceMutes, name)) return
         originalDeviceMutes.putIfAbsent(name, deviceNow(row)?.device?.muted ?: return)
     }
 
@@ -954,7 +982,7 @@ internal class PulseMixer private constructor(
 
     private fun rememberDevicePort(row: DeviceRow) {
         val name = row.device.id.value
-        if (originalDevicePorts.containsKey(name)) return
+        if (!unrecorded(originalDevicePorts, name)) return
         originalDevicePorts.putIfAbsent(name, deviceNow(row)?.device?.activePort ?: return)
     }
 
@@ -1009,12 +1037,14 @@ internal class PulseMixer private constructor(
         pulse.locked {
             Arena.ofConfined().use { call ->
                 controlSuccess = false
+                controlError = 0
                 controlPending = true
                 val op = runCatching { issue(call, beginRoundTrip()) }.getOrElse {
                     controlPending = false
                     throw it
                 }
                 if (op.address() == 0L) {
+                    controlError = pulse.errno()
                     controlPending = false
                     return@locked false
                 }
@@ -1194,6 +1224,8 @@ internal class PulseMixer private constructor(
         ignoringFailure {
             if (!ours(userData)) return@ignoringFailure
             controlSuccess = success != 0
+            // Read here, where the reply that set it is the one being told.
+            controlError = if (controlSuccess) 0 else pulse.errno()
             controlPending = false
             pulse.signal()
         }
@@ -1475,6 +1507,9 @@ internal class PulseMixer private constructor(
 
         /** Long enough for a description, short enough not to be an argument list. */
         private const val MAX_DEVICE_NAME = 64
+
+        /** What both servers put after a sink's name to name the source that carries it. */
+        private const val MONITOR_SUFFIX = ".monitor"
 
         /** `PA_INVALID_INDEX`, which a sink input carries when it is not routed. */
         private const val INVALID_INDEX = -1

@@ -258,6 +258,44 @@ class PulseDeviceControlTest {
     }
 
     @Test
+    fun `a device that is away for one restore is put back by the next`() {
+        // A headset that is off when a video ends. The device is loaded with
+        // pactl and belongs to no mixer, so that it can go and come back.
+        val mixer = checkNotNull(mixer)
+        val id = DeviceId(name)
+        var module = loadNullSink()
+        try {
+            PulseRow.pactl("set-sink-volume", name, "39322")
+            PulseRow.pactl("set-sink-mute", name, "1")
+            eventually("the device as a person had it") { levelsAre(39322, 39322) && "Mute: yes" in listed().orEmpty() }
+
+            mixer.setDeviceVolume(id, 0.9f) shouldBe true
+            mixer.setDeviceMuted(id, false) shouldBe true
+            eventually("the device as the mixer set it") { levelsAre(63274, 63274) && "Mute: no" in listed().orEmpty() }
+
+            PulseRow.pactl("unload-module", module)
+            eventually("the device away") { listed() == null }
+            mixer.restoreAll()
+
+            // Back at whatever the server remembers of it, which is either what
+            // the mixer set or full, and not what the person had.
+            module = loadNullSink()
+            mixer.restoreAll()
+            eventually("the device as the person had it") { levelsAre(39322, 39322) && "Mute: yes" in listed().orEmpty() }
+        } finally {
+            PulseRow.pactl("unload-module", module)
+        }
+    }
+
+    /** A null sink called [name] that no mixer owns, settled, as the index of its module. */
+    private fun loadNullSink(): String {
+        val module = PulseRow.pactl("load-module", "module-null-sink", "sink_name=$name").trim()
+        eventually("the device pactl loaded") { listed() != null }
+        Thread.sleep(ADOPTION_MILLIS)
+        return module
+    }
+
+    @Test
     fun `a virtual sink is removed when the mixer closes`() {
         val id = checkNotNull(checkNotNull(mixer).createVirtualSink(name))
         devices().any { it.id == id } shouldBe true
