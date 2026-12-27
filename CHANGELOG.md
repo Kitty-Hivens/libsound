@@ -28,7 +28,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   parked call waited for ever where the application being recorded had quit or
   the daemon had restarted. It throws `AudioException` with the server's reason,
   as the libpulse backend does. A sink or a source can be opened again, but for a
-  recording of one application, whose stream is gone for good.
+  recording of one application, whose stream is gone for good. `writableFrames`
+  offers room so that a consumer that asks before it writes meets the exception
+  too, and an `open` whose stream the server ends throws at once and with the
+  reason, where it took three seconds to say that the stream had not connected.
 - Capture over libpulse has its volume before it starts, so the first fragments
   are at the level asked for.
 - `VolumeMixer.restoreAll` and `close` put a volume back channel by channel, on
@@ -39,8 +42,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   had when they were changed. It put back what it had seen when it was opened, so
   speakers somebody had turned down since came back loud.
 - A restore the server refused is logged and tried again by the next
-  `restoreAll` on the libpulse mixer. A headset that was off at that moment kept
+  `restoreAll`, on both Linux mixers. A headset that was off at that moment kept
   the lowered volume for good.
+- A device made by `createVirtualSink` or `combineSinks` on the native mixer has
+  its volume and its mute put back before it is removed. The session manager
+  remembers both by the device's name, so a bus that was turned down or muted at
+  the end of one run came up quiet or silent in the next, and so did another
+  program's device of that name. A later `restoreAll` could also change the volume
+  of such a device, which this process had never touched.
 - A volume changed while `restoreAll` runs can no longer take the place of the
   value to be restored, on the native mixer, and neither can a card profile on
   the libpulse one. On both, a change still waiting its turn when the mixer closes
@@ -48,7 +57,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   lowered by a fade stayed low for good.
 - `VolumeMixer.moveTo` on the native mixer answers false for a device that is not
   there or only records. It answered true, and the stream went to the default
-  device.
+  device. The same goes for a recording and a device that plays as well, and for a
+  stream that asks not to be moved, which stayed where it was. A recording of one
+  application is such a stream, and one that had been moved could be ended by the
+  device of that move going away.
 - `createVirtualSink` and `combineSinks` answer null for a name that is taken, on
   both Linux mixers. They handed back an id that could reach somebody else's
   device. On PulseAudio the same goes for a name the server would change.
@@ -60,8 +72,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `setDefaultDevice` on the native mixer works for a device with a quote or a
   backslash in its name.
 - After the sound server goes, the native backend and mixer list nothing instead
-  of their last state, and the mixer reports its rows as gone. There is no
-  reconnect, so both have to be opened again.
+  of their last state, and the mixer reports its rows as gone. A change under way
+  answers false and `createVirtualSink` null right then, where they waited two
+  and five seconds. There is no reconnect, so both have to be opened again.
 - The default device comes first in the device lists on libpulse, WASAPI and
   CoreAudio, as `AudioBackend` says.
 - A desktop learns when a player starts or stops listening for commands.
@@ -97,7 +110,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   opens muted.
 - Closing a sink or a source from another thread while it opens no longer leaves
   a stream behind that nobody can end, and for a source that is an open
-  microphone. PulseAudio, Windows, macOS and the JavaSound fallback had it.
+  microphone. PulseAudio, Windows, macOS and the JavaSound fallback had it. On
+  PipeWire the open could throw `IllegalStateException` instead, and it throws
+  `AudioException` now, as `open` promises.
 
 ### Changed
 - The documentation of `LatencyProfile` says what a short profile costs the rest
