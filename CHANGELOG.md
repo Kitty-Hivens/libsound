@@ -83,6 +83,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The Windows mixer lets go of a session whose last stream has closed, and
   reports it as gone. An application that quit stayed in the list as though it
   were paused, for as long as the mixer was open.
+- Every stream on Windows has a volume and a row of its own. Windows keeps both
+  for a session, and every sink of a process played in the one it has by
+  default: setting one stream's volume set them all, and a stream that opened
+  put the others back to full.
 
 ### Changed
 - The documentation of `LatencyProfile` says what a short profile costs the rest

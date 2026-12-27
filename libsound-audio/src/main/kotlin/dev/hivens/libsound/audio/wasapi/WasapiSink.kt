@@ -14,6 +14,7 @@ import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -51,6 +52,19 @@ internal class WasapiSink(
     private val log = LoggerFactory.getLogger("libsound.Wasapi")
 
     private val closed = AtomicBoolean(false)
+
+    /**
+     * The audio session this sink plays in, and nothing else does.
+     *
+     * A volume on Windows belongs to a session rather than to a stream. A
+     * client that names none joins the one session its process has by default,
+     * and there every stream is at the level set last: a notification opening
+     * at full put the music back to full with it. The name and the icon belong
+     * to the session as well.
+     *
+     * One for the life of the sink, so a reopen comes back to the same row.
+     */
+    private val sessionId = UUID.randomUUID().toString()
 
     /**
      * Held whenever a pointer below is dereferenced, and not merely while one
@@ -579,7 +593,7 @@ internal class WasapiSink(
             WasapiShapes.CLIENT_INITIALIZE,
         ).invokeExact(
             audioClient, WasapiAbi.SHAREMODE_SHARED, flags,
-            duration, 0L, wfx, MemorySegment.NULL,
+            duration, 0L, wfx, WasapiCom.guid(call, sessionId),
         ) as Int
         if (result == WasapiAbi.AUDCLNT_E_UNSUPPORTED_FORMAT) {
             throw AudioException("the audio engine refused $format even with AUTOCONVERTPCM")
