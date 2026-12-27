@@ -280,10 +280,13 @@ public interface VolumeMixer : AutoCloseable {
      *
      * The order is load-bearing and runs from what makes devices exist towards
      * what is set on them: devices this process created are removed, then card
-     * profiles go back, then device ports, then every volume and mute. A stream
-     * restored onto a device that is about to vanish ends up somewhere nobody
-     * chose, and a volume applied to a sink a profile is about to destroy is
-     * applied to nothing.
+     * profiles go back, then device ports, then the streams. A stream restored
+     * onto a device that is about to vanish ends up somewhere nobody chose.
+     *
+     * A volume or a mute of a device belongs to the port it was found on. It goes
+     * back on that port and on no other, before the port is left or after it is
+     * returned to. One found on a port that is not in use then is kept for a
+     * later call, because reaching it would play sound through it.
      *
      * Everything except [setDefaultDevice], which is a decision rather than a
      * change made on somebody's behalf.

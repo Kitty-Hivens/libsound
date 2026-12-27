@@ -41,6 +41,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The libpulse mixer puts a device back to the volume, the mute and the port it
   had when they were changed. It put back what it had seen when it was opened, so
   speakers somebody had turned down since came back loud.
+- A volume and a mute go back on the port they were found on, and on no other, on
+  the libpulse mixer. Headphones turned down after `setDevicePort` had chosen them
+  stayed that way, because by then the port was the speakers again. A value found
+  on a port that is not in use at the restore is kept for a later one, and nothing
+  is played through that port to reach it.
+- A volume changed before `setCardProfile` is not lost when the libpulse mixer
+  closes. On PipeWire the devices of a profile come back a moment after the
+  profile does, and the restore asked before they were there. It waits for them,
+  up to three seconds.
 - A restore the server refused is logged and tried again by the next
   `restoreAll`, on both Linux mixers. A headset that was off at that moment kept
   the lowered volume for good.
@@ -50,11 +59,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the end of one run came up quiet or silent in the next, and so did another
   program's device of that name. A later `restoreAll` could also change the volume
   of such a device, which this process had never touched.
+- An application turned down the moment it appears does not go silent at the next
+  `restoreAll` on the libpulse mixer. pipewire-pulse lists a stream before it knows
+  the volume, and the zero it answers until then was recorded as the volume to go
+  back to.
+- The libpulse mixer takes away only devices of its own. pipewire-pulse gives the
+  number of a module that is gone to the next one that is loaded, so a virtual
+  sink somebody had removed cost somebody else theirs at the next `restoreAll` or
+  `close`. A `removeVirtualSink` the server did not carry out is tried again too.
 - A volume changed while `restoreAll` runs can no longer take the place of the
   value to be restored, on the native mixer, and neither can a card profile on
   the libpulse one. On both, a change still waiting its turn when the mixer closes
   is refused. It was made after everything had been put back, and an application
-  lowered by a fade stayed low for good.
+  lowered by a fade stayed low for good. `createVirtualSink` on the libpulse one
+  answers null then, where it left a device behind that nobody would remove.
 - `VolumeMixer.moveTo` on the native mixer answers false for a device that is not
   there or only records. It answered true, and the stream went to the default
   device. The same goes for a recording and a device that plays as well, and for a
@@ -111,8 +129,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Closing a sink or a source from another thread while it opens no longer leaves
   a stream behind that nobody can end, and for a source that is an open
   microphone. PulseAudio, Windows, macOS and the JavaSound fallback had it. On
-  PipeWire the open could throw `IllegalStateException` instead, and it throws
-  `AudioException` now, as `open` promises.
+  PipeWire the open could throw `IllegalStateException` instead, and on PulseAudio
+  it could return as though there were a stream. An `open` that a close overtakes
+  throws `AudioException`, as it promises.
 
 ### Changed
 - The documentation of `LatencyProfile` says what a short profile costs the rest
