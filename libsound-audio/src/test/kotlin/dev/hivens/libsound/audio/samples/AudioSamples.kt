@@ -15,6 +15,7 @@ import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
+import dev.hivens.libsound.VolumeGroup
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.AudioBackends
 import dev.hivens.libsound.audio.VolumeMixers
@@ -115,6 +116,23 @@ internal object AudioSamples {
         sink.stop()
         sink.flush()
         return sink.framePosition()
+    }
+
+    // -- a volume for each kind of sound -------------------------------------
+
+    class Settings(var musicVolume: Float, var musicMuted: Boolean)
+
+    fun aSliderForTheMusic(backend: AudioBackend, settings: Settings): AudioSink {
+        val music = VolumeGroup("music", "Music")
+        val sink = backend.createSink(
+            SinkConfig(applicationName = "Example", applicationId = "com.example.player", volumeGroup = music),
+        )
+        sink.setVolume(settings.musicVolume)
+        sink.setMuted(settings.musicMuted)
+        sink.onVolumeChanged { settings.musicVolume = it }
+        sink.onMutedChanged { settings.musicMuted = it }
+        sink.open(AudioFormat(48_000, 2))
+        return sink
     }
 
     // -- asking before drawing -----------------------------------------------

@@ -5,6 +5,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- `VolumeGroup`, for an application with a volume for its music and another for
+  its interface sounds. `SinkConfig.volumeGroup` puts a sink under a slider of
+  its own in the system's mixer, on both Linux backends and on Windows. The
+  sinks of a group share the volume, and a person moving the slider in the mixer
+  is heard: `AudioSink.onVolumeChanged` reports it and `volume` answers with it.
+  `Capability.VOLUME_GROUPS` says where the group is a slider, and the sharing
+  itself is on every backend. A sink in no group is as it was.
+- A mute on every sink, in a group or not: `AudioSink.setMuted`, `isMuted` and
+  `onMutedChanged`. It leaves the volume alone, holds over a reopen, and is sent
+  only once somebody has set one, so an application a person has muted stays
+  muted. In a group it is the mute beside the slider in the system's mixer, heard
+  when a person presses it.
+
+  All four new methods of `AudioSink` have a default body, so an implementation
+  of it still compiles, and one that wraps another sink has to pass them on. The
+  decorator suite asks for that, the contract suite asks for a mute that works,
+  and `FakeAudioSink` has `moveSlider` and `pressMute` for a test of what an
+  application does about a person at the mixer.
+- `PcmRingBuffer.finish`, for a producer that has stopped for good. The ring takes
+  nothing more in and `readFully` goes on for as long as what is buffered can fill
+  it, where `close` frees a reader at once whatever the ring holds. A recording on
+  PipeWire that the server ends hands out what was captured before it throws.
+
 ### Fixed
 - A libpulse sink or source that was never given a volume leaves the slider in
   the desktop's mixer alone. Every `open` sent the default of 1.0 as though it
@@ -140,6 +164,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   there, where the text said they could not. `AudioStream.volume` is documented
   as the linear amplitude it is, with the conversion to the number a Linux mixer
   shows.
+- `volumeGroup` is a new field at the end of `SinkConfig`, a data class, so its
+  generated constructor and `copy` change. A caller using named arguments needs
+  no change to its source but does need recompiling: Kotlin code built against
+  0.4.2 that constructs or copies a `SinkConfig` fails with `NoSuchMethodError`
+  against this release.
 
 ## [0.4.2] - 2026-12-27
 
