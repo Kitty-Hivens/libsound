@@ -248,7 +248,7 @@ internal class PipeWireSink(
     @Volatile
     private var frameBytes = 0
 
-    /** What a muted period is filled with, by the encoding of this open. */
+    /** What a period with nothing to hear is filled with, by the encoding of this open. */
     @Volatile
     private var silence: Byte = 0
 
@@ -918,7 +918,9 @@ internal class PipeWireSink(
         if (wanted <= 0) return
 
         val real = source.read(scratch, 0, wanted)
-        if (mutedValue) scratch.fill(silence, 0, wanted)
+        // The ring makes up a shortfall with zeros, and in unsigned samples a
+        // zero is as far from silence as they go.
+        if (mutedValue) scratch.fill(silence, 0, wanted) else if (real < wanted) scratch.fill(silence, real, wanted)
         MemorySegment.copy(scratch, 0, target.reinterpret(wanted.toLong()), ValueLayout.JAVA_BYTE, 0L, wanted)
 
         val chunkHead = chunk.reinterpret(SpaAbi.SPA_CHUNK_SIZE)

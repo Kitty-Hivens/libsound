@@ -29,7 +29,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * A muted sink in no volume group, as everybody else has it.
+ * A sink in no volume group with nothing to hear in it, as everybody else has
+ * it: muted, or opened and not fed.
  *
  * Its stream is recorded and its volumes are read with the desktop's own tools,
  * since a sink that is asked answers with what it was told.
@@ -89,6 +90,16 @@ abstract class MutedSinkTest {
         ear.loudestOf(tenths = 5) shouldBe 0
         player.sink.setMuted(false)
         ear.awaitPeak(TONE)
+    }
+
+    @Test
+    fun `a sink nobody has fed yet is silent`() {
+        for (encoding in listOf(PcmEncoding.S16LE, PcmEncoding.U8)) withClue(encoding.name) {
+            val application = "$name unfed $encoding"
+            val sink = backend.createSink(SinkConfig(application, mediaRole = ROLE, device = quiet)).also(opened::add)
+            sink.open(AudioFormat(stereo.sampleRate, stereo.channels, encoding))
+            Ear(streamOf(application)).loudestOf(tenths = 5) shouldBe 0
+        }
     }
 
     @Test

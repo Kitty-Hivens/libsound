@@ -8,6 +8,7 @@ import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.PcmRingBuffer
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.GroupVolume
+import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -130,6 +131,10 @@ internal class CoreAudioSink(
     @Volatile
     private var frameBytes = 0
 
+    /** What a render with nothing to hear is filled with, by the encoding of this open. */
+    @Volatile
+    private var silence: Byte = 0
+
     /**
      * Holds the upcall stub, and outlives every callback by construction: it is
      * closed only after the unit has been disposed, which is the point past
@@ -187,6 +192,7 @@ internal class CoreAudioSink(
         ring?.close()
 
         frameBytes = format.bytesPerFrame
+        silence = SampleVolume.silenceOf(format.encoding)
         // The profile is not honoured here either, and for the reason the
         // constant already gives: the ring depth that survives a garbage
         // collection on this platform has not been measured, and no runner this
@@ -456,7 +462,7 @@ internal class CoreAudioSink(
             // back. Anything else is a format we did not request, and silencing the
             // extras is the only response that is not noise.
             for (index in 1 until buffers) {
-                zero(list, index)
+                fillWithSilence(list, index)
             }
 
             val buffer = list.asSlice(CoreAudioAbi.BUFFER_LIST_BUFFERS, CoreAudioAbi.BUFFER_SIZE)
@@ -469,17 +475,20 @@ internal class CoreAudioSink(
             val wanted = minOf(capacity, frames * bytesPerFrame, scratch.size)
                 .let { it - it % bytesPerFrame.coerceAtLeast(1) }
             if (source == null || bytesPerFrame <= 0 || wanted <= 0) {
-                zero(list, 0)
+                fillWithSilence(list, 0)
                 markSilence(actionFlags)
                 return CoreAudioAbi.NO_ERROR
             }
 
             val real = source.read(scratch, 0, wanted)
+            // The ring makes up a shortfall with zeros, and in unsigned samples
+            // a zero is as far from silence as they go.
+            if (real < wanted) scratch.fill(silence, real, wanted)
             MemorySegment.copy(
                 scratch, 0, data.reinterpret(capacity.toLong()), ValueLayout.JAVA_BYTE, 0L, wanted,
             )
             if (wanted < capacity) {
-                data.reinterpret(capacity.toLong()).asSlice(wanted.toLong()).fill(0)
+                data.reinterpret(capacity.toLong()).asSlice(wanted.toLong()).fill(silence)
             }
             if (real > 0) framesRendered.addAndGet((real / bytesPerFrame).toLong()) else markSilence(actionFlags)
             // A short read is the device asking for audio nobody had ready. One
@@ -490,7 +499,7 @@ internal class CoreAudioSink(
         } catch (e: Throwable) {
             // A throw crossing an upcall boundary is undefined. Nothing here is
             // worth risking that for, and a period of silence is survivable.
-            ignoringFailure { zero(ioData.reinterpret(CoreAudioAbi.BUFFER_LIST_BUFFERS + CoreAudioAbi.BUFFER_SIZE), 0) }
+            ignoringFailure { fillWithSilence(ioData.reinterpret(CoreAudioAbi.BUFFER_LIST_BUFFERS + CoreAudioAbi.BUFFER_SIZE), 0) }
             renderFailure = e.message
         }
         return CoreAudioAbi.NO_ERROR
@@ -508,14 +517,14 @@ internal class CoreAudioSink(
     @Volatile
     private var renderFailure: String? = null
 
-    private fun zero(list: MemorySegment, index: Int) {
+    private fun fillWithSilence(list: MemorySegment, index: Int) {
         val buffer = list.asSlice(
             CoreAudioAbi.BUFFER_LIST_BUFFERS + CoreAudioAbi.BUFFER_SIZE * index,
             CoreAudioAbi.BUFFER_SIZE,
         )
         val size = buffer.get(ValueLayout.JAVA_INT, CoreAudioAbi.BUFFER_DATA_BYTE_SIZE)
         val data = buffer.get(ValueLayout.ADDRESS, CoreAudioAbi.BUFFER_DATA)
-        if (data.address() != 0L && size > 0) data.reinterpret(size.toLong()).fill(0)
+        if (data.address() != 0L && size > 0) data.reinterpret(size.toLong()).fill(silence)
     }
 
     private fun markSilence(actionFlags: MemorySegment) {

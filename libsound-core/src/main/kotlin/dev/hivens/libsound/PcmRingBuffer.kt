@@ -153,6 +153,10 @@ public class PcmRingBuffer(
      * Fill [length] bytes out, never blocking. Returns how many were real
      * audio. The remainder of [length] is zeroed and counts towards
      * [underruns].
+     *
+     * A zero is silence in every encoding but [PcmEncoding.U8], whose silence is
+     * 128. The ring is not told the encoding, so a reader of that one fills the
+     * remainder itself.
      */
     public fun read(dst: ByteArray, offset: Int, length: Int): Int {
         requireRange(dst.size, offset, length)
