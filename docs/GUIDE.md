@@ -564,6 +564,23 @@ val session = MediaSessions.open(
 return session
 ```
 
+The media keys arrive through a handler, and it goes in before the first state
+goes out. On Linux a player with no handler tells the desktop it cannot be
+driven, and a widget that has read that draws dead buttons until it hears
+otherwise:
+
+```kotlin
+// The desktop's media keys and panel widgets arrive here. The handler
+// runs on a thread the library owns, so hop before touching UI state.
+session.onCommand { command ->
+    when (command) {
+        SessionCommand.Pause -> pause()
+        SessionCommand.Play -> resume()
+        else -> Unit
+    }
+}
+```
+
 State goes out whole rather than field by field:
 
 ```kotlin
@@ -600,33 +617,11 @@ extrapolating from the position it last knew about:
 session.seeked(positionMicros)
 ```
 
-And the media keys arrive here:
-
-```kotlin
-// The desktop's media keys and panel widgets arrive here. The handler
-// runs on a thread the library owns, so hop before touching UI state.
-session.onCommand { command ->
-    when (command) {
-        SessionCommand.Pause -> pause()
-        SessionCommand.Play -> resume()
-        else -> Unit
-    }
-}
-```
-
 Repeat and shuffle are the two properties standing between a player and every
 desktop widget that draws more than transport buttons. They are optional in the
 protocol, and that is the whole design of them here:
 
 ```kotlin
-// Copied from the state that came before rather than built fresh: a
-// field left out is not "unchanged", it is that field's default, and a
-// state assembled from scratch here would blank the title and every
-// can-flag along with it.
-session.publish(nowPlaying.copy(loop = LoopMode.PLAYLIST, shuffle = false))
-// A widget draws a repeat button for a player that publishes
-// LoopStatus and draws none for one that leaves it null, so a radio
-// stream publishes null rather than NONE.
 session.onCommand { command ->
     when (command) {
         is SessionCommand.SetLoop -> setLoop(command.loop)
@@ -634,6 +629,15 @@ session.onCommand { command ->
         else -> Unit
     }
 }
+// A widget draws a repeat button for a player that publishes
+// LoopStatus and draws none for one that leaves it null, so a radio
+// stream publishes null rather than NONE.
+//
+// Copied from the state that came before rather than built fresh: a
+// field left out is not "unchanged", it is that field's default, and a
+// state assembled from scratch here would blank the title and every
+// can-flag along with it.
+session.publish(nowPlaying.copy(loop = LoopMode.PLAYLIST, shuffle = false))
 ```
 
 **Every state is published whole.** A field left out of the next one is not

@@ -111,6 +111,15 @@ internal class MprisSession private constructor(
     @Volatile
     private var published: SessionState? = null
 
+    /**
+     * Whether the last emission said that anybody is listening.
+     *
+     * The other half of what a reader was told, because every Can property is
+     * answered through it. Guarded by [publishing], like the handler list it
+     * is compared with.
+     */
+    private var announcedListening = false
+
     override val capabilities: Capabilities = Capabilities.of(
         Capability.SESSION_PUBLISH,
         Capability.SESSION_LOOP_SHUFFLE,
@@ -137,7 +146,7 @@ internal class MprisSession private constructor(
             val root = emitChanged(
                 Mpris.ROOT_INTERFACE, carried(Mpris.ROOT_CHANGING_PROPERTIES, state), emptyList(), state,
             )
-            if (player and root) published = state
+            if (player and root) recordAnnounced(state)
             return
         }
         // The same bookkeeping on the ordinary path. A signal that was never
@@ -145,7 +154,12 @@ internal class MprisSession private constructor(
         // a state no reader saw and the change is lost for good.
         val player = announce(Mpris.PLAYER_INTERFACE, Mpris.PLAYER_CHANGING_PROPERTIES, previous, state)
         val root = announce(Mpris.ROOT_INTERFACE, Mpris.ROOT_CHANGING_PROPERTIES, previous, state)
-        if (player and root) published = state
+        if (player and root) recordAnnounced(state)
+    }
+
+    private fun recordAnnounced(state: SessionState) {
+        published = state
+        announcedListening = handlers.isNotEmpty()
     }
 
     override fun seeked(positionMicros: Long): Unit = publishing.withLock {
@@ -166,12 +180,31 @@ internal class MprisSession private constructor(
     }
 
     override fun onCommand(handler: (SessionCommand) -> Unit): () -> Unit {
-        handlers.add(handler)
-        return { handlers.remove(handler) }
+        changeHandlers { handlers.add(handler) }
+        return { changeHandlers { handlers.remove(handler) } }
+    }
+
+    /**
+     * Change who is listening, and announce every Can property whose answer
+     * moved with it.
+     *
+     * A desktop asks for them the moment the name appears, and the name is
+     * taken before the caller has a session to register a handler on. Without
+     * the signal that first answer stands for as long as the session does.
+     */
+    private fun changeHandlers(change: () -> Unit): Unit = publishing.withLock {
+        change()
+        if (closed.get() || handlers.isNotEmpty() == announcedListening) return
+        // The state on both sides, so nothing but the listening is compared.
+        val player = announce(Mpris.PLAYER_INTERFACE, Mpris.PLAYER_CHANGING_PROPERTIES, state, state)
+        val root = announce(Mpris.ROOT_INTERFACE, Mpris.ROOT_CHANGING_PROPERTIES, state, state)
+        if (player and root) announcedListening = handlers.isNotEmpty()
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        // Under the lock, so that no signal is being built through the arena
+        // the bus frees below, by a publish or by a handler that unsubscribes.
+        if (!publishing.withLock { closed.compareAndSet(false, true) }) return
         // Before the bus goes: a command in flight calls back into this object,
         // and the arena the bus frees is the one those calls go through.
         dispatch.shutdown()
@@ -601,6 +634,9 @@ internal class MprisSession private constructor(
      */
     private fun driveable(claimed: Boolean): Boolean = claimed && handlers.isNotEmpty()
 
+    /** What [driveable] answered for [claimed] when the desktop was last told. */
+    private fun announcedDriveable(claimed: Boolean): Boolean = claimed && announcedListening
+
     private fun carried(properties: List<String>, current: SessionState): List<String> =
         properties.filter { has(it, current) }
 
@@ -656,19 +692,23 @@ internal class MprisSession private constructor(
             Mpris.PROP_LOOP_STATUS -> before.loop != after.loop
             Mpris.PROP_SHUFFLE -> before.shuffle != after.shuffle
             Mpris.PROP_FULLSCREEN -> before.fullscreen != after.fullscreen
-            // Its value is fixed by the configuration and its presence is not:
-            // it arrives and leaves with the property it describes, and a
-            // reader following signals alone would otherwise hold whatever the
-            // last full read said.
-            Mpris.PROP_CAN_SET_FULLSCREEN -> has(property, before) != has(property, after)
+            // Its presence moves as well as its value: it arrives and leaves
+            // with the property it describes, and a reader following signals
+            // alone would otherwise hold whatever the last full read said.
+            Mpris.PROP_CAN_SET_FULLSCREEN -> has(property, before) != has(property, after) ||
+                announcedDriveable(config.canSetFullscreen) != driveable(config.canSetFullscreen)
             Mpris.PROP_METADATA -> before.metadata != after.metadata
             Mpris.PROP_VOLUME -> before.volume != after.volume
             Mpris.PROP_RATE -> before.rate != after.rate
-            Mpris.PROP_CAN_GO_NEXT -> before.canGoNext != after.canGoNext
-            Mpris.PROP_CAN_GO_PREVIOUS -> before.canGoPrevious != after.canGoPrevious
-            Mpris.PROP_CAN_PLAY -> before.canPlay != after.canPlay
-            Mpris.PROP_CAN_PAUSE -> before.canPause != after.canPause
-            Mpris.PROP_CAN_SEEK -> before.canSeek != after.canSeek
+            // The answers rather than the flags: a flag that moves while nobody
+            // is listening changes nothing a reader can see.
+            Mpris.PROP_CAN_GO_NEXT -> announcedDriveable(before.canGoNext) != driveable(after.canGoNext)
+            Mpris.PROP_CAN_GO_PREVIOUS ->
+                announcedDriveable(before.canGoPrevious) != driveable(after.canGoPrevious)
+            Mpris.PROP_CAN_PLAY -> announcedDriveable(before.canPlay) != driveable(after.canPlay)
+            Mpris.PROP_CAN_PAUSE -> announcedDriveable(before.canPause) != driveable(after.canPause)
+            Mpris.PROP_CAN_SEEK -> announcedDriveable(before.canSeek) != driveable(after.canSeek)
+            Mpris.PROP_CAN_CONTROL -> announcedListening != handlers.isNotEmpty()
             else -> false
         }
 

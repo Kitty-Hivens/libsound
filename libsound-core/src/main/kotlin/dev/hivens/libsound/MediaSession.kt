@@ -361,11 +361,11 @@ public interface MediaSession : AutoCloseable {
      * unsubscribes and is idempotent.
      *
      * Register before the first [publish] if the desktop is meant to offer
-     * transport controls. MPRIS answers `CanControl` from whether anything is
-     * listening at all, and the specification treats that property as one which
-     * does not change, so no notification is emitted when it does: a reader
-     * that asked before the first handler arrived can go on showing dead
-     * buttons for the life of the session.
+     * transport controls. MPRIS answers `CanControl` and every other `Can`
+     * property from whether anything is listening at all. A desktop is told
+     * when that changes, but the specification calls `CanControl` a property
+     * that does not, and a reader that takes it at its word keeps the first
+     * answer it got.
      */
     public fun onCommand(handler: (SessionCommand) -> Unit): () -> Unit
 

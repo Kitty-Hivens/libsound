@@ -85,14 +85,6 @@ internal object SessionSamples {
         setLoop: (LoopMode) -> Unit,
         setShuffle: (Boolean) -> Unit,
     ) {
-        // Copied from the state that came before rather than built fresh: a
-        // field left out is not "unchanged", it is that field's default, and a
-        // state assembled from scratch here would blank the title and every
-        // can-flag along with it.
-        session.publish(nowPlaying.copy(loop = LoopMode.PLAYLIST, shuffle = false))
-        // A widget draws a repeat button for a player that publishes
-        // LoopStatus and draws none for one that leaves it null, so a radio
-        // stream publishes null rather than NONE.
         session.onCommand { command ->
             when (command) {
                 is SessionCommand.SetLoop -> setLoop(command.loop)
@@ -100,6 +92,15 @@ internal object SessionSamples {
                 else -> Unit
             }
         }
+        // A widget draws a repeat button for a player that publishes
+        // LoopStatus and draws none for one that leaves it null, so a radio
+        // stream publishes null rather than NONE.
+        //
+        // Copied from the state that came before rather than built fresh: a
+        // field left out is not "unchanged", it is that field's default, and a
+        // state assembled from scratch here would blank the title and every
+        // can-flag along with it.
+        session.publish(nowPlaying.copy(loop = LoopMode.PLAYLIST, shuffle = false))
     }
 
     // -- driving everybody else ----------------------------------------------

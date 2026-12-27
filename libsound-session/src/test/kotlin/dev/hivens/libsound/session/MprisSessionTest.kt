@@ -442,6 +442,57 @@ class MprisSessionTest {
     }
 
     @Test
+    fun `a handler that arrives or leaves later moves the buttons a desktop already read`() {
+        val (player, address) = openWith("Late", listen = false) { app ->
+            SessionConfig(applicationName = app, canSetFullscreen = true)
+        }
+        Signals(player, address).use { signals ->
+            val playing = SessionState(
+                playback = PlaybackState.PLAYING,
+                canPlay = true, canPause = true, canSeek = true,
+                fullscreen = false,
+            )
+            player.publish(playing)
+            signals.next("'PlaybackStatus': <'Playing'>", "'CanPlay': <false>")
+
+            // A flag that moves while nobody listens leaves the answer where it
+            // was, so there is nothing to say about it.
+            player.publish(playing.copy(playback = PlaybackState.PAUSED, canGoNext = true))
+            ("CanGoNext" in signals.next("'PlaybackStatus': <'Paused'>")) shouldBe false
+
+            val unsubscribe = player.onCommand { }
+            val arrived = signals.next("'CanControl': <true>")
+            listOf("CanPlay", "CanPause", "CanSeek", "CanGoNext").forEach {
+                ("'$it': <true>" in arrived) shouldBe true
+            }
+            // Only what moved: this player has no previous track either way.
+            ("CanGoPrevious" in arrived) shouldBe false
+            ("PlaybackStatus" in arrived) shouldBe false
+            signals.next("'CanSetFullscreen': <true>")
+
+            unsubscribe()
+            ("'CanPlay': <false>" in signals.next("'CanControl': <false>")) shouldBe true
+            signals.next("'CanSetFullscreen': <false>")
+        }
+        // Unsubscribing announces, and a session that is gone has nothing left
+        // to announce through.
+        val late = player.onCommand { }
+        player.close()
+        late()
+    }
+
+    @Test
+    fun `a handler registered before the first state is announced on its own`() {
+        // The order the contract asks for, and the one where a desktop has its
+        // answer already: the name is on the bus before open returns.
+        val (player, address) = openWith("Early", listen = false) { app -> SessionConfig(applicationName = app) }
+        Signals(player, address).use { signals ->
+            player.onCommand { }
+            signals.next("'CanControl': <true>")
+        }
+    }
+
+    @Test
     fun `a property that exists and cannot be written says which of the two it is`() {
         // UnknownProperty tells a client the property is not there. A client
         // that branches on the code then stops reading it as well.
@@ -551,6 +602,48 @@ class MprisSessionTest {
         // player nobody is driving has to be able to leave this out.
         if (listen) session.onCommand { received.add(it) }
         return session to "org.mpris.MediaPlayer2.$other"
+    }
+
+    /**
+     * Every signal a player sends, as gdbus prints it.
+     *
+     * A shell holds its first read with the signals laid over it, so a test
+     * that read the property again would pass on a change nobody announced.
+     */
+    private inner class Signals(player: MediaSession, address: String) : AutoCloseable {
+        private val lines = CopyOnWriteArrayList<String>()
+        private var read = 0
+        private val process = ProcessBuilder(
+            "gdbus", "monitor", "--session", "--dest", address, "--object-path", Mpris.OBJECT_PATH,
+        ).redirectErrorStream(true).apply { environment()["LC_ALL"] = "C.UTF-8" }.start()
+
+        init {
+            Thread { runCatching { process.inputStream.bufferedReader().forEachLine { lines.add(it) } } }
+                .apply { isDaemon = true; start() }
+            // gdbus prints that the name is owned before it subscribes, so only
+            // a signal it printed shows that it is listening.
+            await {
+                player.seeked(0)
+                lines.any { "Seeked" in it }
+            }
+        }
+
+        /** The next line that holds every one of [parts], waited for, past the last one returned. */
+        fun next(vararg parts: String): String {
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < deadline) {
+                while (read < lines.size) {
+                    val line = lines[read++]
+                    if (parts.all { it in line }) return line
+                }
+                Thread.sleep(20)
+            }
+            throw AssertionError("no signal with ${parts.toList()}, saw $lines")
+        }
+
+        override fun close() {
+            process.destroy()
+        }
     }
 
     /** dbus-send rather than gdbus, because gdbus builds the arguments the interface says it should. */
