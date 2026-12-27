@@ -87,6 +87,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   for a session, and every sink of a process played in the one it has by
   default: setting one stream's volume set them all, and a stream that opened
   put the others back to full.
+- Closing a sink or a source from another thread while it opens no longer leaves
+  a stream behind that nobody can end, and for a source that is an open
+  microphone. PulseAudio, Windows, macOS and the JavaSound fallback had it.
 
 ### Changed
 - The documentation of `LatencyProfile` says what a short profile costs the rest

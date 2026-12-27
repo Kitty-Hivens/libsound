@@ -293,6 +293,14 @@ internal class PulseSource(
                     }
                     pulse.await()
                 }
+                // Asked again under the lock a close takes. One that ran since the
+                // last look found no stream to disconnect, and would leave this
+                // one recording with nobody to end it.
+                if (closed.get()) {
+                    lib.handle("pa_stream_disconnect").invokeExact(fresh) as Int
+                    lib.handle("pa_stream_unref").invokeExact(fresh) as Unit
+                    throw AudioException("source is closed")
+                }
                 stream = fresh
             } finally {
                 pulse.unlock()

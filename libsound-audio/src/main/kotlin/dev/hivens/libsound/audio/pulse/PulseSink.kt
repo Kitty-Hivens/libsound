@@ -331,6 +331,14 @@ internal class PulseSink(
                     }
                     pulse.await()
                 }
+                // Asked again under the lock a close takes. One that ran since the
+                // first line found no stream to disconnect, and would leave this
+                // one playing with nobody to end it.
+                if (closed.get()) {
+                    lib.handle("pa_stream_disconnect").invokeExact(fresh) as Int
+                    lib.handle("pa_stream_unref").invokeExact(fresh) as Unit
+                    throw AudioException("sink is closed")
+                }
                 stream = fresh
             } finally {
                 pulse.unlock()

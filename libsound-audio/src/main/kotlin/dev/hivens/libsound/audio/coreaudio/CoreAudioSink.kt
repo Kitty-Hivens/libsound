@@ -290,7 +290,14 @@ internal class CoreAudioSink(
             throw e
         }
 
-        synchronized(unitLock) { unit = fresh }
+        // Asked again under the lock a close takes. One that ran since the first
+        // line found no unit to dispose of, and has freed the callback this one
+        // would be started with.
+        val late = synchronized(unitLock) { closed.get().also { if (!it) unit = fresh } }
+        if (late) {
+            ignoringFailure { lib.handle("AudioComponentInstanceDispose").invokeExact(fresh) as Int }
+            throw AudioException("sink is closed")
+        }
         openFormat = format
         applyVolume()
         // The contract's first rule: open starts the device.

@@ -235,6 +235,10 @@ internal class WasapiSink(
                 )
 
                 synchronized(interfaceLock) {
+                    // Asked again under the lock a close takes. One that ran
+                    // since the first line found nothing to release, and would
+                    // leave this stream playing with nobody to end it.
+                    if (closed.get()) throw AudioException("sink is closed")
                     // Read before the fields are published, because both of
                     // these throw and what they would leave behind is a sink
                     // holding interfaces it has not taken ownership of yet.

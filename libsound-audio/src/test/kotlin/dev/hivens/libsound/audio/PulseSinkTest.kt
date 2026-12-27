@@ -11,6 +11,7 @@ import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.pulse.PulseBackend
+import dev.hivens.libsound.audio.pulse.PulseMixer
 import dev.hivens.libsound.testing.AudioSinkContract
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
@@ -410,6 +411,19 @@ class PulseBackendTest {
             sink.open(format)
             sink.write(tenth, 0, tenth.size)
             PulseRow.playing(name).shouldBeAt(0.2f)
+        }
+    }
+
+    @Test
+    fun `a sink closed while it opens leaves no stream behind`() {
+        val name = "$APP_NAME raced ${System.nanoTime()}"
+        closeWhileOpening { checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name)) }
+        checkNotNull(PulseMixer.openOrNull(APP_NAME)).use { mixer ->
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (mixer.streams().any { it.applicationName == name }) {
+                check(System.nanoTime() < deadline) { "a stream nobody owns is still on the server" }
+                Thread.sleep(50)
+            }
         }
     }
 

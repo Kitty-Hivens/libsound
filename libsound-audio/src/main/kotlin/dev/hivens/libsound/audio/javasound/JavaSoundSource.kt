@@ -101,6 +101,12 @@ internal class JavaSoundSource(
         }
         line = fresh
         openFormat = format
+        // Asked again once there is a line to find. A close that ran since the
+        // first line of this found none, and would leave this one open.
+        if (closed) {
+            close()
+            throw AudioException("source is closed")
+        }
         log.debug("capture line open: {} with a {} ms buffer", format, bufferNanos / 1_000_000)
     }
 

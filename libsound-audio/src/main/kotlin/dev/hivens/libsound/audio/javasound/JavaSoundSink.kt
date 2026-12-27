@@ -133,6 +133,12 @@ internal class JavaSoundSink(
         }
         line = fresh
         openFormat = format
+        // Asked again once there is a line to find. A close that ran since the
+        // first line of this found none, and would leave this one open.
+        if (closed) {
+            close()
+            throw AudioException("sink is closed")
+        }
         log.debug("opened {} with a {} ms buffer", format, bufferNanos / 1_000_000)
     }
 

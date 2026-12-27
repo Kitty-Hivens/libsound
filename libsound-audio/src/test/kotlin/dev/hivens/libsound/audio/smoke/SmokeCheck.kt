@@ -10,6 +10,7 @@ import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.AudioBackends
 import dev.hivens.libsound.audio.VolumeMixers
+import dev.hivens.libsound.audio.closeWhileOpening
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -220,6 +221,10 @@ private fun mixer(backend: AudioBackend) {
             ?.takeIf { Capability.STREAM_CONTROL in mixer.capabilities }
             ?.let { mine -> writeOurOwnRow(mixer, mine) }
         aVolumePerStream(backend, mixer, ours)
+        val rows = mixer.streams().count { it.isOurs }
+        closeWhileOpening { backend.createSink(SinkConfig(applicationName = APP)) }
+        Thread.sleep(300)
+        check("a sink closed while it opens leaves no row behind", mixer.streams().count { it.isOurs } == rows)
         // Everybody else's rows are read and never written: a diagnostic that
         // quietly changed the volume of whatever the tester had playing would
         // be an unpleasant surprise on a machine that is not ours.
