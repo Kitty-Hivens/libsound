@@ -185,7 +185,61 @@ class PipeWirePerStreamCaptureTest {
         }
     }
 
+    @Test
+    fun `a stream nothing can be linked to is not traded for the default input`() {
+        // A node that says it is somebody playing and has no format and no
+        // ports. It is on the graph, so the check made at the open passes, and
+        // the session manager finds nothing in it to link a recording to. A
+        // player that quits after that check and before the link leaves its
+        // recording in the same place, and a test cannot time that one.
+        val name = "$appName unreachable"
+        graphTool(
+            "pw-cli", "create-node", "spa-node-factory",
+            "{ factory.name = support.node.driver media.class = Stream/Output/Audio object.linger = true " +
+                "node.name = \"$name\" application.name = \"$name\" }",
+        )
+        val node = eventually(name) { nodeOf(name) }
+        try {
+            val source = checkNotNull(backend).createSource(
+                SourceConfig(
+                    applicationName = "$appName reader",
+                    captureStream = StreamId("sink-input:${numberIn(node, "object.serial")}"),
+                ),
+            )
+            val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+            val failure = runCatching {
+                source.use {
+                    it.open(format)
+                    it.read(tenth, 0, tenth.size)
+                }
+            }.exceptionOrNull()
+            withClue("aimed at a stream nothing can be linked to, the recording came back with $failure") {
+                (failure is AudioException) shouldBe true
+            }
+            // Refused by the graph and not by the check in front of it, which
+            // would leave the case this is about untried.
+            withClue("the open never reached the graph") {
+                ("not playing" in failure?.message.orEmpty()) shouldBe false
+            }
+        } finally {
+            graphTool("pw-cli", "destroy", numberIn(node, "id"))
+        }
+    }
+
     // -- the machinery --------------------------------------------------------
+
+    /** The graph's own account of the node an application has on it, or null while it has none. */
+    private fun nodeOf(application: String): String? = graphTool("pw-dump").split(Regex("\n  \\{\n")).firstOrNull {
+        "\"PipeWire:Interface:Node\"" in it && "\"application.name\": \"$application\"" in it
+    }
+
+    private fun numberIn(node: String, field: String): String =
+        checkNotNull(Regex("\"$field\": (\\d+)").find(node)) { "a node with no $field" }.groupValues[1]
+
+    private fun graphTool(vararg words: String): String {
+        val process = ProcessBuilder(*words).redirectErrorStream(true).start()
+        return process.inputStream.bufferedReader().use { it.readText() }.also { process.waitFor() }
+    }
 
     private fun idOf(mixer: VolumeMixer, name: String): StreamId = eventually(name) {
         mixer.streams().firstOrNull { it.applicationName == name }?.id

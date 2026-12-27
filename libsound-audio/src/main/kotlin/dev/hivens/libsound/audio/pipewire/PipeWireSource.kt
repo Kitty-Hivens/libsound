@@ -543,9 +543,12 @@ internal class PipeWireSource(
                 // to, so naming another would be a contradiction rather than a
                 // preference.
                 // pw_stream_connect turns STREAM_FLAG_DONT_RECONNECT into the
-                // matching property itself, so this names the target and
-                // nothing else.
+                // matching property itself, so this names the target and what
+                // to do where the session manager cannot reach it. The check in
+                // serialOf is made before the link is, and a stream can be on
+                // the graph and still be one nothing links to.
                 add(SpaAbi.KEY_TARGET_OBJECT to serialOf(stream).toString())
+                add(SpaAbi.KEY_NODE_DONT_FALLBACK to "true")
             } else {
                 config.device?.let { add(SpaAbi.KEY_TARGET_OBJECT to it.value) }
             }

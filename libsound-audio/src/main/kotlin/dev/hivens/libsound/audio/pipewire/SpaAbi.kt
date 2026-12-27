@@ -626,6 +626,17 @@ internal object SpaAbi {
     const val KEY_NODE_RATE = "node.rate"
     const val KEY_TARGET_OBJECT = "target.object"
 
+    /**
+     * Keeps a stream off the default device where the target it names cannot be
+     * reached.
+     *
+     * [STREAM_FLAG_DONT_RECONNECT] covers a target that was reached and then
+     * left, and says nothing about the first link. Not from a header, which has
+     * no name for it: the session manager reads it and its documentation is
+     * where it is spelled.
+     */
+    const val KEY_NODE_DONT_FALLBACK = "node.dont-fallback"
+
     // -- POD types -----------------------------------------------------------
 
     const val TYPE_NONE = 1
