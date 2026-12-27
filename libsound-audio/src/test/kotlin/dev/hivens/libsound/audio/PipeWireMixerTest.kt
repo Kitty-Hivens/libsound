@@ -196,6 +196,21 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a device with a quote in its name can be made the default`() {
+        val mixer = checkNotNull(mixer)
+        val was = checkNotNull(checkNotNull(backend).defaultDevice()) { "this graph has no default" }
+        val name = "libsound_pw \"quoted\" \\ ${ProcessHandle.current().pid()}"
+        val made = checkNotNull(mixer.createVirtualSink(name)) { "the graph refused the name" }
+        try {
+            mixer.setDefaultDevice(made) shouldBe true
+            eventually("the default to move") { pactl("get-default-sink").takeIf { it == name } }
+        } finally {
+            mixer.setDefaultDevice(was.id)
+            mixer.removeVirtualSink(made)
+        }
+    }
+
+    @Test
     fun `a volume set on a row is readable the moment the setter answers`() {
         val mixer = checkNotNull(mixer)
         play()

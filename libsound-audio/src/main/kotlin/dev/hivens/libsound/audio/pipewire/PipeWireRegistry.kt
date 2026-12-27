@@ -1088,7 +1088,8 @@ internal class PipeWireRegistry private constructor(
         }
         // The same shape the session manager writes, and the reader above takes
         // it back apart.
-        return setMetadata(SpaAbi.METADATA_SUBJECT_GRAPH, key, SpaAbi.METADATA_TYPE_JSON, "{\"name\":\"$name\"}")
+        val value = "{\"name\":\"${quotable(name)}\"}"
+        return setMetadata(SpaAbi.METADATA_SUBJECT_GRAPH, key, SpaAbi.METADATA_TYPE_JSON, value)
     }
 
     /**
@@ -2062,5 +2063,8 @@ private fun nameIn(json: String): String? {
     }
     return null
 }
+
+/** A node name as it stands between the quotes of that JSON, which [nameIn] takes back out. */
+private fun quotable(name: String): String = name.replace("\\", "\\\\").replace("\"", "\\\"")
 
 private const val NAME_FIELD = "\"name\""
