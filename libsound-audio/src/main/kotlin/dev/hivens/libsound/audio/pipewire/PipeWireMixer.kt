@@ -126,9 +126,9 @@ internal class PipeWireMixer private constructor(
      * lowering somebody's volume and putting it back would also undo a mute the
      * user set in between.
      */
-    private val originalStreamVolumes = ConcurrentHashMap<Long, Float>()
+    private val originalStreamVolumes = ConcurrentHashMap<Long, List<Float>>()
     private val originalStreamMutes = ConcurrentHashMap<Long, Boolean>()
-    private val originalDeviceVolumes = ConcurrentHashMap<String, Float>()
+    private val originalDeviceVolumes = ConcurrentHashMap<String, List<Float>>()
     private val originalDeviceMutes = ConcurrentHashMap<String, Boolean>()
 
     private val handlers = CopyOnWriteArrayList<(StreamEvent) -> Unit>()
@@ -200,7 +200,7 @@ internal class PipeWireMixer private constructor(
      */
     override fun setVolume(id: StreamId, volume: Float): Boolean {
         val serial = serialOf(id) ?: return false
-        val before = registry.streamSettings(serial)?.volume ?: return false
+        val before = registry.streamSettings(serial)?.channelVolumes ?: return false
         if (!registry.setStreamProps(serial, volume.coerceIn(0f, 1f), null)) return false
         // After the write and only on success: a record of a change that did
         // not happen is a restore that moves something this process never
@@ -228,7 +228,7 @@ internal class PipeWireMixer private constructor(
 
     /** As [setVolume], on the speaker everything plays through rather than one row. */
     override fun setDeviceVolume(device: DeviceId, volume: Float): Boolean {
-        val before = registry.deviceSettings(device.value)?.volume ?: return false
+        val before = registry.deviceSettings(device.value)?.channelVolumes ?: return false
         if (!registry.setDeviceProps(device.value, volume.coerceIn(0f, 1f), null)) return false
         originalDeviceVolumes.putIfAbsent(device.value, before)
         return true
@@ -424,14 +424,14 @@ internal class PipeWireMixer private constructor(
         val total = made.size + streamVolumes.size + streamMutes.size + deviceVolumes.size + deviceMutes.size
         if (total == 0) return
         log.info("restoring {} setting(s) this process changed", total)
-        streamVolumes.forEach { (serial, volume) ->
-            ignoringFailure { registry.setStreamProps(serial, volume, null) }
+        streamVolumes.forEach { (serial, volumes) ->
+            ignoringFailure { registry.restoreStreamVolumes(serial, volumes) }
         }
         streamMutes.forEach { (serial, muted) ->
             ignoringFailure { registry.setStreamProps(serial, null, muted) }
         }
-        deviceVolumes.forEach { (name, volume) ->
-            ignoringFailure { registry.setDeviceProps(name, volume, null) }
+        deviceVolumes.forEach { (name, volumes) ->
+            ignoringFailure { registry.restoreDeviceVolumes(name, volumes) }
         }
         deviceMutes.forEach { (name, muted) ->
             ignoringFailure { registry.setDeviceProps(name, null, muted) }

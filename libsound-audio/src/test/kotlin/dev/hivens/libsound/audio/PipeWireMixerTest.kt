@@ -242,6 +242,49 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a stream's balance and a volume past full come back as they were`() {
+        val mixer = checkNotNull(mixer)
+        play()
+        // Linked is past the moment the session manager writes the volume it
+        // remembers for the application, which would land on top of this one.
+        val row = eventually("the stream to be linked to something") {
+            mixer.streams().firstOrNull { it.applicationName == appName && it.device != null }
+        }
+        val stream = GraphNode.ofApplication(appName)
+        // Muted along with it, so that the row says when the mixer has heard:
+        // a volume past full reads as full there.
+        stream.setTo(muted = true, 1.5f, 0.4f)
+        eventually("the mixer to hear of the balance") { mixer.streams().firstOrNull { it.id == row.id && it.muted } }
+
+        mixer.setVolume(row.id, 0.1f) shouldBe true
+        stream.shouldBeAt(0.1f, 0.1f)
+        mixer.restoreAll()
+        stream.shouldBeAt(1.5f, 0.4f)
+    }
+
+    @Test
+    fun `a device's balance and a volume past full come back as they were`() {
+        val mixer = checkNotNull(mixer)
+        val id = checkNotNull(checkNotNull(backend).defaultDevice()) { "this graph has no default" }.id
+        val device = GraphNode.ofDevice(id.value)
+        val before = device.channelVolumes()
+        Assumptions.assumeTrue(before.size == 2, "a balance is a pair, and this device has ${before.size} channel(s)")
+        try {
+            device.setTo(muted = false, 1.5f, 0.4f)
+            // Answered on the connection the news of that balance came over,
+            // and after it.
+            mixer.setDeviceMuted(id, false) shouldBe true
+
+            mixer.setDeviceVolume(id, 0.1f) shouldBe true
+            device.shouldBeAt(0.1f, 0.1f)
+            mixer.restoreAll()
+            device.shouldBeAt(1.5f, 0.4f)
+        } finally {
+            device.setTo(muted = false, *before.toFloatArray())
+        }
+    }
+
+    @Test
     fun `a row appearing, changing and going is reported as three kinds of event`() {
         val mixer = checkNotNull(mixer)
         val seen = CopyOnWriteArrayList<StreamEvent>()
