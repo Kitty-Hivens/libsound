@@ -3,6 +3,7 @@ package dev.hivens.libsound
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -220,6 +221,54 @@ class PcmRingBufferTest {
         ring.close()
         ring.write(ByteArray(4), 0, 4) shouldBe 0
         ring.isClosed() shouldBe true
+    }
+
+    @Test
+    fun `a finished ring takes nothing in and hands out what it holds`() {
+        val ring = ring(8)
+        val written = ByteArray(24) { (it + 1).toByte() }
+        ring.write(written, 0, 24) shouldBe 24
+        ring.finish()
+
+        ring.write(written, 0, 4) shouldBe 0
+        ring.writeFully(written, 0, 4) shouldBe false
+
+        val read = ByteArray(24)
+        ring.readFully(read, 0, 16) shouldBe true
+        // More than is left, which is refused at once and takes nothing: what
+        // is there still goes to a reader that asks for no more than that.
+        ring.readFully(ByteArray(16), 0, 16) shouldBe false
+        ring.readFully(read, 16, 8) shouldBe true
+        read.toList() shouldBe written.toList()
+        ring.readFully(read, 0, 4) shouldBe false
+    }
+
+    @Test
+    fun `finish releases a parked reader, filled where what arrived is enough`() {
+        listOf(16 to true, 8 to false).forEach { (arriving, filled) ->
+            val ring = ring(8)
+            val result = CompletableFuture<Boolean>()
+            val reader = Thread({ result.complete(ring.readFully(ByteArray(24), 0, 24)) }, "ring-reader")
+            reader.isDaemon = true
+            ring.write(ByteArray(8), 0, 8)
+            reader.start()
+            while (reader.state != Thread.State.WAITING) Thread.sleep(5)
+
+            // Nothing in between, so the reader wakes to a ring that has both
+            // taken the last of the audio and been finished.
+            ring.write(ByteArray(arriving), 0, arriving)
+            ring.finish()
+            result.get(2, TimeUnit.SECONDS) shouldBe filled
+        }
+    }
+
+    @Test
+    fun `close refuses a reader whatever the ring still holds`() {
+        val ring = ring(4)
+        ring.write(ByteArray(16), 0, 16)
+        ring.finish()
+        ring.close()
+        ring.readFully(ByteArray(4), 0, 4) shouldBe false
     }
 
     @Test

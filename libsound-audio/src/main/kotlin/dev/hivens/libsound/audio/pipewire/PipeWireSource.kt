@@ -131,7 +131,7 @@ internal class PipeWireSource(
 
     /**
      * Why the server ended this stream, or null while it has not. Set before
-     * the ring is closed, so a reader the close wakes finds it.
+     * the ring is finished, so a reader that wakes finds it.
      */
     @Volatile
     private var endedBecause: String? = null
@@ -485,7 +485,9 @@ internal class PipeWireSource(
                 // Never our own disconnect, for the reason the sink gives.
                 SpaAbi.STREAM_STATE_UNCONNECTED -> if (stream.address() != 0L) {
                     endedBecause = error.readCString() ?: complaint ?: "it gave no reason"
-                    ring?.close()
+                    // Finished rather than closed. What was captured before the
+                    // end is the last of the recording and still wanted.
+                    ring?.finish()
                 }
             }
             loop.signal()

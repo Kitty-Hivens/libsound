@@ -73,6 +73,9 @@ public class PcmRingBuffer(
 
     private var closed = false
 
+    /** Set by [finish]: what is buffered is all there is going to be. */
+    private var finished = false
+
     private var overrunBytes = 0L
     private var underrunBytes = 0L
 
@@ -94,12 +97,12 @@ public class PcmRingBuffer(
     /**
      * Copy up to [length] bytes in, without blocking. Returns how many were
      * accepted, rounded down to a whole frame. A shortfall counts towards
-     * [overruns]. Returns 0 on a closed ring.
+     * [overruns]. Returns 0 on a closed or a finished ring.
      */
     public fun write(src: ByteArray, offset: Int, length: Int): Int {
         requireRange(src.size, offset, length)
         lock.withLock {
-            if (closed) return 0
+            if (closed || finished) return 0
             val accepted = alignDown(minOf(length, capacityBytes - count))
             if (accepted < length) overrunBytes += (length - accepted).toLong()
             if (accepted == 0) return 0
@@ -115,8 +118,8 @@ public class PcmRingBuffer(
      * bytes, not when they were queued, which is what lets a producer's write
      * loop double as its clock.
      *
-     * Returns false when the ring was closed before everything fit, or when
-     * [timeoutNanos] elapsed -- a non-positive timeout waits indefinitely.
+     * Returns false when the ring was closed or finished before everything fit,
+     * or when [timeoutNanos] elapsed. A non-positive timeout waits indefinitely.
      * Bytes written before the timeout stay written, and a caller that cares which
      * ones is using the wrong method.
      */
@@ -127,7 +130,7 @@ public class PcmRingBuffer(
         var written = 0
         lock.withLock {
             while (written < length) {
-                if (closed) return false
+                if (closed || finished) return false
                 val room = alignDown(capacityBytes - count)
                 if (room == 0) {
                     if (timeoutNanos <= 0) {
@@ -174,8 +177,9 @@ public class PcmRingBuffer(
      * when the frames exist rather than when the call was made, which is what
      * lets a recording loop double as its clock the way a playback loop does.
      *
-     * Returns false when the ring was closed before everything arrived, or when
-     * [timeoutNanos] elapsed. A non-positive timeout waits indefinitely. Bytes
+     * Returns false when the ring was closed before everything arrived, when it
+     * was finished with less in it than this asks for, or when [timeoutNanos]
+     * elapsed. A non-positive timeout waits indefinitely. Bytes
      * copied before the timeout stay copied, and a caller that cares which ones
      * is using [read] instead.
      */
@@ -187,6 +191,7 @@ public class PcmRingBuffer(
         lock.withLock {
             while (filled < length) {
                 if (closed) return false
+                if (finished && count < length - filled) return false
                 val ready = alignDown(minOf(count, length - filled))
                 if (ready == 0) {
                     if (timeoutNanos <= 0) {
@@ -218,6 +223,22 @@ public class PcmRingBuffer(
             // A parked reader is woken rather than left holding a wait for
             // audio that has just been thrown away: what it was waiting for is
             // gone, and the next thing to arrive belongs to the new position.
+            dataAvailable.signalAll()
+        }
+    }
+
+    /**
+     * Take nothing more in, and go on handing out what is already here.
+     *
+     * For a producer that has stopped for good. [readFully] still answers with
+     * what is buffered for as long as that is enough to fill it, and from then
+     * on it answers false without waiting. [close] is for the other end, the
+     * consumer that has stopped, and it frees a reader whatever the ring holds.
+     */
+    public fun finish() {
+        lock.withLock {
+            finished = true
+            roomAvailable.signalAll()
             dataAvailable.signalAll()
         }
     }

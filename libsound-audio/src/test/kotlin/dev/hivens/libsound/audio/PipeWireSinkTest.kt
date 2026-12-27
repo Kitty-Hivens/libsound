@@ -168,6 +168,39 @@ class PipeWireSourceContractTest : AudioSourceContract() {
     }
 
     @Test
+    fun `what was recorded before the server ended the stream is read out first`() {
+        val name = "$APP_NAME capture ended ${ProcessHandle.current().pid()}"
+        val shape = AudioFormat(48_000, 2)
+        checkNotNull(PipeWireFixture.backend).createSource(SourceConfig(applicationName = name)).use { source ->
+            source.open(shape)
+            // Nobody reads until the end, so what is buffered then is a full
+            // ring, and frames that no longer fit are what says so.
+            until("the ring to fill") { source.overrunFrames() > 0L }
+            GraphVolume.endStream(name)
+            until("the stream to stand still") {
+                val before = source.framePosition()
+                Thread.sleep(200)
+                source.framePosition() == before
+            }
+
+            val kept = source.framePosition() - source.overrunFrames()
+            val frame = ByteArray(shape.bytesPerFrame)
+            var read = 0L
+            val failure = runCatching {
+                while (true) {
+                    source.read(frame, 0, frame.size)
+                    read++
+                }
+            }.exceptionOrNull()
+            withClue("$read of the $kept frames that were kept came out, and then $failure") {
+                read shouldBe kept
+                (failure is AudioException) shouldBe true
+                ("the server ended the stream" in failure?.message.orEmpty()) shouldBe true
+            }
+        }
+    }
+
+    @Test
     fun `a source closed while it opens says so and leaves no stream behind, on a reopen as well`() {
         val name = "$APP_NAME capture raced ${System.nanoTime()}"
         val shape = AudioFormat(48_000, 2)
