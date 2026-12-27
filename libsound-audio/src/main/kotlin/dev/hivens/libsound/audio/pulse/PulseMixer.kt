@@ -83,8 +83,10 @@ internal class PulseMixer private constructor(
      * One snapshot covering both would restore a field this process never
      * touched -- lower somebody's volume, and an unrelated mute the user set
      * afterwards would be undone along with it.
+     *
+     * A volume is kept as the server's own struct, see [copyOf].
      */
-    private val originalVolumes = ConcurrentHashMap<PulseStreamHandle, Float>()
+    private val originalVolumes = ConcurrentHashMap<PulseStreamHandle, ByteArray>()
     private val originalMutes = ConcurrentHashMap<PulseStreamHandle, Boolean>()
 
     /**
@@ -112,7 +114,7 @@ internal class PulseMixer private constructor(
     private val deviceRows = ConcurrentHashMap<String, DeviceRow>()
 
     /** Device volume and mute as we first found them, kept apart for the same reason streams' are. */
-    private val originalDeviceVolumes = ConcurrentHashMap<String, Float>()
+    private val originalDeviceVolumes = ConcurrentHashMap<String, ByteArray>()
     private val originalDeviceMutes = ConcurrentHashMap<String, Boolean>()
 
     /**
@@ -340,7 +342,9 @@ internal class PulseMixer private constructor(
      * before it records the value it replaces. Both used to list every stream on
      * the machine in both directions to find the one they wanted.
      */
-    private fun streamNow(handle: PulseStreamHandle): AudioStream? {
+    private fun streamNow(handle: PulseStreamHandle): AudioStream? = rowNow(handle)?.toStream()
+
+    private fun rowNow(handle: PulseStreamHandle): Row? {
         if (closed.get()) return null
         val row = roundTrip.withLock {
             val found = walkOne(handle)?.firstOrNull() ?: return null
@@ -351,7 +355,7 @@ internal class PulseMixer private constructor(
         }
         channelCounts[row.handle] = row.channels
         if (row.deviceIndex != INVALID_INDEX) lastDeviceIndexes[row.handle] = row.deviceIndex
-        return row.toStream()
+        return row
     }
 
     /**
@@ -553,8 +557,8 @@ internal class PulseMixer private constructor(
         volumes.forEach { originalVolumes.remove(it.first) }
         val mutes = originalMutes.entries.map { it.key to it.value }
         mutes.forEach { originalMutes.remove(it.first) }
-        volumes.forEach { (handle, volume) ->
-            runCatching { applyVolume(handle, volume) }
+        volumes.forEach { (handle, found) ->
+            runCatching { putBackVolume(handle, found) }
                 .onFailure { log.debug("could not restore volume of stream {}: {}", handle, it.message) }
         }
         mutes.forEach { (handle, muted) ->
@@ -719,9 +723,9 @@ internal class PulseMixer private constructor(
         volumes.forEach { originalDeviceVolumes.remove(it.first) }
         val mutes = originalDeviceMutes.entries.map { it.key to it.value }
         mutes.forEach { originalDeviceMutes.remove(it.first) }
-        volumes.forEach { (name, volume) ->
+        volumes.forEach { (name, found) ->
             val row = deviceRows[name] ?: return@forEach
-            runCatching { applyDeviceVolume(DeviceId(name), row, volume) }
+            runCatching { putBackDeviceVolume(DeviceId(name), row, found) }
                 .onFailure { log.debug("could not restore volume of device {}: {}", name, it.message) }
         }
         mutes.forEach { (name, muted) ->
@@ -822,7 +826,7 @@ internal class PulseMixer private constructor(
     // -- devices ----------------------------------------------------------------
 
     /** One device as the last walk saw it, with the channel count a cvolume needs. */
-    private class DeviceRow(val device: AudioDevice, val channels: Int)
+    private class DeviceRow(val device: AudioDevice, val channels: Int, val cvolume: ByteArray?)
 
     /**
      * The row for a device, refreshing the cache once if the name is new or
@@ -853,7 +857,7 @@ internal class PulseMixer private constructor(
      * as the mixer is, and a value recorded from there puts back something a
      * person has changed since.
      */
-    private fun deviceNow(row: DeviceRow): AudioDevice? {
+    private fun deviceNow(row: DeviceRow): DeviceRow? {
         val (symbol, stub) = when (row.device.direction) {
             StreamDirection.PLAYBACK -> "pa_context_get_sink_info_by_name" to sinkStub
             StreamDirection.CAPTURE -> "pa_context_get_source_info_by_name" to sourceStub
@@ -867,7 +871,7 @@ internal class PulseMixer private constructor(
                 ) as MemorySegment
                 if (op.address() == 0L) return@locked null
                 pulse.releaseOperation(op)
-                if (!awaitFlag { deviceLookupComplete }) null else lastDeviceRow?.device
+                if (!awaitFlag { deviceLookupComplete }) null else lastDeviceRow
             }
         }
     }
@@ -877,15 +881,33 @@ internal class PulseMixer private constructor(
         // stream side takes and for the same reason: one channel of two is a
         // request the server accepts and a user hears half of.
         val channels = row.channels.takeIf { it in 1..PulseAbi.CHANNELS_MAX } ?: FALLBACK_CHANNELS
+        return sendDeviceVolume(device, row) { call -> flatVolume(call, channels, volume) }
+    }
+
+    /**
+     * The volume [found] on a device, every channel as it was.
+     *
+     * A device can come back with another channel count, after a change of
+     * profile for one, and a server refuses a volume that does not match it.
+     * The loudest channel goes on all of them then.
+     */
+    private fun putBackDeviceVolume(device: DeviceId, row: DeviceRow, found: ByteArray): Boolean =
+        sendDeviceVolume(device, row) { call ->
+            val cvolume = foundVolume(call, found)
+            if (row.channels in 1..PulseAbi.CHANNELS_MAX && row.channels != channelsOf(cvolume)) {
+                val loudest = lib.handle("pa_cvolume_max").invokeExact(cvolume) as Int
+                lib.handle("pa_cvolume_set").invokeExact(cvolume, row.channels, loudest) as MemorySegment
+            }
+            cvolume
+        }
+
+    private fun sendDeviceVolume(device: DeviceId, row: DeviceRow, volume: (Arena) -> MemorySegment): Boolean {
         val symbol = when (row.device.direction) {
             StreamDirection.PLAYBACK -> "pa_context_set_sink_volume_by_name"
             StreamDirection.CAPTURE -> "pa_context_set_source_volume_by_name"
         }
         return awaitControl { call, token ->
-            val cvolume = call.allocate(PulseAbi.CVOLUME_SIZE, 4)
-            val level = lib.handle("pa_sw_volume_from_linear")
-                .invokeExact(volume.coerceIn(0f, 1f).toDouble()) as Int
-            lib.handle("pa_cvolume_set").invokeExact(cvolume, channels, level) as MemorySegment
+            val cvolume = volume(call)
             lib.handle(symbol).invokeExact(
                 pulse.context, call.allocateUtf8(device.value), cvolume, successStub, token,
             ) as MemorySegment
@@ -908,13 +930,13 @@ internal class PulseMixer private constructor(
     private fun rememberDeviceVolume(row: DeviceRow) {
         val name = row.device.id.value
         if (originalDeviceVolumes.containsKey(name)) return
-        originalDeviceVolumes.putIfAbsent(name, deviceNow(row)?.volume ?: return)
+        originalDeviceVolumes.putIfAbsent(name, deviceNow(row)?.cvolume ?: return)
     }
 
     private fun rememberDeviceMute(row: DeviceRow) {
         val name = row.device.id.value
         if (originalDeviceMutes.containsKey(name)) return
-        originalDeviceMutes.putIfAbsent(name, deviceNow(row)?.muted ?: return)
+        originalDeviceMutes.putIfAbsent(name, deviceNow(row)?.device?.muted ?: return)
     }
 
     /**
@@ -933,26 +955,29 @@ internal class PulseMixer private constructor(
     private fun rememberDevicePort(row: DeviceRow) {
         val name = row.device.id.value
         if (originalDevicePorts.containsKey(name)) return
-        originalDevicePorts.putIfAbsent(name, deviceNow(row)?.activePort ?: return)
+        originalDevicePorts.putIfAbsent(name, deviceNow(row)?.device?.activePort ?: return)
     }
 
     // -- control, each waiting for the server's own answer ----------------------
 
     private fun applyVolume(handle: PulseStreamHandle, volume: Float): Boolean {
         // The channel count comes from the cache rather than a fresh
-        // enumeration: this runs during close(), when streams() answers empty
-        // by design. Anything we are restoring was enumerated when we recorded
-        // it, so the cache has it.
+        // enumeration: reading the value this replaces has filled it.
         val channels = (channelCounts[handle] ?: FALLBACK_CHANNELS).coerceIn(1, PulseAbi.CHANNELS_MAX)
+        return sendVolume(handle) { call -> flatVolume(call, channels, volume) }
+    }
+
+    /** The volume [found] on a stream, every channel as it was. */
+    private fun putBackVolume(handle: PulseStreamHandle, found: ByteArray): Boolean =
+        sendVolume(handle) { call -> foundVolume(call, found) }
+
+    private fun sendVolume(handle: PulseStreamHandle, volume: (Arena) -> MemorySegment): Boolean {
         val symbol = when (handle.direction) {
             StreamDirection.PLAYBACK -> "pa_context_set_sink_input_volume"
             StreamDirection.CAPTURE -> "pa_context_set_source_output_volume"
         }
         return awaitControl { call, token ->
-            val cvolume = call.allocate(PulseAbi.CVOLUME_SIZE, 4)
-            val level = lib.handle("pa_sw_volume_from_linear")
-                .invokeExact(volume.coerceIn(0f, 1f).toDouble()) as Int
-            lib.handle("pa_cvolume_set").invokeExact(cvolume, channels, level) as MemorySegment
+            val cvolume = volume(call)
             lib.handle(symbol).invokeExact(
                 pulse.context, handle.index, cvolume, successStub, token,
             ) as MemorySegment
@@ -1002,8 +1027,7 @@ internal class PulseMixer private constructor(
 
     private fun rememberVolume(handle: PulseStreamHandle) {
         if (originalVolumes.containsKey(handle)) return
-        val current = streamNow(handle) ?: return
-        originalVolumes.putIfAbsent(handle, current.volume)
+        originalVolumes.putIfAbsent(handle, rowNow(handle)?.cvolume ?: return)
     }
 
     private fun rememberMute(handle: PulseStreamHandle) {
@@ -1043,7 +1067,8 @@ internal class PulseMixer private constructor(
                     mediaName = prop(proplist, PulseAbi.PROP_MEDIA_NAME),
                     role = roleOf(prop(proplist, PulseAbi.PROP_MEDIA_ROLE)),
                     volume = readVolume(cvolume),
-                    channels = cvolume.get(ValueLayout.JAVA_BYTE, PulseAbi.CVOLUME_CHANNELS).toInt() and 0xFF,
+                    cvolume = copyOf(cvolume),
+                    channels = channelsOf(cvolume),
                     muted = head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_MUTE) != 0,
                     active = head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_CORKED) == 0,
                     ours = prop(proplist, PulseAbi.PROP_APPLICATION_PROCESS_ID)?.toLongOrNull() == OUR_PID,
@@ -1083,7 +1108,8 @@ internal class PulseMixer private constructor(
                     mediaName = prop(proplist, PulseAbi.PROP_MEDIA_NAME),
                     role = roleOf(prop(proplist, PulseAbi.PROP_MEDIA_ROLE)),
                     volume = if (hasVolume) readVolume(cvolume) else 1f,
-                    channels = cvolume.get(ValueLayout.JAVA_BYTE, PulseAbi.CVOLUME_CHANNELS).toInt() and 0xFF,
+                    cvolume = if (hasVolume) copyOf(cvolume) else null,
+                    channels = channelsOf(cvolume),
                     muted = head.get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_OUTPUT_MUTE) != 0,
                     active = head.get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_OUTPUT_CORKED) == 0,
                     ours = prop(proplist, PulseAbi.PROP_APPLICATION_PROCESS_ID)?.toLongOrNull() == OUR_PID,
@@ -1107,9 +1133,11 @@ internal class PulseMixer private constructor(
             // The whole row, not only the name: a control needs the facility to
             // call into and the channel count to send, and a restore needs the
             // value that was there first.
+            val head = info.reinterpret(PulseAbi.SINK_INFO_HEAD)
             val row = DeviceRow(
                 device,
-                reader.channels(info.reinterpret(PulseAbi.SINK_INFO_HEAD), PulseAbi.SINK_INFO_VOLUME),
+                reader.channels(head, PulseAbi.SINK_INFO_VOLUME),
+                copyOf(head.asSlice(PulseAbi.SINK_INFO_VOLUME, PulseAbi.CVOLUME_SIZE)),
             )
             deviceRows[device.id.value] = row
             lastDeviceRow = row
@@ -1129,9 +1157,11 @@ internal class PulseMixer private constructor(
             val index = info.reinterpret(PulseAbi.SOURCE_INFO_HEAD)
                 .get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_INFO_INDEX)
             sourceNames[index] = device.id.value
+            val head = info.reinterpret(PulseAbi.SOURCE_INFO_HEAD)
             val row = DeviceRow(
                 device,
-                reader.channels(info.reinterpret(PulseAbi.SOURCE_INFO_HEAD), PulseAbi.SOURCE_INFO_VOLUME),
+                reader.channels(head, PulseAbi.SOURCE_INFO_VOLUME),
+                copyOf(head.asSlice(PulseAbi.SOURCE_INFO_VOLUME, PulseAbi.CVOLUME_SIZE)),
             )
             deviceRows[device.id.value] = row
             lastDeviceRow = row
@@ -1250,6 +1280,7 @@ internal class PulseMixer private constructor(
         val mediaName: String?,
         val role: MediaRole?,
         val volume: Float,
+        val cvolume: ByteArray?,
         val channels: Int,
         val muted: Boolean,
         val active: Boolean,
@@ -1283,6 +1314,35 @@ internal class PulseMixer private constructor(
         val raw = lib.handle("pa_cvolume_max").invokeExact(cvolume) as Int
         return (lib.handle("pa_sw_volume_to_linear").invokeExact(raw) as Double)
             .toFloat().coerceIn(0f, 1f)
+    }
+
+    private fun channelsOf(cvolume: MemorySegment): Int =
+        cvolume.get(ValueLayout.JAVA_BYTE, PulseAbi.CVOLUME_CHANNELS).toInt() and 0xFF
+
+    /**
+     * The whole `pa_cvolume`, which is what a restore sends back.
+     *
+     * [readVolume] answers with one number for a slider, and that number has
+     * lost the balance between the channels and everything above 100 percent.
+     * Null for a volume of no channels, which something that has only just
+     * appeared can carry and which there is nothing to go back to.
+     */
+    private fun copyOf(cvolume: MemorySegment): ByteArray? =
+        if (channelsOf(cvolume) == 0) null else cvolume.toArray(ValueLayout.JAVA_BYTE)
+
+    private fun foundVolume(call: Arena, found: ByteArray): MemorySegment {
+        val cvolume = call.allocate(PulseAbi.CVOLUME_SIZE, 4)
+        MemorySegment.copy(found, 0, cvolume, ValueLayout.JAVA_BYTE, 0L, found.size)
+        return cvolume
+    }
+
+    /** One level on every channel, which is what a setter sends. */
+    private fun flatVolume(call: Arena, channels: Int, volume: Float): MemorySegment {
+        val cvolume = call.allocate(PulseAbi.CVOLUME_SIZE, 4)
+        val level = lib.handle("pa_sw_volume_from_linear")
+            .invokeExact(volume.coerceIn(0f, 1f).toDouble()) as Int
+        lib.handle("pa_cvolume_set").invokeExact(cvolume, channels, level) as MemorySegment
+        return cvolume
     }
 
     private fun prop(proplist: MemorySegment, key: String): String? {
@@ -1405,9 +1465,9 @@ internal class PulseMixer private constructor(
         private val OUR_PID = ProcessHandle.current().pid()
 
         /**
-         * Only reached when a restore runs for a stream whose channel count was
-         * never seen, which the recording path makes unreachable. Stereo is the
-         * least surprising thing to send if it ever is.
+         * Only reached when a stream or a device could not be read before it is
+         * set, and a server that cannot find it refuses the set as well. Stereo
+         * is the least surprising thing to send where it does not.
          */
         private const val FALLBACK_CHANNELS = 2
 

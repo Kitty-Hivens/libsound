@@ -99,15 +99,7 @@ class PulseDeviceControlTest {
         .firstOrNull { "Name: $name\n" in it }
 
     /** Every channel of it, in the server's own numbers. */
-    private fun levels(): List<Int> {
-        val line = listed().orEmpty().lines().firstOrNull { it.trim().startsWith("Volume:") }.orEmpty()
-        return Regex(": +(\\d+) /").findAll(line).map { it.groupValues[1].toInt() }.toList()
-    }
-
-    private fun levelsAre(vararg expected: Int): Boolean {
-        val levels = levels()
-        return levels.size == expected.size && levels.zip(expected.toList()).all { (seen, meant) -> abs(seen - meant) <= 2 }
-    }
+    private fun levelsAre(vararg expected: Int): Boolean = PulseRow.isAt(listed().orEmpty(), *expected)
 
     private companion object {
         /** Generous: this is a wait for another connection to catch up, not a timeout. */
@@ -243,6 +235,25 @@ class PulseDeviceControlTest {
             eventually("the device back where the person put it") {
                 levelsAre(26214, 26214) && "Mute: yes" in listed().orEmpty()
             }
+        }
+    }
+
+    @Test
+    fun `a device goes back with its balance, and as loud as it was above full`() {
+        // The setters take one level up to 1.0, and what they replace need not
+        // have been one: a person can have a speaker at 130 percent on the left
+        // and half on the right.
+        val id = checkNotNull(checkNotNull(mixer).createVirtualSink(name))
+        Thread.sleep(ADOPTION_MILLIS)
+        checkNotNull(VolumeMixers.open("libsound device test late")).use { late ->
+            PulseRow.pactl("set-sink-volume", name, "85196", "32768")
+            eventually("the device out of balance") { levelsAre(85196, 32768) }
+
+            late.setDeviceVolume(id, 0.2f) shouldBe true
+            eventually("the device quieted") { listed()?.let { !PulseRow.isAt(it, 85196, 32768) } == true }
+
+            late.restoreAll()
+            eventually("the device out of balance again") { levelsAre(85196, 32768) }
         }
     }
 

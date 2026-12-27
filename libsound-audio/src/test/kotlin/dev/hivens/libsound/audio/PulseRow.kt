@@ -37,6 +37,22 @@ internal class PulseRow private constructor(
         shouldBeAt(volume)
     }
 
+    /** The slider of every channel on its own, in the server's own numbers. */
+    fun moveChannelsTo(vararg levels: Int) {
+        val index = checkNotNull(Regex("^(\\d+)").find(row())) { "a row with no index" }.groupValues[1]
+        pactl(setter, index, *levels.map { "$it" }.toTypedArray())
+        channelsShouldSettleAt(*levels)
+    }
+
+    /** Waited for, because another connection hears of a change a moment after the one that made it. */
+    fun channelsShouldSettleAt(vararg levels: Int) {
+        val deadline = System.nanoTime() + SETTLE_TIMEOUT_NANOS
+        while (!isAt(row(), *levels) && System.nanoTime() < deadline) Thread.sleep(50)
+        withClue("the mixer has $application at ${levelsIn(row())} and not at ${levels.toList()}") {
+            isAt(row(), *levels) shouldBe true
+        }
+    }
+
     private fun row(): String = pactl("list", list).split("$title #").single {
         "application.name = \"$application\"" in it
     }
@@ -44,6 +60,7 @@ internal class PulseRow private constructor(
     companion object {
         private const val FULL = 65_536
         private const val TOLERANCE = 0.01f
+        private const val SETTLE_TIMEOUT_NANOS = 5_000_000_000L
 
         fun playing(application: String): PulseRow =
             PulseRow(application, "sink-inputs", "Sink Input", "set-sink-input-volume")
@@ -60,6 +77,18 @@ internal class PulseRow private constructor(
             val remembers = "on PipeWire" in pactl("info") ||
                 "module-stream-restore" in pactl("list", "modules", "short")
             Assumptions.assumeTrue(remembers, "this server does not remember a volume per application")
+        }
+
+        /** The volume of every channel in one entry of a `pactl list`. */
+        fun levelsIn(entry: String): List<Int> {
+            val line = entry.lines().firstOrNull { it.trim().startsWith("Volume:") }.orEmpty()
+            return Regex(": +(\\d+) /").findAll(line).map { it.groupValues[1].toInt() }.toList()
+        }
+
+        /** Two units of leeway, for a server that keeps volumes as floats and rounds them back. */
+        fun isAt(entry: String, vararg levels: Int): Boolean {
+            val seen = levelsIn(entry)
+            return seen.size == levels.size && seen.zip(levels.toList()).all { (has, wants) -> abs(has - wants) <= 2 }
         }
 
         fun pactl(vararg words: String): String {

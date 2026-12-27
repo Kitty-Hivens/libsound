@@ -197,6 +197,22 @@ class PulseMixerTest {
     }
 
     @Test
+    fun `a stream goes back with its balance, and as loud as it was above full`() {
+        // A row in a desktop's mixer goes past 100 percent and has a slider for
+        // each channel. The one number a stream is listed with here has
+        // neither, so a restore made from it would flatten both.
+        val row = PulseRow.playing(appName)
+        row.moveChannelsTo(85196, 32768)
+
+        mixer!!.setVolume(checkNotNull(ours()).id, 0.5f) shouldBe true
+        // Half of full on the linear scale, on the server's cubic one.
+        row.channelsShouldSettleAt(52016, 52016)
+
+        mixer!!.restoreAll()
+        row.channelsShouldSettleAt(85196, 32768)
+    }
+
+    @Test
     fun `a new stream reaches a subscriber`() {
         val appeared = CountDownLatch(1)
         mixer!!.onStreamsChanged { if (it is StreamEvent.Appeared || it is StreamEvent.Changed) appeared.countDown() }
