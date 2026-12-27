@@ -8,6 +8,7 @@ import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.GroupVolumes
+import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.identityOfVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.realtime.RealtimeThreads
@@ -138,9 +139,12 @@ internal class PulseSink(
     @Volatile
     private var volumeValue: Float? = null
 
-    /** The mute last set, or null until somebody sets one, for the reason [volumeValue] is. */
+    /**
+     * The mute of a sink in no group, which [write] carries out. False for good
+     * in a group, which has its own.
+     */
     @Volatile
-    private var mutedValue: Boolean? = null
+    private var mutedValue = false
 
     /**
      * Times the server ran out of audio to play since the last [open].
@@ -401,7 +405,6 @@ internal class PulseSink(
         // The contract's first rule: open starts the device.
         cork(false)
         applyVolume()
-        applyMute()
         // A close since then took the stream with it, and an open that returned
         // would say there is one.
         if (closed.get()) throw AudioException("sink is closed")
@@ -450,12 +453,14 @@ internal class PulseSink(
                     pulse.await()
                     continue
                 }
+                val samples = scratch.asSlice(0, chunk)
                 MemorySegment.copy(
                     data, (offset + written).toInt(),
-                    scratch, ValueLayout.JAVA_BYTE, 0L, chunk.toInt(),
+                    samples, ValueLayout.JAVA_BYTE, 0L, chunk.toInt(),
                 )
+                if (mutedValue) samples.fill(SampleVolume.silenceOf(format.encoding))
                 val rc = lib.handle("pa_stream_write").invokeExact(
-                    current, scratch.asSlice(0, chunk), chunk, MemorySegment.NULL, 0L, PulseAbi.SEEK_RELATIVE,
+                    current, samples, chunk, MemorySegment.NULL, 0L, PulseAbi.SEEK_RELATIVE,
                 ) as Int
                 if (rc < 0) throw AudioException("pa_stream_write: ${pulse.lastError()}")
                 written += chunk
@@ -551,16 +556,28 @@ internal class PulseSink(
 
     override fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit = slider?.handlers?.addVolume(handler) ?: {}
 
+    /**
+     * The mute of the group's slider, or silence in the samples of a sink in no
+     * group.
+     *
+     * The server hears nothing of the second. PulseAudio, and WirePlumber up to
+     * 0.5.14 behind pipewire-pulse, file a mute by the role before the
+     * application, so it would start the next player of the same kind of sound
+     * muted.
+     *
+     * It takes effect with the next samples written, a write under way
+     * included. What the server has queued already still plays, which is at
+     * most the latency asked for, or what it granted where that is more.
+     */
     override fun setMuted(muted: Boolean) {
         if (slider != null) {
             ignoringFailure { pulse.locked { slider.setMuted(muted) } }
         } else {
             mutedValue = muted
-            applyMute()
         }
     }
 
-    override fun isMuted(): Boolean = slider?.muted ?: mutedValue ?: false
+    override fun isMuted(): Boolean = slider?.muted ?: mutedValue
 
     override fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit = slider?.handlers?.addMute(handler) ?: {}
 
@@ -699,20 +716,6 @@ internal class PulseSink(
                 ) as MemorySegment
                 pulse.releaseOperation(op)
             }
-        }
-    }
-
-    private fun applyMute() {
-        val muted = mutedValue ?: return
-        if (openFormat == null) return
-        pulse.locked {
-            val current = stream
-            if (current.address() == 0L) return@locked
-            val index = lib.handle("pa_stream_get_index").invokeExact(current) as Int
-            val op = lib.handle("pa_context_set_sink_input_mute").invokeExact(
-                pulse.context, index, if (muted) 1 else 0, MemorySegment.NULL, MemorySegment.NULL,
-            ) as MemorySegment
-            pulse.releaseOperation(op)
         }
     }
 

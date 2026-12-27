@@ -240,29 +240,33 @@ class PulseVolumeGroupTest {
     }
 
     @Test
-    fun `a mute nobody set on a stream in no group is left as a person had it, and one set holds over a reopen`() {
-        PulseRow.assumeRemembered()
+    fun `a mute of a stream in no group shows nowhere, and the one beside its slider is a person's`() {
         val name = "Alone $application"
-        fun alone() = backend().createSink(
+        val alone = backend().createSink(
             SinkConfig(APP_NAME, applicationId = "$application.alone", mediaName = name),
         ).also(opened::add)
-        val first = alone().play()
-        PlayingRow.press(name, true)
-        first.close()
+        val heard = CopyOnWriteArrayList<Boolean>()
+        alone.onMutedChanged(heard::add)
+        alone.setVolume(0.5f)
+        alone.play()
+        alone.setMuted(true)
+        alone.play()
+        withClue("muted here, and opened again") {
+            alone.isMuted() shouldBe true
+            alone.volume() shouldBe 0.5f
+            PlayingRow.shouldBe(name, 0.5f, 0.5f)
+            PlayingRow.shouldBeMuted(name, false)
+        }
 
-        val next = alone().play()
-        withClue("the application's next stream") { PlayingRow.shouldBeMuted(name, true) }
-        next.setMuted(false)
-        PlayingRow.shouldBeMuted(name, false)
-        next.setVolume(0.5f)
-        next.setMuted(true)
+        PlayingRow.press(name, true)
+        alone.setMuted(false)
         PlayingRow.shouldBeMuted(name, true)
-        next.play()
-        withClue("a reopen") { PlayingRow.shouldBeMuted(name, true) }
-        PlayingRow.shouldBe(name, 0.5f, 0.5f)
-        next.volume() shouldBe 0.5f
-        next.setMuted(false)
-        PlayingRow.shouldBeMuted(name, false)
+        alone.isMuted() shouldBe false
+        heard.shouldBeEmpty()
+
+        PulseRow.assumeRemembered()
+        alone.play()
+        withClue("muted by a person, let be heard here, and opened again") { PlayingRow.shouldBeMuted(name, true) }
     }
 
     @Test

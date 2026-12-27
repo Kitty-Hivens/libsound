@@ -41,6 +41,10 @@ internal class PulseRow private constructor(
         shouldSettle("${levels.toList()}", { "${levelsIn(row())}" }) { isAt(row(), *levels) }
     }
 
+    /** The two lines of the row that say how loud the server plays it. */
+    fun volumesAndMute(): List<String> =
+        row().lines().map { it.trim() }.filter { it.startsWith("Volume:") || it.startsWith("Mute:") }
+
     /** Waited for, because another connection hears of a change a moment after the one that made it. */
     private fun shouldSettle(expected: String, seen: () -> String, holds: () -> Boolean) {
         val deadline = System.nanoTime() + SETTLE_TIMEOUT_NANOS

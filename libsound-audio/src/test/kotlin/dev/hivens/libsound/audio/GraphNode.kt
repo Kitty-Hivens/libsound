@@ -34,6 +34,10 @@ internal class GraphNode private constructor(private val key: String, private va
         shouldBeAt(*volumes)
     }
 
+    /** Everything the graph multiplies the samples by, and whether it lets them be heard. */
+    fun volumesAndMute(): List<String> =
+        Regex("\"(volume|mute|channelVolumes)\": (\\[[^\\]]*]|[^,\\n]+)").findAll(dumped()).map { it.value }.toList()
+
     /** Where somebody asked for this stream to be, as the session manager reads it, or null where nobody did. */
     fun target(): String? = Regex("\"subject\": ${id()}, \"key\": \"target.object\"[^}]*").find(run("pw-dump"))?.value
 

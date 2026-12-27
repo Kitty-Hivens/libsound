@@ -241,7 +241,7 @@ class PipeWireVolumeGroupTest {
     }
 
     @Test
-    fun `a stream in no group is muted behind the slider, and the mute beside it is a person's`() {
+    fun `a mute of a stream in no group shows nowhere, and the one beside its slider is a person's`() {
         val name = "Alone $application"
         val alone = backend().createSink(
             SinkConfig(APP_NAME, applicationId = "$application.alone", mediaName = name),
@@ -251,17 +251,18 @@ class PipeWireVolumeGroupTest {
         alone.setVolume(0.3f)
         alone.play()
         alone.setMuted(true)
-        Slider.shouldBe(name, 1f, 1f, beside = 0f)
-        Slider.shouldBeMuted(name, false)
-        alone.volume() shouldBe 0.3f
         alone.play()
-        withClue("a reopen") { Slider.shouldBe(name, 1f, 1f, beside = 0f) }
-        alone.setMuted(false)
-        Slider.shouldBe(name, 1f, 1f, beside = 0.3f)
+        withClue("muted here, and opened again") {
+            alone.isMuted() shouldBe true
+            alone.volume() shouldBe 0.3f
+            Slider.shouldBe(name, 1f, 1f, beside = 0.3f)
+            Slider.shouldBeMuted(name, false)
+        }
 
         Slider.press(name, true)
+        alone.setMuted(false)
         alone.play()
-        withClue("a reopen of a stream a person has muted") { Slider.shouldBeMuted(name, true) }
+        withClue("muted by a person, let be heard here, and opened again") { Slider.shouldBeMuted(name, true) }
         alone.isMuted() shouldBe false
         heard.shouldBeEmpty()
     }

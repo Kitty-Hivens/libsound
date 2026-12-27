@@ -11,6 +11,7 @@ import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.GroupVolume
 import dev.hivens.libsound.audio.GroupVolumes
+import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.identityOfVolume
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
@@ -66,11 +67,12 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * The callback is written to the tighter rule regardless, because the ring is
  * shared with a consumer's writer and the graph is waiting on it either way.
- * It takes the ring's lock and copies, and does nothing else: no allocation
- * beyond reinterpreting a mapped pointer, no logging, no native call back into
- * the library. A garbage collection can still land on it and be heard, which is
- * true of every JVM audio path, and the honest mitigation is the ring depth
- * rather than a claim that it cannot happen.
+ * It takes the ring's lock, copies, silences the copy where the sink is muted,
+ * and does nothing else: no allocation beyond reinterpreting a mapped pointer,
+ * no logging, no native call back into the library. A garbage collection can
+ * still land on it and be heard, which is true of every JVM audio path, and the
+ * honest mitigation is the ring depth rather than a claim that it cannot
+ * happen.
  */
 internal class PipeWireSink(
     private val loop: PipeWireLoop,
@@ -154,10 +156,14 @@ internal class PipeWireSink(
     @Volatile
     private var openFormat: AudioFormat? = null
 
-    /** The volume and the mute of a sink in no group. One in a group has the group's. */
+    /** The volume of a sink in no group. One in a group has the group's. */
     @Volatile
     private var volumeValue = 1f
 
+    /**
+     * The mute of a sink in no group, which [fill] carries out. False for good
+     * in a group, which has its own.
+     */
     @Volatile
     private var mutedValue = false
 
@@ -242,6 +248,10 @@ internal class PipeWireSink(
     @Volatile
     private var frameBytes = 0
 
+    /** What a muted period is filled with, by the encoding of this open. */
+    @Volatile
+    private var silence: Byte = 0
+
     /**
      * Why the callback last went quiet, reported from [close] rather than from
      * the callback.
@@ -321,6 +331,7 @@ internal class PipeWireSink(
         openFormat = null
 
         frameBytes = format.bytesPerFrame
+        silence = SampleVolume.silenceOf(format.encoding)
         val depthFrames = format.framesFor(config.targetNanos)
             .coerceAtLeast(MIN_RING_FRAMES.toLong())
         // The old ring goes with the old stream: nothing drains it any more, so
@@ -645,26 +656,24 @@ internal class PipeWireSink(
     override fun onVolumeChanged(handler: (Float) -> Unit): () -> Unit = volumeHandlers.addVolume(handler)
 
     /**
-     * The mute of the group's slider, or the single volume at nothing for a sink
-     * in no group: the node's own mute is the slider's, and the session manager
-     * would remember it for everything the application plays.
+     * The mute of the group's slider, or silence in the samples of a sink in no
+     * group, from the next period on.
+     *
+     * The graph hears nothing of the second. The session manager remembers the
+     * mute of a node and its single volume alike, and WirePlumber up to 0.5.14
+     * files both by the role before the application, so either would start the
+     * next player of the same kind of sound silent. The single volume would do
+     * it with the slider at full, and nobody could see why.
      */
     override fun setMuted(muted: Boolean) {
-        loop.locked {
-            if (group != null) {
-                group.setMuted(muted)
-            } else {
-                mutedValue = muted
-                sendOwnVolume()
-            }
-        }
+        if (group != null) loop.locked { group.setMuted(muted) } else mutedValue = muted
     }
 
     override fun isMuted(): Boolean = if (group != null) group.muted ?: false else mutedValue
 
     override fun onMutedChanged(handler: (Boolean) -> Unit): () -> Unit = volumeHandlers.addMute(handler)
 
-    private fun sendOwnVolume() = sendControl(SpaAbi.PROP_VOLUME, if (mutedValue) 0f else volumeValue)
+    private fun sendOwnVolume() = sendControl(SpaAbi.PROP_VOLUME, volumeValue)
 
     /** Under the loop lock. A stream that is not running yet is brought there when it is. */
     override fun play(volume: Float) {
@@ -909,6 +918,7 @@ internal class PipeWireSink(
         if (wanted <= 0) return
 
         val real = source.read(scratch, 0, wanted)
+        if (mutedValue) scratch.fill(silence, 0, wanted)
         MemorySegment.copy(scratch, 0, target.reinterpret(wanted.toLong()), ValueLayout.JAVA_BYTE, 0L, wanted)
 
         val chunkHead = chunk.reinterpret(SpaAbi.SPA_CHUNK_SIZE)
