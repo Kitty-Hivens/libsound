@@ -91,7 +91,8 @@ internal class PipeWireSink(
      * just been connected does not have one yet.
      */
     @Volatile
-    private var nodeId = SpaAbi.ID_ANY
+    internal var nodeId = SpaAbi.ID_ANY
+        private set
 
     /** The largest count reported so far in this open, which is what makes it monotonic. */
     private val highWater = AtomicLong(0)
@@ -205,6 +206,23 @@ internal class PipeWireSink(
     private var renderFailure: String? = null
 
     /**
+     * Why the server ended this stream, or null while it has not.
+     *
+     * Set before the ring is closed, so a writer the close wakes finds it.
+     */
+    @Volatile
+    private var endedBecause: String? = null
+
+    /**
+     * What the server last complained of, read and written under the loop lock.
+     *
+     * Not an end by itself: a stream with nowhere to play is told so, and plays
+     * once there is somewhere. Kept because an end that follows a complaint
+     * arrives without a reason of its own.
+     */
+    private var complaint: String? = null
+
+    /**
      * Holds the events struct and its upcall stubs, and outlives every callback
      * by construction: it is closed only after the stream has been destroyed
      * under the loop lock, which is the point past which none can be in flight.
@@ -270,9 +288,48 @@ internal class PipeWireSink(
         // gone and the next state change names the new one.
         nodeId = SpaAbi.ID_ANY
         fed = false
+        endedBecause = null
 
+        // Everything past here can fail, and a sink that failed to open is a
+        // sink that is not open: the stream goes and the format stays null, so
+        // isOpen answers false and write refuses rather than parking on a ring
+        // nothing will ever drain.
+        runCatching {
+            connect(format)
+            awaitReady()
+            loop.locked {
+                requireStillOpening()
+                openFormat = format
+            }
+            // The contract's first rule: open starts the device. A consumer
+            // that wants silence stops immediately after.
+            start()
+        }.onFailure { failure ->
+            openFormat = null
+            disconnectStream()
+            ring?.close()
+            throw failure as? AudioException ?: AudioException("open failed: ${failure.message}", failure)
+        }
+        // No "by count" case to report: refuseUnacceptable above has already
+        // thrown for every layout this would not honour.
+        log.info("stream open: {} ring={} frames, layout {}", format, depthFrames, format.layout)
+    }
+
+    /**
+     * Ends an open that has nothing left to wait for.
+     *
+     * Under the loop lock, which a close destroys the stream under and which
+     * the server's end of it is announced under, so the answer holds until the
+     * lock is given up.
+     */
+    private fun requireStillOpening() {
+        if (closed.get()) throw AudioException("sink is closed")
+        endedBecause?.let { throw AudioException("the server ended the stream: $it") }
+    }
+
+    /** Makes the stream, hands it to the graph and publishes it. */
+    private fun connect(format: AudioFormat) {
         Arena.ofConfined().use { setup ->
-            val props = properties(setup, format)
             val params = setup.allocate(ValueLayout.ADDRESS, 1)
             val pod = SpaPod.audioFormat(format, SpaAbi.PARAM_ENUM_FORMAT)
             val podSegment = setup.allocate(pod.size.toLong(), SpaAbi.POD_ALIGN.toLong())
@@ -280,12 +337,18 @@ internal class PipeWireSink(
             params.setAtIndex(ValueLayout.ADDRESS, 0, podSegment)
 
             loop.locked {
-                val created = lib.handle("pw_stream_new_simple").invokeExact(
-                    loop.loop, setup.allocateFrom(config.applicationName), props,
-                    events, MemorySegment.NULL,
-                ) as MemorySegment
+                // A close that ran since the first line of the open found no
+                // stream to end and has freed the callbacks this one would be
+                // given.
+                requireStillOpening()
+                val name = setup.allocateFrom(config.applicationName)
+                val callbacks = events
+                // Made last, because nothing here frees them:
                 // pw_stream_new_simple takes the properties whether or not it
-                // succeeds, so nothing frees them here.
+                // succeeds, and anything that threw in between would leave them.
+                val props = properties(setup, format)
+                val created = lib.handle("pw_stream_new_simple")
+                    .invokeExact(loop.loop, name, props, callbacks, MemorySegment.NULL) as MemorySegment
                 if (created.address() == 0L) throw AudioException("pw_stream_new_simple failed")
 
                 val flags = SpaAbi.STREAM_FLAG_AUTOCONNECT or
@@ -310,28 +373,9 @@ internal class PipeWireSink(
                 // upcall stubs, and left a live stream calling into it.
                 stream = created
                 volumeOwed = true
+                complaint = null
             }
         }
-
-        // Everything past here can fail, and a sink that failed to open is a
-        // sink that is not open: the stream goes and the format stays null, so
-        // isOpen answers false and write refuses rather than parking on a ring
-        // nothing will ever drain.
-        runCatching {
-            awaitReady()
-            openFormat = format
-            // The contract's first rule: open starts the device. A consumer
-            // that wants silence stops immediately after.
-            start()
-        }.onFailure { failure ->
-            openFormat = null
-            disconnectStream()
-            ring?.close()
-            throw failure as? AudioException ?: AudioException("open failed: ${failure.message}", failure)
-        }
-        // No "by count" case to report: refuseUnacceptable above has already
-        // thrown for every layout this would not honour.
-        log.info("stream open: {} ring={} frames, layout {}", format, depthFrames, format.layout)
     }
 
     override fun write(data: ByteArray, offset: Int, length: Int) {
@@ -351,7 +395,9 @@ internal class PipeWireSink(
         // own condition, so reading the playhead while this is parked costs
         // nothing, which is what the contract asks for.
         if (!current.writeFully(data, offset, length)) {
-            throw AudioException("sink closed while writing")
+            throw AudioException(
+                endedBecause?.let { "the server ended the stream: $it" } ?: "sink closed while writing",
+            )
         }
     }
 
@@ -405,6 +451,13 @@ internal class PipeWireSink(
     /**
      * What the ring has room for, which is exactly where a write parks when it
      * has none.
+     *
+     * The whole of the ring once the server has ended the stream. The question
+     * is whether a write would wait, and one on an ended stream throws at once,
+     * however long it is. A consumer that writes only what it is told there is
+     * room for learns of the end by that write and by nothing else, so a zero
+     * here would send it away for good. The whole ring rather than one frame,
+     * for a consumer that holds out for room for a block of its own.
      */
     override fun writableFrames(): Long {
         // The flag and the format as well as the ring: close() closes the ring
@@ -413,7 +466,12 @@ internal class PipeWireSink(
         if (closed.get() || openFormat == null) return 0L
         val current = ring ?: return 0L
         val bytes = frameBytes
-        return if (bytes <= 0 || current.isClosed()) 0L else (current.free() / bytes).toLong()
+        return when {
+            bytes <= 0 -> 0L
+            endedBecause != null -> (current.capacityBytes / bytes).toLong()
+            current.isClosed() -> 0L
+            else -> (current.free() / bytes).toLong()
+        }
     }
 
     /**
@@ -654,12 +712,15 @@ internal class PipeWireSink(
         if (real < wanted && fed) underruns.incrementAndGet()
     }
 
-    /** Wakes whoever is waiting for the stream to reach a state. */
+    /**
+     * Wakes whoever is waiting for the stream to reach a state, and a writer
+     * whose stream the server has ended.
+     */
     fun onStateChanged(
         unusedData: MemorySegment,
         unusedOld: Int,
         state: Int,
-        unusedError: MemorySegment,
+        error: MemorySegment,
     ) {
         ignoringFailure {
             // On the loop's own thread with its lock held, which is the only
@@ -674,6 +735,19 @@ internal class PipeWireSink(
             if (state == SpaAbi.STREAM_STATE_STREAMING && volumeOwed) {
                 volumeOwed = false
                 sendVolume()
+            }
+            when (state) {
+                SpaAbi.STREAM_STATE_ERROR -> complaint = error.readCString()
+                SpaAbi.STREAM_STATE_STREAMING -> complaint = null
+                // The server's doing and never ours: a disconnect here takes
+                // the pointer away before the library announces this state.
+                SpaAbi.STREAM_STATE_UNCONNECTED -> if (stream.address() != 0L) {
+                    endedBecause = error.readCString() ?: complaint ?: "it gave no reason"
+                    // The node is off the graph, and the graph gives its id to
+                    // the next one.
+                    nodeId = SpaAbi.ID_ANY
+                    ring?.close()
+                }
             }
             loop.signal()
         }
@@ -802,6 +876,9 @@ internal class PipeWireSink(
         val deadline = System.nanoTime() + READY_TIMEOUT_NANOS
         val timedOut = loop.locked {
             while (System.nanoTime() < deadline) {
+                // Before the state, which reads the same for a stream the
+                // server has ended as for one it has yet to take.
+                requireStillOpening()
                 // Re-read under the lock every time round. The wait below
                 // releases it, and a close in that window destroys the stream:
                 // a pointer taken before the loop would be read again after it

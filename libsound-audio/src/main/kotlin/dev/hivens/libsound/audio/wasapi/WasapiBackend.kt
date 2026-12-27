@@ -63,6 +63,8 @@ internal class WasapiBackend private constructor(
         private set
 
     private val channels = OpenChannels()
+
+    private val rows = WasapiRows()
     private val deviceListeners = CopyOnWriteArrayList<() -> Unit>()
 
     /**
@@ -82,7 +84,7 @@ internal class WasapiBackend private constructor(
 
     override fun createSink(config: SinkConfig): AudioSink {
         BufferRequests.note(config)
-        return channels.register(WasapiSink(com, enumerator, config, SINK_CAPABILITIES))
+        return channels.register(WasapiSink(com, enumerator, config, SINK_CAPABILITIES, rows))
     }
 
     override fun devices(): List<AudioDevice> {
@@ -107,7 +109,8 @@ internal class WasapiBackend private constructor(
                     } finally {
                         com.release(device)
                     }
-                }
+                    // A stable sort, so the rest stay as the system lists them.
+                }.sortedByDescending { it.isDefault }
             } finally {
                 com.release(collection)
             }

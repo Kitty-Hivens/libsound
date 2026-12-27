@@ -337,6 +337,8 @@ int main(void) {
     HEX(PA_SUBSCRIPTION_EVENT_CARD);
 
     SECTION("error codes and sentinels");
+    P(PA_ERR_INVALID);
+    P(PA_ERR_NOENTITY);
     P(PA_ERR_NODATA);
 
     SECTION("misc");

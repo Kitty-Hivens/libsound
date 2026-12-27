@@ -129,6 +129,19 @@ internal class PipeWireSource(
     @Volatile
     private var captureFailure: String? = null
 
+    /**
+     * Why the server ended this stream, or null while it has not. Set before
+     * the ring is closed, so a reader the close wakes finds it.
+     */
+    @Volatile
+    private var endedBecause: String? = null
+
+    /**
+     * What the server last complained of, read and written under the loop lock
+     * and kept for the reason [PipeWireSink] gives.
+     */
+    private var complaint: String? = null
+
     /** Holds the events struct and its stubs, closed only after the stream is destroyed. */
     private val stubArena: Arena = Arena.ofShared()
 
@@ -162,9 +175,36 @@ internal class PipeWireSource(
         scratch = ByteArray(MAX_FRAMES_PER_PERIOD * frameBytes)
         framesCaptured.set(0)
         overruns.set(0)
+        endedBecause = null
 
+        runCatching {
+            connect(format)
+            awaitReady()
+            loop.locked {
+                requireStillOpening()
+                openFormat = format
+            }
+            // The contract's first rule: open starts the device. A consumer
+            // that wants the microphone open and idle stops immediately after.
+            start()
+        }.onFailure { failure ->
+            openFormat = null
+            disconnectStream()
+            ring?.close()
+            throw failure as? AudioException ?: AudioException("open failed: ${failure.message}", failure)
+        }
+        log.info("capture open: {} ring={} frames", format, depthFrames)
+    }
+
+    /** Ends an open that has nothing left to wait for. Under the loop lock, for the reason [PipeWireSink] gives. */
+    private fun requireStillOpening() {
+        if (closed.get()) throw AudioException("source is closed")
+        endedBecause?.let { throw AudioException("the server ended the stream: $it") }
+    }
+
+    /** Makes the stream, hands it to the graph and publishes it. */
+    private fun connect(format: AudioFormat) {
         Arena.ofConfined().use { setup ->
-            val props = properties(setup, format)
             val params = setup.allocate(ValueLayout.ADDRESS, 1)
             val pod = SpaPod.audioFormat(format, SpaAbi.PARAM_ENUM_FORMAT)
             val podSegment = setup.allocate(pod.size.toLong(), SpaAbi.POD_ALIGN.toLong())
@@ -172,10 +212,16 @@ internal class PipeWireSource(
             params.setAtIndex(ValueLayout.ADDRESS, 0, podSegment)
 
             loop.locked {
-                val created = lib.handle("pw_stream_new_simple").invokeExact(
-                    loop.loop, setup.allocateFrom(config.applicationName), props,
-                    events, MemorySegment.NULL,
-                ) as MemorySegment
+                // A close that ran since the first line of the open found no
+                // stream to end. This one would record with nobody to end it.
+                requireStillOpening()
+                val name = setup.allocateFrom(config.applicationName)
+                val callbacks = events
+                // Made last, because only pw_stream_new_simple takes them off
+                // our hands.
+                val props = properties(setup, format)
+                val created = lib.handle("pw_stream_new_simple")
+                    .invokeExact(loop.loop, name, props, callbacks, MemorySegment.NULL) as MemorySegment
                 if (created.address() == 0L) throw AudioException("pw_stream_new_simple failed")
 
                 val flags = SpaAbi.STREAM_FLAG_AUTOCONNECT or
@@ -201,22 +247,9 @@ internal class PipeWireSource(
                 // stream is still calling into them.
                 stream = created
                 volumeOwed = true
+                complaint = null
             }
         }
-
-        runCatching {
-            awaitReady()
-            openFormat = format
-            // The contract's first rule: open starts the device. A consumer
-            // that wants the microphone open and idle stops immediately after.
-            start()
-        }.onFailure { failure ->
-            openFormat = null
-            disconnectStream()
-            ring?.close()
-            throw failure as? AudioException ?: AudioException("open failed: ${failure.message}", failure)
-        }
-        log.info("capture open: {} ring={} frames", format, depthFrames)
     }
 
     override fun read(dst: ByteArray, offset: Int, length: Int) {
@@ -232,7 +265,9 @@ internal class PipeWireSource(
         // The pacing point, holding no lock of ours: the ring parks on its own
         // condition, so the position stays answerable while this is parked.
         if (!current.readFully(dst, offset, length)) {
-            throw AudioException("source closed while reading")
+            throw AudioException(
+                endedBecause?.let { "the server ended the stream: $it" } ?: "source closed while reading",
+            )
         }
     }
 
@@ -437,12 +472,21 @@ internal class PipeWireSource(
         unusedData: MemorySegment,
         unusedOld: Int,
         state: Int,
-        unusedError: MemorySegment,
+        error: MemorySegment,
     ) {
         ignoringFailure {
             if (state == SpaAbi.STREAM_STATE_STREAMING && volumeOwed) {
                 volumeOwed = false
                 sendVolume()
+            }
+            when (state) {
+                SpaAbi.STREAM_STATE_ERROR -> complaint = error.readCString()
+                SpaAbi.STREAM_STATE_STREAMING -> complaint = null
+                // Never our own disconnect, for the reason the sink gives.
+                SpaAbi.STREAM_STATE_UNCONNECTED -> if (stream.address() != 0L) {
+                    endedBecause = error.readCString() ?: complaint ?: "it gave no reason"
+                    ring?.close()
+                }
             }
             loop.signal()
         }
@@ -517,9 +561,12 @@ internal class PipeWireSource(
                 // to, so naming another would be a contradiction rather than a
                 // preference.
                 // pw_stream_connect turns STREAM_FLAG_DONT_RECONNECT into the
-                // matching property itself, so this names the target and
-                // nothing else.
+                // matching property itself, so this names the target and what
+                // to do where the session manager cannot reach it. The check in
+                // serialOf is made before the link is, and a stream can be on
+                // the graph and still be one nothing links to.
                 add(SpaAbi.KEY_TARGET_OBJECT to serialOf(stream).toString())
+                add(SpaAbi.KEY_NODE_DONT_FALLBACK to "true")
             } else {
                 config.device?.let { add(SpaAbi.KEY_TARGET_OBJECT to it.value) }
             }
@@ -583,6 +630,8 @@ internal class PipeWireSource(
         val deadline = System.nanoTime() + READY_TIMEOUT_NANOS
         val timedOut = loop.locked {
             while (System.nanoTime() < deadline) {
+                // Before the state, for the reason the sink gives.
+                requireStillOpening()
                 // Re-read under the lock each time round: the wait below
                 // releases it, and a close in that window destroys the stream.
                 val current = stream

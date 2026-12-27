@@ -84,6 +84,17 @@ internal class WasapiMixer private constructor(
      */
     private val watched = ConcurrentHashMap<String, Watch>()
 
+    /**
+     * The sessions a listener has been told are there.
+     *
+     * Every event is worked out by laying a walk beside this, on [dispatch] and
+     * nowhere else, so that they come in an order that makes sense whoever else
+     * walks in the meantime. What the service reports is only the reason to
+     * look: it names one session where several have come, and one that expired
+     * may have a stream again by the time its turn comes.
+     */
+    private val told = HashSet<String>()
+
     private val nextToken = AtomicLong(1)
 
     private val dispatch = Executors.newSingleThreadExecutor { runnable ->
@@ -106,7 +117,13 @@ internal class WasapiMixer private constructor(
     override fun streams(): List<AudioStream> {
         if (closed.get()) return emptyList()
         com.ensureComOnThisThread()
-        return roundTrip.withLock { runCatching { walkSessions() }.getOrElse { emptyList() } }
+        return walk()
+    }
+
+    /** Every session with a stream in it. Asked again whether the mixer is open, under the lock a close takes. */
+    private fun walk(): List<AudioStream> = roundTrip.withLock {
+        if (closed.get()) return@withLock emptyList()
+        runCatching { walkSessions() }.getOrElse { emptyList() }.also { letGoOfExpired(it) }
     }
 
     override fun setVolume(id: StreamId, volume: Float): Boolean {
@@ -186,23 +203,24 @@ internal class WasapiMixer private constructor(
     override fun restoreAll() {
         com.ensureComOnThisThread()
         roundTrip.withLock {
-            // Taken under the lock a setter holds. Taken outside it, a setter
-            // in the middle of a write could find its entry already gone,
-            // record the value it was replacing as the original, and leave
-            // that behind for good once the real original was put back.
-            val volumes = originalVolumes.entries.map { it.key to it.value }
-            volumes.forEach { originalVolumes.remove(it.first) }
-            val mutes = originalMutes.entries.map { it.key to it.value }
-            mutes.forEach { originalMutes.remove(it.first) }
-            volumes.forEach { (id, volume) ->
-                runCatching { withVolumeOf(id) { writeVolume(it, volume) } }
-                    .onFailure { log.debug("could not restore volume of {}: {}", id, it.message) }
+            // Each record goes with its own write and not before. A walk in the
+            // middle lets go of sessions that owe nothing, and one whose record
+            // was taken early would be among them. No setter can get between,
+            // since it holds the same lock.
+            originalVolumes.forEach { (id, volume) ->
+                if (putBack(id, "volume") { writeVolume(it, volume) }) originalVolumes.remove(id)
             }
-            mutes.forEach { (id, muted) ->
-                runCatching { withVolumeOf(id) { writeMute(it, muted) } }
-                    .onFailure { log.debug("could not restore mute of {}: {}", id, it.message) }
+            originalMutes.forEach { (id, muted) ->
+                if (putBack(id, "mute") { writeMute(it, muted) }) originalMutes.remove(id)
             }
         }
+    }
+
+    /** False where the session is not to be reached, which the next restore tries again. */
+    private fun putBack(id: String, what: String, write: (MemorySegment) -> Boolean): Boolean {
+        val done = runCatching { withVolumeOf(id, write) }.getOrDefault(false)
+        if (!done) log.warn("could not restore the {} of {}, it is asked for again by the next restore", what, id)
+        return done
     }
 
     /**
@@ -236,6 +254,16 @@ internal class WasapiMixer private constructor(
     }
 
     override fun onStreamsChanged(handler: (StreamEvent) -> Unit): () -> Unit {
+        // What is there already is not news to the first who asks.
+        if (listeners.isEmpty()) {
+            runCatching {
+                dispatch.execute {
+                    com.ensureComOnThisThread()
+                    told.clear()
+                    walk().mapTo(told) { it.id.value }
+                }
+            }.onFailure { log.debug("a listener after the mixer closed hears nothing") }
+        }
         listeners.add(handler)
         return { listeners.remove(handler) }
     }
@@ -299,15 +327,16 @@ internal class WasapiMixer private constructor(
         }
     }
 
-    private fun readSessions(sessions: MemorySegment): List<AudioStream> = Arena.ofConfined().use { call ->
-        val countOut = call.allocate(I32)
-        val counted = com.method(
-            sessions, WasapiAbi.SESSION_ENUM_GET_COUNT, SHAPE_OUT,
-        ).invokeExact(sessions, countOut) as Int
-        if (counted != WasapiAbi.S_OK) return emptyList()
+    private fun countOf(sessions: MemorySegment): Int = Arena.ofConfined().use { call ->
+        val out = call.allocate(I32)
+        val hr = com.method(sessions, WasapiAbi.SESSION_ENUM_GET_COUNT, SHAPE_OUT).invokeExact(sessions, out) as Int
+        if (hr == WasapiAbi.S_OK) out.get(I32, 0).coerceAtLeast(0) else 0
+    }
 
-        val out = ArrayList<AudioStream>(countOut.get(I32, 0).coerceAtLeast(0))
-        for (index in 0 until countOut.get(I32, 0)) {
+    private fun readSessions(sessions: MemorySegment): List<AudioStream> = Arena.ofConfined().use { call ->
+        val count = countOf(sessions)
+        val out = ArrayList<AudioStream>(count)
+        for (index in 0 until count) {
             val controlOut = call.allocate(ADDR)
             val got = com.method(
                 sessions, WasapiAbi.SESSION_ENUM_GET_SESSION,
@@ -335,6 +364,9 @@ internal class WasapiMixer private constructor(
                 ).invokeExact(control2, out) as Int
             }?.ifBlank { null } ?: return null
 
+            val state = stateOf(control)
+            if (state == WasapiAbi.SESSION_STATE_EXPIRED) return null
+
             val processId = call.allocate(I32).let { out ->
                 val hr = com.method(
                     control2, WasapiAbi.SESSION_CONTROL2_GET_PROCESS_ID,
@@ -358,12 +390,6 @@ internal class WasapiMixer private constructor(
                     control, WasapiAbi.SESSION_CONTROL_GET_ICON_PATH,
                     SHAPE_OUT,
                 ).invokeExact(control, out) as Int
-            }
-            val state = call.allocate(I32).let { out ->
-                val hr = com.method(
-                    control, WasapiAbi.SESSION_CONTROL_GET_STATE, SHAPE_OUT,
-                ).invokeExact(control, out) as Int
-                if (hr == WasapiAbi.S_OK) out.get(I32, 0) else WasapiAbi.SESSION_STATE_ACTIVE
             }
 
             var volume = 1f
@@ -543,6 +569,27 @@ internal class WasapiMixer private constructor(
         com.release(watch.control)
     }
 
+    /**
+     * Let go of the sessions a walk did not list because their last stream has
+     * closed. Caller holds [roundTrip].
+     *
+     * The service goes on listing an expired session for as long as anybody
+     * holds a reference to it, and a watch is one. It stays while a value of the
+     * session's own is still to be put back.
+     */
+    private fun letGoOfExpired(listed: List<AudioStream>) {
+        val live = listed.mapTo(HashSet()) { it.id.value }
+        watched.filterKeys { it !in live && !originalVolumes.containsKey(it) && !originalMutes.containsKey(it) }
+            .filterValues { stateOf(it.control) == WasapiAbi.SESSION_STATE_EXPIRED }
+            .keys.forEach(::unwatch)
+    }
+
+    private fun stateOf(control: MemorySegment): Int = Arena.ofConfined().use { call ->
+        val out = call.allocate(I32)
+        val hr = com.method(control, WasapiAbi.SESSION_CONTROL_GET_STATE, SHAPE_OUT).invokeExact(control, out) as Int
+        if (hr == WasapiAbi.S_OK) out.get(I32, 0) else WasapiAbi.SESSION_STATE_ACTIVE
+    }
+
     private fun unregisterAll() {
         watched.keys.toList().forEach { unwatch(it) }
         tokens.clear()
@@ -603,14 +650,8 @@ internal class WasapiMixer private constructor(
     fun onSessionCreated(unusedSelf: MemorySegment, unusedControl: MemorySegment): Int {
         // The control handed over here belongs to the caller, and taking a reference
         // to it would need an AddRef this object cannot honour on teardown. The
-        // next walk picks the session up and watches it properly.
-        fire {
-            // Sampled before the walk: streams() watches everything it sees, so
-            // a filter applied afterwards would match nothing and this event
-            // would never fire.
-            val before = watched.keys.toSet()
-            streams().firstOrNull { it.id.value !in before }?.let(StreamEvent::Appeared)
-        }
+        // walk picks the session up and watches it properly.
+        look()
         return WasapiAbi.S_OK
     }
 
@@ -621,22 +662,17 @@ internal class WasapiMixer private constructor(
         unusedContext: MemorySegment,
     ): Int = changed(self)
 
+    /**
+     * A pause, a resume, or the last stream of the session closing, which is how
+     * the service says that an application closed its channel or quit.
+     */
     fun onStateChanged(self: MemorySegment, unusedState: Int): Int = changed(self)
 
     fun onSessionDisconnected(self: MemorySegment, unusedReason: Int): Int {
-        val id = idOf(self) ?: return WasapiAbi.S_OK
         // On our own thread, never here. This is the audio service's callback,
         // and its documentation says a client must not unregister or release
-        // the final reference to a WASAPI object from inside one. Queued ahead
-        // of the event below on the same single thread, so a listener told the
-        // session is gone finds it already let go.
-        runCatching {
-            dispatch.execute {
-                com.ensureComOnThisThread()
-                unwatch(id)
-            }
-        }.onFailure { log.debug("session {} is left for close to let go, the dispatcher is shut down", id) }
-        fire { StreamEvent.Gone(StreamId(id)) }
+        // the final reference to a WASAPI object from inside one.
+        idOf(self)?.let { id -> look { unwatch(id) } }
         return WasapiAbi.S_OK
     }
 
@@ -661,8 +697,7 @@ internal class WasapiMixer private constructor(
     ): Int = WasapiAbi.S_OK
 
     private fun changed(self: MemorySegment): Int {
-        val id = idOf(self) ?: return WasapiAbi.S_OK
-        fire { streams().firstOrNull { it.id.value == id }?.let(StreamEvent::Changed) }
+        idOf(self)?.let { look(changed = it) }
         return WasapiAbi.S_OK
     }
 
@@ -670,25 +705,33 @@ internal class WasapiMixer private constructor(
         runCatching { tokens[self.reinterpret(INSTANCE_SIZE).get(ValueLayout.JAVA_LONG, ADDR.byteSize())] }.getOrNull()
 
     /**
-     * Hand the work to our own thread.
+     * Walk the sessions on our own thread and tell the listeners what is new.
      *
-     * These arrive on a thread the audio service owns, and the natural response
-     * -- re-walking the session list -- is a chain of COM calls back into the
-     * service. Doing that from inside its own callback is how a mixer deadlocks
-     * a system service rather than merely itself.
+     * These arrive on a thread the audio service owns, and re-walking the list is
+     * a chain of COM calls back into the service. Doing that from inside its own
+     * callback is how a mixer deadlocks a system service rather than merely
+     * itself.
      */
-    private fun fire(build: () -> StreamEvent?) {
-        val snapshot = listeners.toList()
-        if (snapshot.isEmpty()) return
+    private fun look(changed: String? = null, before: () -> Unit = {}) {
         runCatching {
             dispatch.execute {
                 com.ensureComOnThisThread()
-                val event = runCatching { build() }.getOrNull() ?: return@execute
-                snapshot.forEach { listener ->
-                    runCatching { listener(event) }.onFailure { log.warn("stream listener threw: {}", it.message) }
-                }
+                before()
+                if (listeners.isEmpty()) return@execute
+                val rows = walk().associateBy { it.id.value }
+                val gone = told - rows.keys
+                val new = rows.keys - told
+                told -= gone
+                told += new
+                gone.forEach { tell(StreamEvent.Gone(StreamId(it))) }
+                new.forEach { tell(StreamEvent.Appeared(rows.getValue(it))) }
+                if (changed != null && changed !in new) rows[changed]?.let { tell(StreamEvent.Changed(it)) }
             }
         }.onFailure { log.debug("stream event dropped, dispatcher is shut down") }
+    }
+
+    private fun tell(event: StreamEvent) = listeners.forEach { listener ->
+        runCatching { listener(event) }.onFailure { log.warn("stream listener threw: {}", it.message) }
     }
 
     // -- building the synthesised objects --------------------------------------
@@ -744,6 +787,12 @@ internal class WasapiMixer private constructor(
             ).invokeExact(manager, sessionNotification) as Int
             if (hr == WasapiAbi.S_OK) {
                 registeredManager = manager
+                // The service discards what it would report until the list has
+                // been counted once, on the manager that is listening.
+                sessionEnumerator(manager)?.let { sessions ->
+                    ignoringFailure { countOf(sessions) }
+                    com.release(sessions)
+                }
             } else {
                 log.info("session notifications unavailable: 0x{}", Integer.toHexString(hr))
                 com.release(manager)

@@ -67,13 +67,15 @@ internal object SessionSamples {
         session.seeked(positionMicros)
     }
 
-    fun obeyTheDesktop(session: MediaSession, pause: () -> Unit, resume: () -> Unit) {
+    fun obeyTheDesktop(session: MediaSession, pause: () -> Unit, resume: () -> Unit, toggle: () -> Unit) {
         // The desktop's media keys and panel widgets arrive here. The handler
         // runs on a thread the library owns, so hop before touching UI state.
         session.onCommand { command ->
             when (command) {
                 SessionCommand.Pause -> pause()
                 SessionCommand.Play -> resume()
+                // What a keyboard has, one key for both.
+                SessionCommand.PlayPause -> toggle()
                 else -> Unit
             }
         }
@@ -85,14 +87,6 @@ internal object SessionSamples {
         setLoop: (LoopMode) -> Unit,
         setShuffle: (Boolean) -> Unit,
     ) {
-        // Copied from the state that came before rather than built fresh: a
-        // field left out is not "unchanged", it is that field's default, and a
-        // state assembled from scratch here would blank the title and every
-        // can-flag along with it.
-        session.publish(nowPlaying.copy(loop = LoopMode.PLAYLIST, shuffle = false))
-        // A widget draws a repeat button for a player that publishes
-        // LoopStatus and draws none for one that leaves it null, so a radio
-        // stream publishes null rather than NONE.
         session.onCommand { command ->
             when (command) {
                 is SessionCommand.SetLoop -> setLoop(command.loop)
@@ -100,6 +94,15 @@ internal object SessionSamples {
                 else -> Unit
             }
         }
+        // A widget draws a repeat button for a player that publishes
+        // LoopStatus and draws none for one that leaves it null, so a radio
+        // stream publishes null rather than NONE.
+        //
+        // Copied from the state that came before rather than built fresh: a
+        // field left out is not "unchanged", it is that field's default, and a
+        // state assembled from scratch here would blank the title and every
+        // can-flag along with it.
+        session.publish(nowPlaying.copy(loop = LoopMode.PLAYLIST, shuffle = false))
     }
 
     // -- driving everybody else ----------------------------------------------

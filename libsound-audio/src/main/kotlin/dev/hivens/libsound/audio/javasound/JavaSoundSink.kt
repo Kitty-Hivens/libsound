@@ -9,10 +9,8 @@ import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.audio.ignoringFailure
 import org.slf4j.LoggerFactory
 import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.FloatControl
 import javax.sound.sampled.LineUnavailableException
 import javax.sound.sampled.SourceDataLine
-import kotlin.math.log10
 import kotlin.math.max
 
 /**
@@ -55,8 +53,7 @@ internal class JavaSoundSink(
     @Volatile
     private var closed = false
 
-    // Written by whoever calls setVolume and read by volume() and
-    // applyVolume, which need not be the same thread.
+    // Written by whoever calls setVolume and read by the thread that writes.
     @Volatile
     private var volumeValue = 1f
 
@@ -136,7 +133,12 @@ internal class JavaSoundSink(
         }
         line = fresh
         openFormat = format
-        applyVolume()
+        // Asked again once there is a line to find. A close that ran since the
+        // first line of this found none, and would leave this one open.
+        if (closed) {
+            close()
+            throw AudioException("sink is closed")
+        }
         log.debug("opened {} with a {} ms buffer", format, bufferNanos / 1_000_000)
     }
 
@@ -161,7 +163,12 @@ internal class JavaSoundSink(
         // back at all.
         var written = 0
         while (written < length) {
-            val accepted = current.write(data, offset + written, length - written)
+            // A copy even at full volume. The buffer is the caller's, and the JDK
+            // copies the whole of whatever array it is given at every call.
+            val from = offset + written
+            val slice = data.copyOfRange(from, from + minOf(length - written, SampleVolume.SLICE_FRAMES * format.bytesPerFrame))
+            SampleVolume.scale(slice, 0, slice.size, format.encoding, volumeValue)
+            val accepted = current.write(slice, 0, slice.size)
             if (accepted <= 0) {
                 if (closed || line == null) throw AudioException("sink closed while writing")
                 // A stopped or flushed line accepts nothing until it runs
@@ -237,9 +244,10 @@ internal class JavaSoundSink(
      */
     override fun underrunCount(): Long = 0L
 
+    /** Applied to the samples as they are written, see [SampleVolume]. */
     override fun setVolume(volume: Float) {
-        volumeValue = volume.coerceIn(0f, 1f)
-        applyVolume()
+        // Not a number is no volume, and no sample can be scaled by it.
+        if (!volume.isNaN()) volumeValue = volume.coerceIn(0f, 1f)
     }
 
     override fun volume(): Float = volumeValue
@@ -259,16 +267,6 @@ internal class JavaSoundSink(
         }
     }
 
-    private fun applyVolume() {
-        val current = line ?: return
-        if (!current.isControlSupported(FloatControl.Type.MASTER_GAIN)) return
-        val gain = current.getControl(FloatControl.Type.MASTER_GAIN) as FloatControl
-        // Linear to decibels, floored so that zero is silence rather than
-        // negative infinity.
-        val db = (20f * log10(max(volumeValue, 1e-4f))).coerceIn(gain.minimum, gain.maximum)
-        gain.value = db
-    }
-
     internal companion object {
         /**
          * Deliberately not DEVICE_ENUMERATION or DEVICE_SELECTION: the mixers
@@ -276,8 +274,8 @@ internal class JavaSoundSink(
          * exclusively and fight the sound server for it, and a device list whose
          * entries break playback is worse than no list.
          *
-         * Not STREAM_VOLUME: MASTER_GAIN is applied to the samples by the JDK,
-         * so the desktop's mixer neither shows it nor follows it. Not
+         * Not STREAM_VOLUME: the volume is applied to the samples here, so the
+         * desktop's mixer neither shows it nor follows it. Not
          * STREAM_IDENTITY: the stream appears under whatever name the ALSA
          * client is given and nothing here can change it.
          *

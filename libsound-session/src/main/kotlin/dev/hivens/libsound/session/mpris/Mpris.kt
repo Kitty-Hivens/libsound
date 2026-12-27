@@ -86,6 +86,10 @@ internal object Mpris {
      * continuously, so emitting it as a property change floods the bus and makes
      * every widget on it redraw at the emission rate. The spec says readers poll
      * it or follow `Seeked`, which is what the signal exists for.
+     *
+     * [PROP_CAN_CONTROL] is here against the spec's annotation, which rests on
+     * the answer never changing. Ours follows whether a handler is registered,
+     * and a desktop has usually asked before the first one can be.
      */
     val PLAYER_CHANGING_PROPERTIES: List<String> = listOf(
         PROP_PLAYBACK_STATUS,
@@ -99,6 +103,7 @@ internal object Mpris {
         PROP_CAN_PLAY,
         PROP_CAN_PAUSE,
         PROP_CAN_SEEK,
+        PROP_CAN_CONTROL,
     )
 
     /**
@@ -106,9 +111,8 @@ internal object Mpris {
      *
      * A signal names the interface its properties belong to, so a fullscreen
      * that moved cannot ride along with the player's. [PROP_CAN_SET_FULLSCREEN]
-     * is here for its presence rather than its value: it is fixed by the
-     * session's configuration and it arrives and leaves with
-     * [PROP_FULLSCREEN], so a reader following signals alone has to be told.
+     * arrives and leaves with [PROP_FULLSCREEN] and is false while nothing is
+     * listening, so a reader following signals alone has to be told of both.
      */
     val ROOT_CHANGING_PROPERTIES: List<String> = listOf(PROP_FULLSCREEN, PROP_CAN_SET_FULLSCREEN)
 

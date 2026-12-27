@@ -616,6 +616,14 @@ internal object SpaAbi {
     const val KEY_AUDIO_POSITION = "audio.position"
 
     /**
+     * Whether a sink's own volume and mute reach its monitor.
+     *
+     * Off unless asked for, and the monitor is all there is to hear of a sink
+     * with no hardware behind it.
+     */
+    const val KEY_MONITOR_CHANNEL_VOLUMES = "monitor.channel-volumes"
+
+    /**
      * What a node asks its buffer to be, in frames over a rate.
      *
      * The lever measured against `pipewire-pulse`: a node sets it and keeps it,
@@ -625,6 +633,34 @@ internal object SpaAbi {
     const val KEY_NODE_LATENCY = "node.latency"
     const val KEY_NODE_RATE = "node.rate"
     const val KEY_TARGET_OBJECT = "target.object"
+
+    /**
+     * Keeps a stream off the default device where the target it names cannot be
+     * reached.
+     *
+     * [STREAM_FLAG_DONT_RECONNECT] covers a target that was reached and then
+     * left, and says nothing about the first link. Not from a header, which has
+     * no name for it: the session manager reads it and its documentation is
+     * where it is spelled.
+     */
+    const val KEY_NODE_DONT_FALLBACK = "node.dont-fallback"
+
+    /**
+     * What a stream says to stay where it was linked first. It is the property
+     * [STREAM_FLAG_DONT_RECONNECT] turns into, and what the pulse protocol's
+     * own flag against moving becomes on the graph.
+     */
+    const val KEY_NODE_DONT_RECONNECT = "node.dont-reconnect"
+
+    /**
+     * What a stream says to be left out of moves alone, and still be linked
+     * elsewhere when its device goes. Not from a header either: WirePlumber
+     * reads it from 0.5 on.
+     */
+    const val KEY_NODE_DONT_MOVE = "node.dont-move"
+
+    /** Set on a stream that records what a device plays, whose target is then the playback device. */
+    const val KEY_STREAM_CAPTURE_SINK = "stream.capture.sink"
 
     // -- POD types -----------------------------------------------------------
 

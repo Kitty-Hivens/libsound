@@ -17,9 +17,9 @@ package dev.hivens.libsound
  * had to change.
  *
  * What a backend builds around the corrected number is still its own. A ring
- * has to hold a whole device period, and a graph's quantum is a floor no client
- * gets under by asking, so the depth that comes back can be longer than the one
- * asked for. That is the granted number, and [AudioSink.latencyNanos] reports it.
+ * has to hold a whole device period, and a graph has a shortest quantum it will
+ * run at, so the depth that comes back can be longer than the one asked for.
+ * That is the granted number, and [AudioSink.latencyNanos] reports it.
  */
 public object BufferLimits {
 

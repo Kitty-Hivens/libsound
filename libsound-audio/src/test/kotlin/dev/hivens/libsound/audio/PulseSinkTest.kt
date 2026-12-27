@@ -11,6 +11,7 @@ import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.pulse.PulseBackend
+import dev.hivens.libsound.audio.pulse.PulseMixer
 import dev.hivens.libsound.testing.AudioSinkContract
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
@@ -28,6 +29,12 @@ import java.util.concurrent.TimeUnit
 private const val APP_NAME = "libsound contract suite"
 
 private const val CONCURRENT_READERS = 8
+
+/** Generous: a wait for the server to act on a new default, not a timeout. */
+private const val DEFAULT_TIMEOUT_NANOS = 5_000_000_000L
+
+/** What an open may take to return once it has looked for a close for the last time. */
+private const val RETURN_NANOS = 1_000_000L
 
 private object PulseFixture {
     var backend: AudioBackend? = null
@@ -225,6 +232,60 @@ class PulseBackendTest {
     }
 
     @Test
+    fun `the default device is listed first, and the rest keep the server's order`() {
+        // Made the default after the machine's own devices were there, so in the
+        // server's own order neither of the two comes first.
+        val backend = checkNotNull(PulseFixture.backend)
+        val name = "libsound_order_${ProcessHandle.current().pid()}_${System.nanoTime()}"
+        val sinkBefore = defaultOf("Sink")
+        val sourceBefore = defaultOf("Source")
+        val modules = mutableListOf<String>()
+        try {
+            modules += PulseRow.pactl("load-module", "module-null-sink", "sink_name=${name}_a").trim()
+            modules += PulseRow.pactl("load-module", "module-null-sink", "sink_name=${name}_b").trim()
+            // A source of its own and not a monitor, which pipewire-pulse does
+            // not report as the default input.
+            modules += PulseRow.pactl(
+                "load-module", "module-remap-source", "source_name=${name}_in", "master=${name}_a.monitor",
+            ).trim()
+            makeDefault("Sink", "${name}_b")
+            makeDefault("Source", "${name}_in")
+
+            shouldSettleAs({ defaultFirst("sinks", "${name}_b") }) { backend.devices().map { it.id.value } }
+            shouldSettleAs({ defaultFirst("sources", "${name}_in") }) { backend.captureDevices().map { it.id.value } }
+        } finally {
+            sinkBefore?.let { PulseRow.pactl("set-default-sink", it) }
+            sourceBefore?.let { PulseRow.pactl("set-default-source", it) }
+            modules.asReversed().forEach { PulseRow.pactl("unload-module", it) }
+        }
+    }
+
+    private fun defaultOf(kind: String): String? =
+        Regex("Default $kind: (\\S+)").find(PulseRow.pactl("info"))?.groupValues?.get(1)
+
+    /** Asked again until it holds, because a device can be loaded a moment before it can be chosen. */
+    private fun makeDefault(kind: String, name: String) {
+        val deadline = System.nanoTime() + DEFAULT_TIMEOUT_NANOS
+        while (defaultOf(kind) != name && System.nanoTime() < deadline) {
+            PulseRow.pactl("set-default-${kind.lowercase()}", name)
+            Thread.sleep(100)
+        }
+        defaultOf(kind) shouldBe name
+    }
+
+    /** What the server lists, in its order, with [default] taken to the front. */
+    private fun defaultFirst(list: String, default: String): List<String> {
+        val names = PulseRow.pactl("list", list, "short").lines().mapNotNull { it.split('\t').getOrNull(1) }
+        return listOf(default) + (names - default)
+    }
+
+    private fun shouldSettleAs(expected: () -> List<String>, seen: () -> List<String>) {
+        val deadline = System.nanoTime() + DEFAULT_TIMEOUT_NANOS
+        while (seen() != expected() && System.nanoTime() < deadline) Thread.sleep(50)
+        seen() shouldBe expected()
+    }
+
+    @Test
     fun `concurrent enumeration does not shred the answer`() {
         // Holding the mainloop lock is not enough on its own, because the wait
         // releases it: two threads asking at once each cleared the other's
@@ -323,6 +384,73 @@ class PulseBackendTest {
             val listing = pactlSinkInputs()
             listing.contains(APP_NAME) shouldBe true
             listing.contains("media.role = \"music\"") shouldBe true
+        }
+    }
+
+    @Test
+    fun `a volume nobody set leaves the slider in the mixer where it was`() {
+        PulseRow.assumeRemembered()
+        val name = "$APP_NAME untouched ${ProcessHandle.current().pid()}"
+        val row = PulseRow.playing(name)
+        checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+            sink.open(format)
+            sink.write(tenth, 0, tenth.size)
+            row.moveTo(0.3f)
+            sink.write(tenth, 0, tenth.size)
+
+            sink.open(format)
+            sink.write(tenth, 0, tenth.size)
+            row.shouldBeAt(0.3f)
+        }
+    }
+
+    @Test
+    fun `a volume set before the open is where the slider in the mixer is`() {
+        val name = "$APP_NAME volume ${ProcessHandle.current().pid()}"
+        checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+            sink.setVolume(0.2f)
+            sink.open(format)
+            sink.write(tenth, 0, tenth.size)
+            PulseRow.playing(name).shouldBeAt(0.2f)
+        }
+    }
+
+    @Test
+    fun `a sink closed while it opens leaves no stream behind`() {
+        val name = "$APP_NAME raced ${System.nanoTime()}"
+        val raced = mutableListOf<RacedSink>()
+        closeWhileOpening {
+            RacedSink(checkNotNull(PulseFixture.backend).createSink(SinkConfig(applicationName = name))).also { raced += it }
+        }
+        raced.count { it.isOpen || it.format != null } shouldBe 0
+        withClue("opens that returned on a sink that was closed") { raced.count { it.openedClosed } shouldBe 0 }
+        checkNotNull(PulseMixer.openOrNull(APP_NAME)).use { mixer ->
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (mixer.streams().any { it.applicationName == name }) {
+                check(System.nanoTime() < deadline) { "a stream nobody owns is still on the server" }
+                Thread.sleep(50)
+            }
+        }
+    }
+
+    /** Notes an open that returned although a close had been and gone. */
+    private class RacedSink(private val sink: AudioSink) : AudioSink by sink {
+        @Volatile
+        private var closedAt: Long? = null
+
+        var openedClosed = false
+            private set
+
+        override fun open(format: AudioFormat) {
+            sink.open(format)
+            openedClosed = closedAt?.let { System.nanoTime() - it > RETURN_NANOS } ?: false
+        }
+
+        override fun close() {
+            sink.close()
+            closedAt = System.nanoTime()
         }
     }
 

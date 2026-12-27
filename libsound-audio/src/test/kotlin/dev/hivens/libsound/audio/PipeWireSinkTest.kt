@@ -1,6 +1,7 @@
 package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.AudioBackend
+import dev.hivens.libsound.AudioException
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
 import dev.hivens.libsound.AudioSource
@@ -14,6 +15,7 @@ import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.audio.pipewire.PipeWireBackend
 import dev.hivens.libsound.audio.pipewire.PipeWireRegistry
+import dev.hivens.libsound.audio.pipewire.PipeWireSink
 import dev.hivens.libsound.audio.pipewire.SpaAbi
 import dev.hivens.libsound.audio.pulse.PulseAbi
 import dev.hivens.libsound.audio.pulse.PulseBackend
@@ -28,12 +30,31 @@ import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.ValueLayout
+import java.net.StandardProtocolFamily
+import java.net.UnixDomainSocketAddress
+import java.nio.ByteBuffer
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 import kotlin.math.abs
 
 private const val APP_NAME = "libsound pipewire suite"
 
 /** One step of the pulse protocol's own volume scale is far finer than this. */
 private const val VOLUME_TOLERANCE = 0.01f
+
+/** How long a parked write has to come back once something has ended it. */
+private const val PARKED_SECONDS = 10L
 
 private object PipeWireFixture {
     var backend: AudioBackend? = null
@@ -144,6 +165,37 @@ class PipeWireSourceContractTest : AudioSourceContract() {
             repeat(3) { source.read(taken, 0, taken.size) }
             GraphVolume.shouldBe(name, 0.2f)
         }
+    }
+
+    @Test
+    fun `a source closed while it opens says so and leaves no stream behind, on a reopen as well`() {
+        val name = "$APP_NAME capture raced ${System.nanoTime()}"
+        val shape = AudioFormat(48_000, 2)
+        val raced = mutableListOf<AudioSource>()
+        fun source() = checkNotNull(PipeWireFixture.backend).createSource(SourceConfig(applicationName = name))
+            .also { raced.add(it) }
+
+        val first = closeWhileOpening(::source) { it.open(shape) }
+        val again = closeWhileOpening({ source().also { it.open(shape) } }) { it.open(shape) }
+        shouldAllSay("source is closed", first + again)
+        withClue("a closed source still says it is open") { raced.count { it.isOpen || it.format != null } shouldBe 0 }
+        until("every stream to be off the graph") { !GraphVolume.knows(name) }
+    }
+
+    private fun until(what: String, reached: () -> Boolean) {
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (!reached()) {
+            check(System.nanoTime() < deadline) { "never happened: $what" }
+            Thread.sleep(50)
+        }
+    }
+}
+
+/** Every one of the raced opens that did not get through, by the one thing it may have thrown. */
+private fun shouldAllSay(expected: String, outcomes: List<Throwable?>) {
+    val others = outcomes.filterNotNull().filterNot { it is AudioException && it.message == expected }
+    withClue("${others.size} of ${outcomes.size} opens came back with something else, the first with ${others.firstOrNull()}") {
+        others.size shouldBe 0
     }
 }
 
@@ -526,6 +578,130 @@ class PipeWireBackendTest {
             GraphVolume.shouldBe(name, 0.6f)
         }
     }
+
+    @Test
+    fun `a write on a stream the server has ended fails, and a reopen plays again`() {
+        val name = "$APP_NAME ended ${ProcessHandle.current().pid()}"
+        val shape = AudioFormat(48_000, 2)
+        val silence = ByteArray(4_800 * shape.bytesPerFrame)
+        checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            sink.open(shape)
+            sink.write(silence, 0, silence.size)
+            sink.stop()
+            val parked = parkedWrite(sink, shape)
+            GraphVolume.endStream(name)
+            val ended = parked.get(PARKED_SECONDS, TimeUnit.SECONDS)
+            withClue("a write parked when the server ended the stream came back with $ended") {
+                (ended is AudioException) shouldBe true
+            }
+            withClue("a write after the server ended the stream was taken") {
+                val later = runCatching { sink.write(silence, 0, silence.size) }.exceptionOrNull()
+                (later is AudioException) shouldBe true
+            }
+
+            // Neither the reopen's own disconnect nor the close is the server's
+            // doing, so the new stream plays and the close says it was a close.
+            sink.open(shape)
+            sink.write(silence, 0, silence.size)
+            eventually("the reopened stream to play") { true.takeIf { sink.framePosition() > 0L } }
+            sink.stop()
+            val again = parkedWrite(sink, shape)
+            sink.close()
+            again.get(PARKED_SECONDS, TimeUnit.SECONDS)?.message shouldNotBe ended?.message
+        }
+    }
+
+    @Test
+    fun `a consumer that asks for room before it writes hears that the server has ended the stream`() {
+        val name = "$APP_NAME polled ${ProcessHandle.current().pid()}"
+        val shape = AudioFormat(48_000, 2)
+        val block = ByteArray(480 * shape.bytesPerFrame)
+        checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name)).use { sink ->
+            // Never more than there is room for, and only once there is room
+            // for the whole block, so no write of this one ever waits.
+            fun feed() {
+                if (sink.writableFrames() * shape.bytesPerFrame >= block.size) sink.write(block, 0, block.size)
+            }
+            sink.open(shape)
+            sink.stop()
+            while (sink.writableFrames() >= 480) feed()
+
+            GraphVolume.endStream(name)
+            val failure = eventually("a write that says the stream has ended") {
+                runCatching { feed() }.exceptionOrNull()
+            }
+            withClue("the write came back with $failure") { (failure is AudioException) shouldBe true }
+            sink.close()
+            sink.writableFrames() shouldBe 0L
+        }
+    }
+
+    @Test
+    fun `a stream the server has ended counts for no node`() {
+        val name = "$APP_NAME recycled ${ProcessHandle.current().pid()}"
+        val sink = checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name)) as PipeWireSink
+        sink.use {
+            sink.open(AudioFormat(48_000, 2))
+            eventually("the stream to have a node") { sink.nodeId.takeIf { it != SpaAbi.ID_ANY } }
+            GraphVolume.endStream(name)
+            // The graph hands the id to the next node, whose missed cycles
+            // would be reported as this stream's.
+            eventually("the node to be forgotten") { true.takeIf { sink.nodeId == SpaAbi.ID_ANY } }
+        }
+    }
+
+    @Test
+    fun `an open whose stream the server ends fails with the server's reason, in both directions`() {
+        val backend = checkNotNull(PipeWireFixture.backend)
+        val shape = AudioFormat(48_000, 2)
+        GraphRelay.hangingUp().use { relay ->
+            val playing = relay.through {
+                backend.createSink(SinkConfig(applicationName = APP_NAME)).use { sink ->
+                    runCatching { sink.open(shape) }.exceptionOrNull()
+                }
+            }
+            // Records nothing: the connection never reaches a server.
+            val recording = relay.through {
+                backend.createSource(SourceConfig(applicationName = APP_NAME)).use { source ->
+                    runCatching { source.open(shape) }.exceptionOrNull()
+                }
+            }
+            listOf(playing, recording).forEach { failure ->
+                withClue("the open came back with $failure") {
+                    (failure is AudioException) shouldBe true
+                    ("the server ended the stream" in failure?.message.orEmpty()) shouldBe true
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a sink closed while it opens says so and leaves no stream behind, on a reopen as well`() {
+        val name = "$APP_NAME raced ${System.nanoTime()}"
+        val shape = AudioFormat(48_000, 2)
+        val raced = mutableListOf<AudioSink>()
+        fun sink() = checkNotNull(PipeWireFixture.backend).createSink(SinkConfig(applicationName = name))
+            .also { raced.add(it) }
+
+        val first = closeWhileOpening(::sink) { it.open(shape) }
+        // A reopen has its callbacks already, so on a sink that has been closed
+        // meanwhile it gets further than a first open does.
+        val again = closeWhileOpening({ sink().also { it.open(shape) } }) { it.open(shape) }
+        shouldAllSay("sink is closed", first + again)
+        withClue("a closed sink still says it is open") { raced.count { it.isOpen || it.format != null } shouldBe 0 }
+        eventually("every stream to be off the graph") { true.takeIf { !GraphVolume.knows(name) } }
+    }
+
+    /** A write that parks, since nothing drains a stopped sink, and what it comes back with. */
+    private fun parkedWrite(sink: AudioSink, shape: AudioFormat): CompletableFuture<Throwable?> {
+        val second = ByteArray(shape.sampleRate * shape.bytesPerFrame)
+        val outcome = CompletableFuture<Throwable?>()
+        thread(name = "libsound-parked-write", isDaemon = true) {
+            outcome.complete(runCatching { sink.write(second, 0, second.size) }.exceptionOrNull())
+        }
+        eventually("a write that filled the ring") { true.takeIf { sink.writableFrames() == 0L } }
+        return outcome
+    }
 }
 
 /**
@@ -536,6 +712,14 @@ class PipeWireBackendTest {
  */
 private object GraphVolume {
 
+    /** Takes the stream off the graph from outside, which is what a server ending one looks like. */
+    fun endStream(application: String) {
+        command("pw-cli", "destroy", idOf(application))
+    }
+
+    /** Whether anything on the graph is the application's, a stream or only the connection of one. */
+    fun knows(application: String): Boolean = "\"application.name\": \"$application\"" in command("pw-dump")
+
     fun shouldBe(application: String, expected: Float) {
         val volume = checkNotNull(Regex("\"volume\": ([0-9.]+)").find(nodeOf(application))) { "a node with no volume" }
             .groupValues[1].toFloat()
@@ -545,10 +729,12 @@ private object GraphVolume {
     }
 
     fun set(application: String, volume: Float) {
-        val id = checkNotNull(Regex("\"id\": (\\d+)").find(nodeOf(application))) { "a node with no id" }.groupValues[1]
-        command("pw-cli", "set-param", id, "Props", "{ volume: $volume }")
+        command("pw-cli", "set-param", idOf(application), "Props", "{ volume: $volume }")
         shouldBe(application, volume)
     }
+
+    private fun idOf(application: String): String =
+        checkNotNull(Regex("\"id\": (\\d+)").find(nodeOf(application))) { "a node with no id" }.groupValues[1]
 
     private fun nodeOf(application: String): String = command("pw-dump").split(Regex("\n  \\{\n")).single {
         "\"PipeWire:Interface:Node\"" in it && "\"application.name\": \"$application\"" in it
@@ -557,5 +743,145 @@ private object GraphVolume {
     private fun command(vararg words: String): String {
         val process = ProcessBuilder(*words).redirectErrorStream(true).start()
         return process.inputStream.bufferedReader().use { it.readText() }.also { process.waitFor() }
+    }
+}
+
+/**
+ * A socket this process connects to in place of the server's, which decides what
+ * becomes of the connection.
+ *
+ * What a server does to one in the middle of a call cannot be had from a server
+ * that works, which answers a call before anything else can happen to it.
+ */
+internal class GraphRelay private constructor(private val server: Path?) : AutoCloseable {
+
+    private val directory = Files.createTempDirectory("ls-relay")
+    private val address = directory.resolve("socket")
+    private val listening = ServerSocketChannel.open(StandardProtocolFamily.UNIX).bind(UnixDomainSocketAddress.of(address))
+    private val channels = CopyOnWriteArrayList<SocketChannel>()
+
+    @Volatile
+    private var holding = false
+
+    /** What has been kept from the server since [hold]. */
+    private val held = AtomicLong()
+
+    init {
+        thread(name = "libsound-relay", isDaemon = true) {
+            runCatching { while (true) serve(listening.accept()) }
+        }
+    }
+
+    /**
+     * Runs [connect] with every connection it makes going here.
+     *
+     * The client library takes the server's address from the environment, where
+     * the JVM has no way to put one. That is the whole process's, so nothing
+     * else may be connecting meanwhile. A stream that plays or records cannot
+     * go through here either, because its buffers travel as open files and this
+     * passes on bytes.
+     */
+    fun <T> through(connect: () -> T): T {
+        Arena.ofConfined().use { call ->
+            val variable = call.allocateFrom(REMOTE)
+            SETENV.invokeExact(variable, call.allocateFrom(address.toString()), 1) as Int
+            try {
+                return connect()
+            } finally {
+                // As it was found. A run kept off the desktop's own server by
+                // this variable would go there for the rest of its cases.
+                val found = System.getenv(REMOTE)
+                if (found == null) {
+                    UNSETENV.invokeExact(variable) as Int
+                } else {
+                    SETENV.invokeExact(variable, call.allocateFrom(found), 1) as Int
+                }
+            }
+        }
+    }
+
+    /** Passes nothing on from here, so that whatever is asked stays without an answer. */
+    fun hold() {
+        holding = true
+    }
+
+    fun hasHeldSomething(): Boolean = held.get() > 0L
+
+    /** Hangs up on everyone, which from the other end is the server going away. */
+    fun drop() {
+        channels.forEach { runCatching { it.close() } }
+        channels.clear()
+    }
+
+    private fun serve(client: SocketChannel) {
+        if (server == null) {
+            hangUpOn(client)
+            return
+        }
+        val real = SocketChannel.open(UnixDomainSocketAddress.of(server))
+        channels.addAll(listOf(client, real))
+        pass(client, real) { held.addAndGet(it.toLong()) }
+        pass(real, client) { }
+    }
+
+    /**
+     * Once everything sent has been read. A socket closed with something still
+     * in it is a reset at the other end, which is another error than the one a
+     * connection ends with.
+     */
+    private fun hangUpOn(client: SocketChannel) {
+        client.configureBlocking(false)
+        val greeting = ByteBuffer.allocate(PIECE)
+        var quiet = 0
+        while (quiet < QUIET_ROUNDS) {
+            greeting.clear()
+            if (client.read(greeting) > 0) quiet = 0 else quiet++
+            Thread.sleep(5)
+        }
+        client.close()
+    }
+
+    private fun pass(from: SocketChannel, to: SocketChannel, keep: (Int) -> Unit) {
+        thread(name = "libsound-relay-pass", isDaemon = true) {
+            runCatching {
+                val piece = ByteBuffer.allocate(PIECE)
+                while (from.read(piece.clear()) >= 0) {
+                    piece.flip()
+                    if (holding) keep(piece.remaining()) else while (piece.hasRemaining()) to.write(piece)
+                }
+            }
+        }
+    }
+
+    override fun close() {
+        drop()
+        listening.close()
+        Files.deleteIfExists(address)
+        Files.deleteIfExists(directory)
+    }
+
+    companion object {
+        /** One that passes everything on, until it is told not to. */
+        fun toTheServer(): GraphRelay {
+            val runtime = checkNotNull(System.getenv("PIPEWIRE_RUNTIME_DIR") ?: System.getenv("XDG_RUNTIME_DIR"))
+            return GraphRelay(Path.of(runtime).resolve(System.getenv(REMOTE) ?: "pipewire-0"))
+        }
+
+        /** One that hears every caller out and hangs up. */
+        fun hangingUp(): GraphRelay = GraphRelay(server = null)
+
+        private const val REMOTE = "PIPEWIRE_REMOTE"
+        private const val PIECE = 65_536
+        private const val QUIET_ROUNDS = 10
+
+        private val C = Linker.nativeLinker()
+        private val A = ValueLayout.ADDRESS
+        private val I = ValueLayout.JAVA_INT
+        private val SETENV = C.downcallHandle(
+            C.defaultLookup().find("setenv").orElseThrow(), FunctionDescriptor.of(I, A, A, I),
+        )
+        private val UNSETENV = C.downcallHandle(
+            C.defaultLookup().find("unsetenv").orElseThrow(), FunctionDescriptor.of(I, A),
+        )
     }
 }

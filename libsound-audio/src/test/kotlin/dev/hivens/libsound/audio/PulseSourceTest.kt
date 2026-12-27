@@ -148,6 +148,38 @@ class PulseCaptureTest {
     }
 
     @Test
+    fun `a volume nobody set leaves the slider in the mixer where it was`() {
+        PulseRow.assumeRemembered()
+        val name = "$CAPTURE_APP_NAME untouched ${ProcessHandle.current().pid()}"
+        val row = PulseRow.recording(name)
+        val config = SourceConfig(applicationName = name, device = CaptureFixture.device())
+        checkNotNull(CaptureFixture.backend).createSource(config).use { source ->
+            val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+            source.open(format)
+            source.read(tenth, 0, tenth.size)
+            row.moveTo(0.3f)
+            source.read(tenth, 0, tenth.size)
+
+            source.open(format)
+            source.read(tenth, 0, tenth.size)
+            row.shouldBeAt(0.3f)
+        }
+    }
+
+    @Test
+    fun `a volume set before the open is where the slider in the mixer is`() {
+        val name = "$CAPTURE_APP_NAME volume ${ProcessHandle.current().pid()}"
+        val config = SourceConfig(applicationName = name, device = CaptureFixture.device())
+        checkNotNull(CaptureFixture.backend).createSource(config).use { source ->
+            val tenth = ByteArray(format.sampleRate / 10 * format.bytesPerFrame)
+            source.setVolume(0.2f)
+            source.open(format)
+            source.read(tenth, 0, tenth.size)
+            PulseRow.recording(name).shouldBeAt(0.2f)
+        }
+    }
+
+    @Test
     fun `a read comes back with frames and a plausible latency`() {
         val backend = checkNotNull(CaptureFixture.backend)
         backend.createSource(CaptureFixture.config()).use { source ->

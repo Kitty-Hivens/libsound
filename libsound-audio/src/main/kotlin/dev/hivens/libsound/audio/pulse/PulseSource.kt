@@ -7,6 +7,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SourceConfig
+import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import org.slf4j.LoggerFactory
@@ -48,7 +49,11 @@ internal class PulseSource(
     private val pulse: PulseContext,
     private val config: SourceConfig,
     private val baseCapabilities: Capabilities,
-    private val monitor: MonitorTarget? = null,
+    /**
+     * Where the stream named by [SourceConfig.captureStream] can be listened to
+     * now, or null once it has ended. Called with no lock held.
+     */
+    private val monitorTarget: (StreamId) -> MonitorTarget?,
 ) : AudioSource {
 
     /**
@@ -96,7 +101,10 @@ internal class PulseSource(
 
     private val closed = AtomicBoolean(false)
 
-    /** Guards the stream pointer swap, so a disconnect happens exactly once. */
+    /**
+     * Guards the stream pointer swap, so a disconnect happens exactly once, and
+     * the format an open leaves beside it against a close that runs meanwhile.
+     */
     private val streamLock = Any()
 
     /** Last real reading of the capture position, held so a failed query cannot report zero. */
@@ -121,8 +129,12 @@ internal class PulseSource(
      */
     internal val grantedFragmentNanos: Long get() = grantedFragment
 
+    /**
+     * The volume last set, or null until somebody sets one, for the reason
+     * [PulseSink] keeps the two apart.
+     */
     @Volatile
-    private var volumeValue = 1f
+    private var volumeValue: Float? = null
 
     /**
      * The tail of a fragment the last read could not fit.
@@ -168,6 +180,15 @@ internal class PulseSource(
         leftover = ByteArray(0)
         leftoverOffset = 0
 
+        // Asked at every open and not kept from the creation: the stream may
+        // have ended since, or moved to a sink with another monitor.
+        val monitor = config.captureStream?.let { id ->
+            monitorTarget(id) ?: throw AudioException("no playback stream $id to record")
+        }
+        // The question can take seconds, and a close in that time found no
+        // stream to take down.
+        if (closed.get()) throw AudioException("source is closed")
+
         val targetNanos = config.targetNanos
         // fragsize is the record side's tlength: how much the server collects
         // before it hands anything over, which is the latency a consumer feels.
@@ -205,6 +226,9 @@ internal class PulseSource(
             // never saying what the microphone is open for.
             config.mediaName?.let { propSet(setup, proplist, PulseAbi.PROP_MEDIA_NAME, it) }
             propSet(setup, proplist, PulseAbi.PROP_MEDIA_ROLE, config.mediaRole.wireName)
+            // The target can still end between the answer above and the connect,
+            // and this is what makes the server refuse then.
+            if (monitor != null) propSet(setup, proplist, PulseAbi.PROP_NODE_DONT_FALLBACK, "true")
 
             // None where the caller gave a media name, for the reason the
             // playback side gives: the name argument is written over
@@ -272,13 +296,26 @@ internal class PulseSource(
                     }
                     pulse.await()
                 }
+                // Asked again under the lock a close takes. One that ran since the
+                // last look found no stream to disconnect, and would leave this
+                // one recording with nobody to end it.
+                if (closed.get()) {
+                    lib.handle("pa_stream_disconnect").invokeExact(fresh) as Int
+                    lib.handle("pa_stream_unref").invokeExact(fresh) as Unit
+                    throw AudioException("source is closed")
+                }
                 stream = fresh
             } finally {
                 pulse.unlock()
             }
         }
 
-        openFormat = format
+        synchronized(streamLock) {
+            // A close that has been here already cleared it, and set now it
+            // would stay behind on a closed source.
+            if (closed.get()) throw AudioException("source is closed")
+            openFormat = format
+        }
         // What the server settled on, read back for the same reason the
         // playback side reads its own: a request is a request, and a consumer
         // that has to explain the latency it is seeing needs the number that
@@ -287,10 +324,15 @@ internal class PulseSource(
         grantedFragment = format.nanosFor(format.framesIn(granted.toLong()))
         awaitTimingInfo()
         if (config.realtime) promoteThisThread()
+        // Before the uncork, or the first fragments arrive at the level the
+        // server chose.
+        applyVolume()
         // The contract's first rule: open starts the device. A consumer that
         // wants the microphone open and silent stops immediately after.
         cork(false)
-        applyVolume()
+        // A close since then took the stream with it, and an open that returned
+        // would say there is one.
+        if (closed.get()) throw AudioException("source is closed")
         log.info(
             "capture open: {} asked for {} ms fragments, granted {} ms ({} bytes){}",
             format, targetNanos / 1_000_000, grantedFragment / 1_000_000, granted,
@@ -431,7 +473,7 @@ internal class PulseSource(
         applyVolume()
     }
 
-    override fun volume(): Float = volumeValue
+    override fun volume(): Float = volumeValue ?: 1f
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -443,7 +485,7 @@ internal class PulseSource(
         disconnectStream()
         leftover = ByteArray(0)
         leftoverOffset = 0
-        openFormat = null
+        synchronized(streamLock) { openFormat = null }
     }
 
     // -- internals ------------------------------------------------------------
@@ -546,6 +588,7 @@ internal class PulseSource(
     }
 
     private fun applyVolume() {
+        val volume = volumeValue ?: return
         val format = openFormat ?: return
         pulse.locked {
             val current = stream
@@ -554,7 +597,7 @@ internal class PulseSource(
             Arena.ofConfined().use { call ->
                 val cvolume = call.allocate(PulseAbi.CVOLUME_SIZE, 4)
                 val level = lib.handle("pa_sw_volume_from_linear")
-                    .invokeExact(volumeValue.toDouble()) as Int
+                    .invokeExact(volume.toDouble()) as Int
                 lib.handle("pa_cvolume_set").invokeExact(cvolume, format.channels, level) as MemorySegment
                 val op = lib.handle("pa_context_set_source_output_volume").invokeExact(
                     pulse.context, index, cvolume, MemorySegment.NULL, MemorySegment.NULL,

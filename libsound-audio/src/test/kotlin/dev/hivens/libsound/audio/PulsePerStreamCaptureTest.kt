@@ -1,14 +1,21 @@
 package dev.hivens.libsound.audio
 
 import dev.hivens.libsound.AudioBackend
+import dev.hivens.libsound.AudioException
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSource
+import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.pulse.PulseBackend
+import dev.hivens.libsound.audio.pulse.PulseContext
+import dev.hivens.libsound.audio.pulse.PulseMeter
+import dev.hivens.libsound.audio.pulse.PulseSource
+import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.assertions.withClue
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -18,6 +25,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -70,10 +78,14 @@ class PulsePerStreamCaptureTest {
 
     @Test
     fun `one application's output is recorded, and nothing else`() {
+        (Capability.PER_STREAM_CAPTURE in checkNotNull(backend).capabilities) shouldBe true
+        whilePlaying(::recordAndExpectSound)
+    }
+
+    /** Runs [body] with the id of a stream of our own, a tone nobody hears. */
+    private fun whilePlaying(body: (StreamId) -> Unit) {
         val backend = checkNotNull(backend)
         val mixer = checkNotNull(mixer)
-        (Capability.PER_STREAM_CAPTURE in backend.capabilities) shouldBe true
-
         val quiet = checkNotNull(mixer.createVirtualSink("libsound_capture_target_${ProcessHandle.current().pid()}")) {
             "the server refused a null sink to play into"
         }
@@ -93,11 +105,60 @@ class PulsePerStreamCaptureTest {
             val id = eventually("our own stream in the mixer") {
                 mixer.streams().firstOrNull { it.applicationName == appName && it.isOurs }?.id
             }
-            recordAndExpectSound(id)
+            body(id)
         } finally {
             playing.set(false)
             player.join(5_000)
             runCatching { sink.close() }
+        }
+    }
+
+    @Test
+    fun `a recording closed while it opens leaves nothing behind`() = whilePlaying { id ->
+        val reader = "$appName raced"
+        val config = SourceConfig(applicationName = reader, captureStream = id)
+        fun source() = checkNotNull(backend).createSource(config)
+        val openNanos = source().use {
+            val before = System.nanoTime()
+            it.open(format)
+            System.nanoTime() - before
+        }
+        // A close at a different moment of each open, from its first line to
+        // after its last.
+        val raced = (0 until RACES).map { round ->
+            val source = RacedSource(source())
+            val closer = thread {
+                val at = System.nanoTime() + openNanos * round * 5 / (RACES * 4)
+                while (System.nanoTime() < at) Thread.onSpinWait()
+                source.close()
+            }
+            runCatching { source.open(format) }
+            closer.join()
+            source
+        }
+        raced.count { it.isOpen || it.format != null } shouldBe 0
+        withClue("opens that returned on a source that was closed") { raced.count { it.openedClosed } shouldBe 0 }
+        eventually<Boolean>("a server without the recordings") {
+            true.takeIf { checkNotNull(mixer).streams().none { it.applicationName == reader } }
+        }
+    }
+
+    /** Notes an open that returned although a close had been and gone. */
+    private class RacedSource(private val source: AudioSource) : AudioSource by source {
+        @Volatile
+        private var closedAt: Long? = null
+
+        var openedClosed = false
+            private set
+
+        override fun open(format: AudioFormat) {
+            source.open(format)
+            openedClosed = closedAt?.let { System.nanoTime() - it > RETURN_NANOS } ?: false
+        }
+
+        override fun close() {
+            source.close()
+            closedAt = System.nanoTime()
         }
     }
 
@@ -154,6 +215,67 @@ class PulsePerStreamCaptureTest {
             )
         }.isFailure shouldBe true
     }
+
+    @Test
+    fun `a stream that ended before the open is refused, not replaced by another input`() {
+        // The id was good when the source was made, which is the ordinary case:
+        // an application stops playing between a click and the recording. A
+        // server left to itself links the recording to its default input.
+        val backend = checkNotNull(backend)
+        val mixer = checkNotNull(mixer)
+        val quiet = checkNotNull(mixer.createVirtualSink("libsound_ended_${ProcessHandle.current().pid()}")) {
+            "the server refused a null sink to play into"
+        }
+        val name = "$appName ended"
+        backend.createSink(SinkConfig(applicationName = name, device = quiet)).use { sink ->
+            sink.open(format)
+            val pcm = tone()
+            sink.write(pcm, 0, pcm.size)
+            val id = eventually("the stream in the mixer") {
+                mixer.streams().firstOrNull { it.applicationName == name }?.id
+            }
+            val config = SourceConfig(applicationName = "$appName reader", captureStream = id)
+            backend.createSource(config).use { source ->
+                sink.close()
+                eventually("a mixer without the stream") {
+                    true.takeIf { mixer.streams().none { it.id == id } }
+                }
+                shouldThrow<AudioException> { source.open(format) }
+                source.isOpen shouldBe false
+            }
+        }
+    }
+
+    @Test
+    fun `a stream that ends while its recording opens is refused by the server`() {
+        // The source is told about an input that is not there, which is what a
+        // stream ending between the question and the connect leaves it with.
+        checkNotNull(PulseContext.connectOrNull("$appName race")).use { context ->
+            val config = SourceConfig(applicationName = "$appName race", captureStream = StreamId("sink-input:$NO_INPUT"))
+            val monitor = PulseSource.MonitorTarget(aMonitor(), NO_INPUT)
+            PulseSource(context, config, Capabilities.of(Capability.CAPTURE)) { monitor }.use { source ->
+                shouldThrow<AudioException> { source.open(format) }
+                source.isOpen shouldBe false
+            }
+        }
+    }
+
+    @Test
+    fun `a meter whose stream has ended is not left listening to another input`() {
+        val name = "$appName meter"
+        checkNotNull(PulseContext.connectOrNull(name)).use { context ->
+            val meter = PulseMeter.openOrNull(context, aMonitor(), NO_INPUT, onPeak = {}, onFailure = {})
+            // A meter is not told that it was refused, so there is nothing to
+            // wait on. A stream the server keeps is listed well within this.
+            Thread.sleep(METER_SETTLE_MILLIS)
+            withClue("the server still has a recording for the meter") {
+                ("application.name = \"$name\"" in output("pactl", "list", "source-outputs")) shouldBe false
+            }
+            meter?.close()
+        }
+    }
+
+    private fun aMonitor(): String = checkNotNull(backend).captureDevices().first { it.isMonitor }.id.value
 
     @Test
     fun `a stream listed before it reaches a sink is waited for, not refused`() {
@@ -276,5 +398,16 @@ class PulsePerStreamCaptureTest {
 
         /** Forty quarter seconds of tone, so the player outlives the test that needs it. */
         const val UNROUTED_QUARTERS = 40
+
+        /** An index no server in a test run gets to. */
+        const val NO_INPUT = 999_999
+
+        /** Long enough for the server to list a stream it accepted. */
+        const val METER_SETTLE_MILLIS = 1_000L
+
+        const val RACES = 40
+
+        /** What an open may take to return once it has looked for a close for the last time. */
+        const val RETURN_NANOS = 1_000_000L
     }
 }

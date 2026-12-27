@@ -81,9 +81,13 @@ address. Without them you are an anonymous client labelled with the JVM's
 process name.
 
 **`write` blocks until the device has taken the bytes.** That is the whole
-pacing mechanism, and it is why a write loop needs no timer. The one escape from
-a write that will never drain -- a stopped device, a server that died -- is
-`close`, and it is guaranteed to work: every backend is tested for it.
+pacing mechanism, and it is why a write loop needs no timer. A device you
+stopped takes nothing, so a write against it waits until you start it again. A
+server that died takes nothing either, and there the backends differ: PipeWire,
+libpulse and WASAPI hear of it and the write throws `AudioException`, while on
+CoreAudio and the JavaSound fallback it goes on waiting. A `read` does the same
+on the backends that record. `close` ends the wait in every one of these cases,
+and every backend is tested for it.
 
 ## Handing PCM over
 
@@ -262,16 +266,29 @@ if (Capability.REALTIME_THREAD !in sink.capabilities) {
 return sink
 ```
 
-**A profile is a request and a ceiling, not a promise.** PipeWire's graph
-quantum is a floor: a client asking for less than `clock.quantum` gets the
-quantum, and the default of 1024 frames is 21 ms. Measured against
-pipewire-pulse on a 48 kHz graph, a 200 ms request came back as 150 ms, 40 ms
-as 30, and 10 ms as 16, which was that machine's quantum. The sink logs what it
-asked for and what it was granted at open, and `latencyNanos` reports it at any
-time. Whether that number covers the device's own path or only what this client
-has queued is `Capability.TOTAL_LATENCY`: the PipeWire, libpulse and WASAPI
-backends report the whole path, and CoreAudio and the JavaSound fallback have no
-way to ask the hardware and say so by withholding it.
+**A short profile is not yours alone.** PipeWire runs everything on a device at
+one quantum and takes the shortest that any running stream there asks for. On a
+desktop left at its defaults `LOW` takes the device from 1024 frames to 256 and
+`LOWEST` takes it to 128, for every application playing through it, until your
+stream is stopped or closed. That is the ordinary way to ask and nothing is
+forced, but the machine wakes more often for it, and a program that was
+comfortable at 1024 can start to crackle. Ask for the longest profile that does
+the job. Those are the native backend's numbers. Through libpulse the server
+asks for you and never for less than 256, and `BALANCED` already gets that.
+
+**A profile is a request and a ceiling, not a promise.** The floor is the
+graph's `clock.min-quantum`, which is 32 frames as shipped and 1024 in a virtual
+machine, where the two short profiles leave the device as it was. The native
+PipeWire backend has a floor of its own as well: it never queues less than 4096
+frames, 85 ms at 48 kHz, so everything below `RELAXED` is equally long there.
+Measured against pipewire-pulse on a 48 kHz graph, a 200 ms request came back as
+150 ms, 40 ms as 30, and 10 ms as 16, and the libpulse sink logs what it asked
+for and what it was granted at open. `latencyNanos` reports it at any time on
+either. Whether that number
+covers the device's own path or only what this client has queued is
+`Capability.TOTAL_LATENCY`: the PipeWire, libpulse and WASAPI backends report
+the whole path, and CoreAudio and the JavaSound fallback have no way to ask the
+hardware and say so by withholding it.
 
 **`realtime` asks the system for a writing thread that wakes on time.** It is
 off by default because the grant is process-wide: RealtimeKit requires a limit
@@ -564,6 +581,25 @@ val session = MediaSessions.open(
 return session
 ```
 
+The media keys arrive through a handler, and it goes in before the first state
+goes out. On Linux a player with no handler tells the desktop it cannot be
+driven, and a widget that has read that draws dead buttons until it hears
+otherwise:
+
+```kotlin
+// The desktop's media keys and panel widgets arrive here. The handler
+// runs on a thread the library owns, so hop before touching UI state.
+session.onCommand { command ->
+    when (command) {
+        SessionCommand.Pause -> pause()
+        SessionCommand.Play -> resume()
+        // What a keyboard has, one key for both.
+        SessionCommand.PlayPause -> toggle()
+        else -> Unit
+    }
+}
+```
+
 State goes out whole rather than field by field:
 
 ```kotlin
@@ -600,33 +636,11 @@ extrapolating from the position it last knew about:
 session.seeked(positionMicros)
 ```
 
-And the media keys arrive here:
-
-```kotlin
-// The desktop's media keys and panel widgets arrive here. The handler
-// runs on a thread the library owns, so hop before touching UI state.
-session.onCommand { command ->
-    when (command) {
-        SessionCommand.Pause -> pause()
-        SessionCommand.Play -> resume()
-        else -> Unit
-    }
-}
-```
-
 Repeat and shuffle are the two properties standing between a player and every
 desktop widget that draws more than transport buttons. They are optional in the
 protocol, and that is the whole design of them here:
 
 ```kotlin
-// Copied from the state that came before rather than built fresh: a
-// field left out is not "unchanged", it is that field's default, and a
-// state assembled from scratch here would blank the title and every
-// can-flag along with it.
-session.publish(nowPlaying.copy(loop = LoopMode.PLAYLIST, shuffle = false))
-// A widget draws a repeat button for a player that publishes
-// LoopStatus and draws none for one that leaves it null, so a radio
-// stream publishes null rather than NONE.
 session.onCommand { command ->
     when (command) {
         is SessionCommand.SetLoop -> setLoop(command.loop)
@@ -634,6 +648,15 @@ session.onCommand { command ->
         else -> Unit
     }
 }
+// A widget draws a repeat button for a player that publishes
+// LoopStatus and draws none for one that leaves it null, so a radio
+// stream publishes null rather than NONE.
+//
+// Copied from the state that came before rather than built fresh: a
+// field left out is not "unchanged", it is that field's default, and a
+// state assembled from scratch here would blank the title and every
+// can-flag along with it.
+session.publish(nowPlaying.copy(loop = LoopMode.PLAYLIST, shuffle = false))
 ```
 
 **Every state is published whole.** A field left out of the next one is not

@@ -5,6 +5,7 @@ import dev.hivens.libsound.CardId
 import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.pulse.PulseBackend
+import io.kotest.assertions.withClue
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assumptions
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.math.abs
 
 /**
@@ -94,10 +96,23 @@ class PulseDeviceControlTest {
         throw AssertionError("the server never reported: $what\nwhat it did report:\n$seen\npactl:\n$pactl")
     }
 
+    /** The device called [name] as `pactl` describes it, which asks the server and not this library. */
+    private fun listed(): String? = PulseRow.pactl("list", "sinks").split("Sink #")
+        .firstOrNull { "Name: $name\n" in it }
+
+    /** Every channel of it, in the server's own numbers. */
+    private fun levelsAre(vararg expected: Int): Boolean = PulseRow.isAt(listed().orEmpty(), *expected)
+
     private companion object {
         /** Generous: this is a wait for another connection to catch up, not a timeout. */
         const val SETTLE_TIMEOUT_NANOS = 5_000_000_000L
         const val SETTLE_POLL_MILLIS = 50L
+
+        /** Long enough for the session manager to have had its say about a device that just appeared. */
+        const val ADOPTION_MILLIS = 1_000L
+
+        /** Long enough for a thread to have asked and be waiting. */
+        const val TURN_MILLIS = 200L
     }
 
     @Test
@@ -206,6 +221,86 @@ class PulseDeviceControlTest {
     }
 
     @Test
+    fun `a device goes back to what it was when it was set, not to what it was when the mixer opened`() {
+        // Made by one mixer and set by another: a restore removes the devices
+        // of its own first, and there would be nothing left to read.
+        val id = checkNotNull(checkNotNull(mixer).createVirtualSink(name))
+        Thread.sleep(ADOPTION_MILLIS)
+        checkNotNull(VolumeMixers.open("libsound device test late")).use { late ->
+            // What a person does in the desktop's mixer meanwhile.
+            PulseRow.pactl("set-sink-volume", name, "26214")
+            PulseRow.pactl("set-sink-mute", name, "1")
+            eventually("the device where the person put it") { levelsAre(26214, 26214) && "Mute: yes" in listed().orEmpty() }
+
+            late.setDeviceVolume(id, 0.9f) shouldBe true
+            late.setDeviceMuted(id, false) shouldBe true
+            eventually("the device where the mixer put it") { !levelsAre(26214, 26214) && "Mute: no" in listed().orEmpty() }
+
+            late.restoreAll()
+            eventually("the device back where the person put it") {
+                levelsAre(26214, 26214) && "Mute: yes" in listed().orEmpty()
+            }
+        }
+    }
+
+    @Test
+    fun `a device goes back with its balance, and as loud as it was above full`() {
+        // The setters take one level up to 1.0, and what they replace need not
+        // have been one: a person can have a speaker at 130 percent on the left
+        // and half on the right.
+        val id = checkNotNull(checkNotNull(mixer).createVirtualSink(name))
+        Thread.sleep(ADOPTION_MILLIS)
+        checkNotNull(VolumeMixers.open("libsound device test late")).use { late ->
+            PulseRow.pactl("set-sink-volume", name, "85196", "32768")
+            eventually("the device out of balance") { levelsAre(85196, 32768) }
+
+            late.setDeviceVolume(id, 0.2f) shouldBe true
+            eventually("the device quieted") { listed()?.let { !PulseRow.isAt(it, 85196, 32768) } == true }
+
+            late.restoreAll()
+            eventually("the device out of balance again") { levelsAre(85196, 32768) }
+        }
+    }
+
+    @Test
+    fun `a device that is away for one restore is put back by the next`() {
+        // A headset that is off when a video ends. The device is loaded with
+        // pactl and belongs to no mixer, so that it can go and come back.
+        val mixer = checkNotNull(mixer)
+        val id = DeviceId(name)
+        var module = loadNullSink()
+        try {
+            PulseRow.pactl("set-sink-volume", name, "39322")
+            PulseRow.pactl("set-sink-mute", name, "1")
+            eventually("the device as a person had it") { levelsAre(39322, 39322) && "Mute: yes" in listed().orEmpty() }
+
+            mixer.setDeviceVolume(id, 0.9f) shouldBe true
+            mixer.setDeviceMuted(id, false) shouldBe true
+            eventually("the device as the mixer set it") { levelsAre(63274, 63274) && "Mute: no" in listed().orEmpty() }
+
+            PulseRow.pactl("unload-module", module)
+            eventually("the device away") { listed() == null }
+            mixer.restoreAll()
+
+            // Back at whatever the server remembers of it, which is either what
+            // the mixer set or full, and not what the person had.
+            module = loadNullSink()
+            mixer.restoreAll()
+            eventually("the device as the person had it") { levelsAre(39322, 39322) && "Mute: yes" in listed().orEmpty() }
+        } finally {
+            PulseRow.pactl("unload-module", module)
+        }
+    }
+
+    /** A null sink called [name] that no mixer owns, settled, as the index of its module. */
+    private fun loadNullSink(): String {
+        val module = PulseRow.pactl("load-module", "module-null-sink", "sink_name=$name").trim()
+        eventually("the device pactl loaded") { listed() != null }
+        Thread.sleep(ADOPTION_MILLIS)
+        return module
+    }
+
+    @Test
     fun `a virtual sink is removed when the mixer closes`() {
         val id = checkNotNull(checkNotNull(mixer).createVirtualSink(name))
         devices().any { it.id == id } shouldBe true
@@ -214,6 +309,70 @@ class PulseDeviceControlTest {
         // A device in a user's settings that nothing owns and nothing will
         // remove is the failure this obligation exists to prevent.
         eventually("the device gone") { devices().none { it.id == id } }
+    }
+
+    @Test
+    fun `a name whose device somebody took away can be used again`() {
+        val mixer = checkNotNull(mixer)
+        val id = checkNotNull(mixer.createVirtualSink(name))
+        takeAway(name)
+
+        mixer.createVirtualSink(name) shouldBe id
+        namesOnServer() shouldBe listOf(name)
+    }
+
+    @Test
+    fun `a module that got the number of one of ours stays`() {
+        // pipewire-pulse gives the number of a module that is gone to the next
+        // one anybody loads. Under a name of its own and then under ours, which
+        // is what a second program using the same name leaves here.
+        val ways = mapOf<String, (VolumeMixer, DeviceId) -> Unit>(
+            "removeVirtualSink" to { mixer, id -> mixer.removeVirtualSink(id) shouldBe false },
+            "restoreAll" to { mixer, _ -> mixer.restoreAll() },
+            "close" to { mixer, _ -> mixer.close() },
+        )
+        for (theirs in listOf("${name}_theirs", name)) for ((what, way) in ways) withClue("$what, $theirs") {
+            checkNotNull(VolumeMixers.open("libsound device test reused")).use { late ->
+                val id = checkNotNull(late.createVirtualSink(name))
+                takeAway(name)
+                val module = PulseRow.pactl("load-module", "module-null-sink", "sink_name=$theirs").trim()
+                eventually("their device") { namesOnServer() == listOf(theirs) }
+                try {
+                    way(late, id)
+                    // Nothing says that a device is not about to go.
+                    Thread.sleep(ADOPTION_MILLIS)
+                    namesOnServer() shouldBe listOf(theirs)
+                } finally {
+                    PulseRow.pactl("unload-module", module)
+                    eventually("their device gone") { namesOnServer().isEmpty() }
+                }
+            }
+        }
+    }
+
+    /** Unload the module of a device from outside, as `pactl` or a desktop would. */
+    private fun takeAway(device: String) {
+        val module = PulseRow.pactl("list", "modules", "short").lines().single { "sink_name=$device " in it }
+        PulseRow.pactl("unload-module", module.substringBefore('\t'))
+        eventually("$device gone") { device !in namesOnServer() }
+    }
+
+    @Test
+    fun `a device asked for as the mixer closes is not made`() {
+        val mixer = checkNotNull(mixer)
+        // pipewire-pulse looks two seconds for a device that is not there, and
+        // what is asked after it waits its turn that long. PulseAudio refuses
+        // at once, so there the device is made before the close, which has to
+        // take it away.
+        val held = thread { mixer.combineSinks("${name}_held", listOf(DeviceId("${name}_absent"))) }
+        Thread.sleep(TURN_MILLIS)
+        val asking = thread { mixer.createVirtualSink("${name}_late") }
+        Thread.sleep(TURN_MILLIS)
+        mixer.close()
+        held.join()
+        asking.join()
+
+        eventually("no device of this test") { namesOnServer().isEmpty() }
     }
 
     @Test
@@ -275,6 +434,39 @@ class PulseDeviceControlTest {
         mixer.createVirtualSink("quote\"inside") shouldBe null
         mixer.createVirtualSink("") shouldBe null
     }
+
+    @Test
+    fun `a name that is taken makes no second device`() {
+        // An id is a name, so two devices of one name share an id. One server
+        // makes the second all the same and the other calls it something else,
+        // and a caller holding the id it asked for has the wrong device on both.
+        val mixer = checkNotNull(mixer)
+        val id = checkNotNull(mixer.createVirtualSink(name))
+        mixer.createVirtualSink(name) shouldBe null
+        mixer.createVirtualSink("$name.monitor") shouldBe null
+        // From a mixer that did not make it, which has only the server to ask.
+        checkNotNull(VolumeMixers.open("libsound device test other")).use { other ->
+            other.createVirtualSink(name) shouldBe null
+        }
+        namesOnServer() shouldBe listOf(name)
+        // And it is free again as soon as the first is gone.
+        mixer.removeVirtualSink(id) shouldBe true
+        mixer.createVirtualSink(name) shouldBe id
+        namesOnServer() shouldBe listOf(name)
+    }
+
+    @Test
+    fun `an id is the name the device has, or there is no device`() {
+        // PulseAudio takes ASCII only and would replace every other letter,
+        // while pipewire-pulse keeps them. Either answer is honest, and an id
+        // for a device that is called something else is not.
+        val id = checkNotNull(mixer).createVirtualSink("${name}_\u0437\u0432\u0443\u043a")
+        namesOnServer() shouldBe listOfNotNull(id?.value)
+    }
+
+    /** Every sink whose name begins with [name], as `pactl` lists them. */
+    private fun namesOnServer(): List<String> = PulseRow.pactl("list", "sinks", "short").lines()
+        .mapNotNull { it.split('\t').getOrNull(1) }.filter { it.startsWith(name) }
 
     @Test
     fun `control of something that is gone answers false rather than pretending`() {

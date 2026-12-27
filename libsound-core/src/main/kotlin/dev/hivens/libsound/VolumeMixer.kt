@@ -46,7 +46,13 @@ public data class AudioStream(
     public val mediaRole: MediaRole? = null,
     /** The device it is currently playing to. */
     public val device: DeviceId? = null,
-    /** Linear 0..1, as the desktop's mixer would show it. */
+    /**
+     * Linear amplitude, 0..1, which on Linux is not the number the desktop's
+     * mixer shows. The slider there is the cube root of this: half way up is
+     * 0.125 here, and 0.5 here is a slider at 79 percent. A panel that has to
+     * agree with the desktop's own draws `cbrt(volume)` and hands
+     * [VolumeMixer.setVolume] the slider's position cubed.
+     */
     public val volume: Float = 1f,
     /** Muted separately from the volume, and restored separately for the same reason. */
     public val muted: Boolean = false,
@@ -274,10 +280,13 @@ public interface VolumeMixer : AutoCloseable {
      *
      * The order is load-bearing and runs from what makes devices exist towards
      * what is set on them: devices this process created are removed, then card
-     * profiles go back, then device ports, then every volume and mute. A stream
-     * restored onto a device that is about to vanish ends up somewhere nobody
-     * chose, and a volume applied to a sink a profile is about to destroy is
-     * applied to nothing.
+     * profiles go back, then device ports, then the streams. A stream restored
+     * onto a device that is about to vanish ends up somewhere nobody chose.
+     *
+     * A volume or a mute of a device belongs to the port it was found on. It goes
+     * back on that port and on no other, before the port is left or after it is
+     * returned to. One found on a port that is not in use then is kept for a
+     * later call, because reaching it would play sound through it.
      *
      * Everything except [setDefaultDevice], which is a decision rather than a
      * change made on somebody's behalf.

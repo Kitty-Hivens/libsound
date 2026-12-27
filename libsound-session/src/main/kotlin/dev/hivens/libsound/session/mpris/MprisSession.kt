@@ -101,6 +101,13 @@ internal class MprisSession private constructor(
      * own loop publishes from its own. Two of them interleaving read the same
      * previous state, compute two diffs against it, and leave the wire holding
      * whichever finished last while the object answers the other.
+     *
+     * A read is answered under it as well, from the snapshot to the queue. A
+     * reader lays each signal over the answer it got, so an answer built from
+     * the state before a signal and queued after it puts the reader back, and
+     * nothing repeats what it lost. The bus thread takes the lock for that,
+     * which is safe because whoever holds it only builds a message and queues
+     * it: nothing under this lock may wait on the bus or run consumer code.
      */
     private val publishing = ReentrantLock()
 
@@ -110,6 +117,24 @@ internal class MprisSession private constructor(
     /** What the last emission said, so only real changes are announced. */
     @Volatile
     private var published: SessionState? = null
+
+    /**
+     * Whether the last emission said that anybody is listening.
+     *
+     * The other half of what a reader was told, because every Can property is
+     * answered through it. Guarded by [publishing], like the handler list it
+     * is compared with.
+     */
+    private var announcedListening = false
+
+    /**
+     * Properties the desktop set since the last publish, guarded by [publishing].
+     *
+     * A desktop draws the value it asked for, and some go on drawing it until a
+     * signal says otherwise. A player that keeps the value it had differs from
+     * nothing it said before, so the next publish states these either way.
+     */
+    private val asked = mutableSetOf<String>()
 
     override val capabilities: Capabilities = Capabilities.of(
         Capability.SESSION_PUBLISH,
@@ -137,15 +162,21 @@ internal class MprisSession private constructor(
             val root = emitChanged(
                 Mpris.ROOT_INTERFACE, carried(Mpris.ROOT_CHANGING_PROPERTIES, state), emptyList(), state,
             )
-            if (player and root) published = state
+            if (player and root) recordAnnounced(state)
             return
         }
         // The same bookkeeping on the ordinary path. A signal that was never
         // built must not be recorded as said, or the next publish diffs against
         // a state no reader saw and the change is lost for good.
-        val player = announce(Mpris.PLAYER_INTERFACE, Mpris.PLAYER_CHANGING_PROPERTIES, previous, state)
-        val root = announce(Mpris.ROOT_INTERFACE, Mpris.ROOT_CHANGING_PROPERTIES, previous, state)
-        if (player and root) published = state
+        val player = announce(Mpris.PLAYER_INTERFACE, Mpris.PLAYER_CHANGING_PROPERTIES, previous, state, asked)
+        val root = announce(Mpris.ROOT_INTERFACE, Mpris.ROOT_CHANGING_PROPERTIES, previous, state, asked)
+        if (player and root) recordAnnounced(state)
+    }
+
+    private fun recordAnnounced(state: SessionState) {
+        published = state
+        announcedListening = handlers.isNotEmpty()
+        asked.clear()
     }
 
     override fun seeked(positionMicros: Long): Unit = publishing.withLock {
@@ -166,12 +197,31 @@ internal class MprisSession private constructor(
     }
 
     override fun onCommand(handler: (SessionCommand) -> Unit): () -> Unit {
-        handlers.add(handler)
-        return { handlers.remove(handler) }
+        changeHandlers { handlers.add(handler) }
+        return { changeHandlers { handlers.remove(handler) } }
+    }
+
+    /**
+     * Change who is listening, and announce every Can property whose answer
+     * moved with it.
+     *
+     * A desktop asks for them the moment the name appears, and the name is
+     * taken before the caller has a session to register a handler on. Without
+     * the signal that first answer stands for as long as the session does.
+     */
+    private fun changeHandlers(change: () -> Unit): Unit = publishing.withLock {
+        change()
+        if (closed.get() || handlers.isNotEmpty() == announcedListening) return
+        // The state on both sides, so nothing but the listening is compared.
+        val player = announce(Mpris.PLAYER_INTERFACE, Mpris.PLAYER_CHANGING_PROPERTIES, state, state)
+        val root = announce(Mpris.ROOT_INTERFACE, Mpris.ROOT_CHANGING_PROPERTIES, state, state)
+        if (player and root) announcedListening = handlers.isNotEmpty()
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        // Under the lock, so that no signal is being built through the arena
+        // the bus frees below, by a publish or by a handler that unsubscribes.
+        if (!publishing.withLock { closed.compareAndSet(false, true) }) return
         // Before the bus goes: a command in flight calls back into this object,
         // and the arena the bus frees is the one those calls go through.
         dispatch.shutdown()
@@ -323,15 +373,17 @@ internal class MprisSession private constructor(
                 replyError(message, ERROR_INVALID_ARGS, "Get takes two strings")
                 return
             }
-            val reply = newReturn(message) ?: return
-            val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
-            symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
-            if (!appendProperty(call, replyIter, iface, property, state)) {
-                ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
-                replyError(message, ERROR_UNKNOWN_PROPERTY, "No such property $iface.$property")
-                return
+            publishing.withLock {
+                val reply = newReturn(message) ?: return
+                val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
+                symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
+                if (!appendProperty(call, replyIter, iface, property, state)) {
+                    ignoringFailure { symbols.handle("dbus_message_unref").invokeExact(reply) as Unit }
+                    replyError(message, ERROR_UNKNOWN_PROPERTY, "No such property $iface.$property")
+                    return
+                }
+                bus.send(reply)
             }
-            bus.send(reply)
         }
     }
 
@@ -343,29 +395,31 @@ internal class MprisSession private constructor(
                 return
             }
             val iface = symbols.readString(call, iter)
-            // One snapshot for both halves of the answer. The list is filtered
-            // by what the state carries and the values are read from the same
-            // state, because a publish landing between the two would leave a
-            // dictionary entry with a key and no value, which is a malformed
-            // message rather than a missing field.
-            val current = state
-            val names = when (iface) {
-                Mpris.ROOT_INTERFACE -> ROOT_PROPERTIES
-                Mpris.PLAYER_INTERFACE -> PLAYER_PROPERTIES
-                else -> {
-                    // An empty dictionary rather than an error: GetAll on an
-                    // interface we do not carry is a legitimate question with
-                    // "nothing" as its answer.
-                    emptyList()
+            publishing.withLock {
+                // One snapshot for both halves of the answer. The list is filtered
+                // by what the state carries and the values are read from the same
+                // state, because a publish landing between the two would leave a
+                // dictionary entry with a key and no value, which is a malformed
+                // message rather than a missing field.
+                val current = state
+                val names = when (iface) {
+                    Mpris.ROOT_INTERFACE -> ROOT_PROPERTIES
+                    Mpris.PLAYER_INTERFACE -> PLAYER_PROPERTIES
+                    else -> {
+                        // An empty dictionary rather than an error: GetAll on an
+                        // interface we do not carry is a legitimate question with
+                        // "nothing" as its answer.
+                        emptyList()
+                    }
+                }.filter { has(it, current) }
+                val reply = newReturn(message) ?: return
+                val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
+                symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
+                symbols.dict(call, replyIter) { entries ->
+                    names.forEach { writeProperty(call, entries, iface ?: "", it, current) }
                 }
-            }.filter { has(it, current) }
-            val reply = newReturn(message) ?: return
-            val replyIter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
-            symbols.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
-            symbols.dict(call, replyIter) { entries ->
-                names.forEach { writeProperty(call, entries, iface ?: "", it, current) }
+                bus.send(reply)
             }
-            bus.send(reply)
         }
     }
 
@@ -433,8 +487,7 @@ internal class MprisSession private constructor(
                         replyError(message, ERROR_INVALID_ARGS, "Volume is a double")
                         return
                     }
-                    replyEmpty(message)
-                    fire(SessionCommand.SetVolume(volume.coerceIn(0.0, 1.0)))
+                    accept(message, property, SessionCommand.SetVolume(volume.coerceIn(0.0, 1.0)))
                 }
                 Mpris.PROP_LOOP_STATUS -> {
                     val mode = Mpris.modeOf(symbols.readString(call, value))
@@ -442,8 +495,7 @@ internal class MprisSession private constructor(
                         replyError(message, ERROR_INVALID_ARGS, "LoopStatus is None, Track or Playlist")
                         return
                     }
-                    replyEmpty(message)
-                    fire(SessionCommand.SetLoop(mode))
+                    accept(message, property, SessionCommand.SetLoop(mode))
                 }
                 Mpris.PROP_SHUFFLE -> {
                     val shuffle = symbols.readBoolean(call, value)
@@ -451,15 +503,14 @@ internal class MprisSession private constructor(
                         replyError(message, ERROR_INVALID_ARGS, "Shuffle is a boolean")
                         return
                     }
-                    replyEmpty(message)
-                    fire(SessionCommand.SetShuffle(shuffle))
+                    accept(message, property, SessionCommand.SetShuffle(shuffle))
                 }
                 Mpris.PROP_FULLSCREEN -> {
                     // The property is readable wherever there is a screen state
                     // to report and writable only where the consumer said the
-                    // desktop may change it, which is what CanSetFullscreen
-                    // advertises beside it.
-                    if (!config.canSetFullscreen) {
+                    // desktop may change it and is listening for the request,
+                    // which is what CanSetFullscreen advertises beside it.
+                    if (!driveable(config.canSetFullscreen)) {
                         replyError(message, ERROR_NOT_SUPPORTED, "CanSetFullscreen is false")
                         return
                     }
@@ -468,8 +519,7 @@ internal class MprisSession private constructor(
                         replyError(message, ERROR_INVALID_ARGS, "Fullscreen is a boolean")
                         return
                     }
-                    replyEmpty(message)
-                    fire(SessionCommand.SetFullscreen(fullscreen))
+                    accept(message, property, SessionCommand.SetFullscreen(fullscreen))
                 }
                 // Rate is writable per the spec and refused here, because the
                 // library reports playback rate and does not set it -- saying so
@@ -484,6 +534,15 @@ internal class MprisSession private constructor(
                 else -> replyError(message, ERROR_NOT_SUPPORTED, "$property cannot be set here")
             }
         }
+    }
+
+    /** Answer a `Set` the player is about to be asked for, and remember that its outcome is owed. */
+    private fun accept(message: MemorySegment, property: String, command: SessionCommand) {
+        replyEmpty(message)
+        // On the way to the handler, so that the publish it leads to finds it
+        // here and one that has nothing to do with it does not: that would send
+        // the desktop the old value before the player has heard of the new one.
+        fire(command) { publishing.withLock { asked += property } }
     }
 
     /** Writes the variant for one property, or returns false when there is no such property. */
@@ -597,9 +656,13 @@ internal class MprisSession private constructor(
      * Whether a control may be offered at all.
      *
      * CanControl answers whether anything is listening, and every other Can
-     * property is read through here so the set cannot contradict it.
+     * property of the player interface is read through here so the set cannot
+     * contradict it. The root's own two answer for the configuration.
      */
     private fun driveable(claimed: Boolean): Boolean = claimed && handlers.isNotEmpty()
+
+    /** What [driveable] answered for [claimed] when the desktop was last told. */
+    private fun announcedDriveable(claimed: Boolean): Boolean = claimed && announcedListening
 
     private fun carried(properties: List<String>, current: SessionState): List<String> =
         properties.filter { has(it, current) }
@@ -656,19 +719,23 @@ internal class MprisSession private constructor(
             Mpris.PROP_LOOP_STATUS -> before.loop != after.loop
             Mpris.PROP_SHUFFLE -> before.shuffle != after.shuffle
             Mpris.PROP_FULLSCREEN -> before.fullscreen != after.fullscreen
-            // Its value is fixed by the configuration and its presence is not:
-            // it arrives and leaves with the property it describes, and a
-            // reader following signals alone would otherwise hold whatever the
-            // last full read said.
-            Mpris.PROP_CAN_SET_FULLSCREEN -> has(property, before) != has(property, after)
+            // Its presence moves as well as its value: it arrives and leaves
+            // with the property it describes, and a reader following signals
+            // alone would otherwise hold whatever the last full read said.
+            Mpris.PROP_CAN_SET_FULLSCREEN -> has(property, before) != has(property, after) ||
+                announcedDriveable(config.canSetFullscreen) != driveable(config.canSetFullscreen)
             Mpris.PROP_METADATA -> before.metadata != after.metadata
             Mpris.PROP_VOLUME -> before.volume != after.volume
             Mpris.PROP_RATE -> before.rate != after.rate
-            Mpris.PROP_CAN_GO_NEXT -> before.canGoNext != after.canGoNext
-            Mpris.PROP_CAN_GO_PREVIOUS -> before.canGoPrevious != after.canGoPrevious
-            Mpris.PROP_CAN_PLAY -> before.canPlay != after.canPlay
-            Mpris.PROP_CAN_PAUSE -> before.canPause != after.canPause
-            Mpris.PROP_CAN_SEEK -> before.canSeek != after.canSeek
+            // The answers rather than the flags: a flag that moves while nobody
+            // is listening changes nothing a reader can see.
+            Mpris.PROP_CAN_GO_NEXT -> announcedDriveable(before.canGoNext) != driveable(after.canGoNext)
+            Mpris.PROP_CAN_GO_PREVIOUS ->
+                announcedDriveable(before.canGoPrevious) != driveable(after.canGoPrevious)
+            Mpris.PROP_CAN_PLAY -> announcedDriveable(before.canPlay) != driveable(after.canPlay)
+            Mpris.PROP_CAN_PAUSE -> announcedDriveable(before.canPause) != driveable(after.canPause)
+            Mpris.PROP_CAN_SEEK -> announcedDriveable(before.canSeek) != driveable(after.canSeek)
+            Mpris.PROP_CAN_CONTROL -> announcedListening != handlers.isNotEmpty()
             else -> false
         }
 
@@ -677,15 +744,16 @@ internal class MprisSession private constructor(
      *
      * A signal names the interface its properties belong to, so the root's
      * Fullscreen and the player's PlaybackStatus cannot travel together however
-     * closely they changed.
+     * closely they changed. Anything in [owed] goes out whether it moved or not.
      */
     private fun announce(
         iface: String,
         properties: List<String>,
         previous: SessionState,
         current: SessionState,
+        owed: Set<String> = emptySet(),
     ): Boolean {
-        val changed = properties.filter { has(it, current) && differs(it, previous, current) }
+        val changed = properties.filter { has(it, current) && (it in owed || differs(it, previous, current)) }
         // A property the player has stopped carrying cannot be given a new
         // value, so it goes in the invalidated array instead. That is what the
         // array is for: the reader is told to look again, and finds it is no
@@ -781,11 +849,13 @@ internal class MprisSession private constructor(
     private fun readMessageString(accessor: String, message: MemorySegment): String? =
         (symbols.handle(accessor).invokeExact(message) as MemorySegment).readCString()
 
-    private fun fire(command: SessionCommand) {
+    /** Hands [command] to the handlers on the session's own thread, after [before]. */
+    private fun fire(command: SessionCommand, before: () -> Unit = {}) {
         val snapshot = handlers.toList()
         if (snapshot.isEmpty()) return
         runCatching {
             dispatch.execute {
+                before()
                 snapshot.forEach { handler ->
                     runCatching { handler(command) }
                         .onFailure { log.warn("command handler threw: {}", it.message) }

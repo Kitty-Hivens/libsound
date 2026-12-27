@@ -154,6 +154,12 @@ internal class PipeWireRegistry private constructor(
          */
         val properties: Map<String, String>,
         val volume: Float? = null,
+        /**
+         * The volume of every channel as the graph gave it, where [volume] is
+         * the loudest of them held to full. A balance and a volume past full
+         * are only in here, so this is what a restore writes back.
+         */
+        val channelVolumes: List<Float>? = null,
         val muted: Boolean? = null,
         /**
          * How many channels the node has, off its own channel map, or zero
@@ -175,6 +181,10 @@ internal class PipeWireRegistry private constructor(
          */
         val running: Boolean? = null,
     ) {
+        /** Whether a property is set and set to yes, by the spellings the session manager takes. */
+        fun says(property: String): Boolean =
+            properties[property]?.let { it.equals("true", ignoreCase = true) || it == "1" } ?: false
+
         /**
          * The device row this node makes, in one direction.
          *
@@ -324,6 +334,17 @@ internal class PipeWireRegistry private constructor(
     /** Set when the round trip ended because the graph refused it, not because it answered. */
     @Volatile
     private var syncFailed = false
+
+    /**
+     * Whether the server is still at the other end, false for good once it is
+     * not.
+     *
+     * Asked before a request goes out, because one made over a connection that
+     * has gone is taken without complaint and answered by nobody.
+     */
+    @Volatile
+    var isConnected = true
+        private set
 
     /**
      * The proxy a write is waiting on, and whether the graph refused that
@@ -688,6 +709,7 @@ internal class PipeWireRegistry private constructor(
                 // What the node did not say keeps what it said last, because a
                 // parameter arrives whole only the first time.
                 volume = volume?.coerceIn(0f, 1f) ?: held.volume,
+                channelVolumes = channels?.toList() ?: volume?.let { listOf(it) } ?: held.channelVolumes,
                 muted = muted ?: held.muted,
                 // The volume array is the fallback rather than the source: it
                 // is the right count wherever the two agree, which is every
@@ -807,6 +829,9 @@ internal class PipeWireRegistry private constructor(
      * Bound so a barrier ends when the answer it is waiting for will not come.
      * Without it a connection the server has rejected costs the full timeout at
      * connect and says nothing about why.
+     *
+     * The end of the connection arrives here too, and nowhere else. It ends
+     * whatever is being waited for, because the answer to that is not coming.
      */
     fun onCoreError(
         unusedData: MemorySegment,
@@ -817,6 +842,11 @@ internal class PipeWireRegistry private constructor(
     ) {
         ignoringFailure {
             log.debug("the graph refused id {}: {} ({})", id, message.readCString(), result)
+            val lost = id == SpaAbi.ID_CORE && result == CONNECTION_LOST
+            if (lost) {
+                isConnected = false
+                forgetGraph()
+            }
             // A refusal of the write a setter is waiting on, which is how that
             // setter answers false rather than reporting the request it sent.
             if (id == watchedProxy) proxyRefused = true
@@ -824,7 +854,7 @@ internal class PipeWireRegistry private constructor(
             // any core error at all would let an unrelated refusal, on another
             // object, cut the wait short and leave settle satisfied with a
             // device list the graph had not finished sending, silently.
-            if (id != SpaAbi.ID_CORE || seq != pendingSeq) return
+            if (!lost && (id != SpaAbi.ID_CORE || seq != pendingSeq)) return
             syncFailed = true
             syncDone = true
             loop.signal()
@@ -832,6 +862,21 @@ internal class PipeWireRegistry private constructor(
     }
 
     // -- internals ------------------------------------------------------------
+
+    /**
+     * Empty what was heard over a connection that has gone.
+     *
+     * No object is reported leaving when the server itself does, so these would
+     * answer for its last moment for as long as anybody asked.
+     */
+    private fun forgetGraph() {
+        nodes.clear()
+        links.clear()
+        playing.clear()
+        defaultSinkName = null
+        defaultSourceName = null
+        fire()
+    }
 
     private fun defaultName(direction: StreamDirection): String? = when (direction) {
         StreamDirection.PLAYBACK -> defaultSinkName
@@ -989,7 +1034,7 @@ internal class PipeWireRegistry private constructor(
      * back: a value nobody measured, restored at close, is this process setting
      * a stranger's stream to a level they never chose.
      */
-    data class NodeSettings(val volume: Float?, val muted: Boolean?)
+    data class NodeSettings(val channelVolumes: List<Float>?, val muted: Boolean?)
 
     /** What the graph has said about one of the rows a mixer draws. */
     fun streamSettings(serial: Long): NodeSettings? =
@@ -1000,7 +1045,7 @@ internal class PipeWireRegistry private constructor(
         settingsOf { !it.isStream && it.name == name }
 
     private fun settingsOf(match: (GraphNode) -> Boolean): NodeSettings? =
-        nodes.values.firstOrNull(match)?.let { NodeSettings(it.volume, it.muted) }
+        nodes.values.firstOrNull(match)?.let { NodeSettings(it.channelVolumes, it.muted) }
 
     /**
      * Write a volume, a mute, or both onto one node, by the name it is listed
@@ -1018,13 +1063,24 @@ internal class PipeWireRegistry private constructor(
      * hold reads it back.
      */
     fun setDeviceProps(name: String, volume: Float?, muted: Boolean?): Boolean =
-        setProps({ !it.isStream && it.name == name }, volume, muted)
+        setProps({ !it.isStream && it.name == name }, volume?.let { listOf(it.coerceIn(0f, 1f)) }, muted)
 
     /** The same, for one of the rows a mixer draws, named by its serial. */
     fun setStreamProps(serial: Long, volume: Float?, muted: Boolean?): Boolean =
-        setProps({ it.isStream && it.serial == serial }, volume, muted)
+        setProps({ it.isStream && it.serial == serial }, volume?.let { listOf(it.coerceIn(0f, 1f)) }, muted)
 
-    private fun setProps(match: (GraphNode) -> Boolean, volume: Float?, muted: Boolean?): Boolean =
+    /**
+     * Give a device back what [deviceSettings] found it at: a volume for each
+     * channel, past full where it was, a mute, or both in the one write.
+     */
+    fun restoreDevice(name: String, channelVolumes: List<Float>?, muted: Boolean?): Boolean =
+        setProps({ !it.isStream && it.name == name }, channelVolumes, muted)
+
+    /** The volumes alone, for one of the rows a mixer draws, named by its serial. */
+    fun restoreStreamVolumes(serial: Long, channelVolumes: List<Float>): Boolean =
+        setProps({ it.isStream && it.serial == serial }, channelVolumes, null)
+
+    private fun setProps(match: (GraphNode) -> Boolean, volumes: List<Float>?, muted: Boolean?): Boolean =
         calls.withLock {
             if (closed.get()) return@withLock false
             // Outside the loop lock rather than inside it, because taking that
@@ -1035,17 +1091,25 @@ internal class PipeWireRegistry private constructor(
                     val entry = nodes.entries.firstOrNull { match(it.value) } ?: return@locked false
                     val proxy = nodeProxies[entry.key] ?: return@locked false
                     val channels = entry.value.volumeChannels
-                    if (volume != null && channels <= 0) return@locked false
-                    val pod = SpaPod.props(
-                        channelVolumes = volume?.let { level -> FloatArray(channels) { level.coerceIn(0f, 1f) } },
-                        mute = muted,
-                    )
+                    if (volumes != null && channels <= 0) return@locked false
+                    val pod = SpaPod.props(channelVolumes = volumes?.let { perChannel(it, channels) }, mute = muted)
                     runCatching { answered(proxy) { setParam(proxy, SpaAbi.PARAM_PROPS, pod) } }
                         .onFailure { log.debug("set_param on {} threw: {}", entry.value.name, it.message) }
                         .getOrDefault(false)
                 }
             }.getOrDefault(false)
         }
+
+    /**
+     * One volume for each of [channels]: [volumes] as they are where there are
+     * that many, and the loudest of them in every channel where there are not,
+     * because a shorter array sets some channels and leaves the rest.
+     */
+    private fun perChannel(volumes: List<Float>, channels: Int): FloatArray {
+        if (volumes.size == channels) return volumes.toFloatArray()
+        val loudest = volumes.max()
+        return FloatArray(channels) { loudest }
+    }
 
     /**
      * Make [name] the device applications get when they ask for none.
@@ -1062,7 +1126,8 @@ internal class PipeWireRegistry private constructor(
         }
         // The same shape the session manager writes, and the reader above takes
         // it back apart.
-        return setMetadata(SpaAbi.METADATA_SUBJECT_GRAPH, key, SpaAbi.METADATA_TYPE_JSON, "{\"name\":\"$name\"}")
+        val value = "{\"name\":\"${quotable(name)}\"}"
+        return setMetadata(SpaAbi.METADATA_SUBJECT_GRAPH, key, SpaAbi.METADATA_TYPE_JSON, value)
     }
 
     /**
@@ -1073,10 +1138,42 @@ internal class PipeWireRegistry private constructor(
      * instead would be a second policy running beside the one the desktop
      * already has, and the two would disagree the first time anything else
      * moved.
+     *
+     * False, with nothing written, for a device the graph has not got or has
+     * only in the other direction. The metadata takes any name, and the session
+     * manager answers one it cannot find by linking the stream to the default,
+     * so writing it would take the stream off the device it is on. A device
+     * that does both plays, as far as the session manager looks for one by
+     * name, so a recording cannot be sent there.
+     *
+     * The same for a stream that asks to stay where it is. The target would be
+     * passed over now and kept, and a stream that takes no fallback either,
+     * which a recording of one application is, is destroyed the day the device
+     * that target names goes away.
      */
     fun moveStream(serial: Long, device: String): Boolean {
-        val node = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial } ?: return false
-        return setMetadata(node.key, SpaAbi.METADATA_KEY_TARGET_OBJECT, null, device)
+        val (id, stream) = describedStream(serial) ?: return false
+        if (stream.says(SpaAbi.KEY_NODE_DONT_RECONNECT) || stream.says(SpaAbi.KEY_NODE_DONT_MOVE)) return false
+        val plays = StreamDirection.PLAYBACK in stream.directions || stream.says(SpaAbi.KEY_STREAM_CAPTURE_SINK)
+        val there = nodes.values.any { node ->
+            !node.isStream && node.name == device && (StreamDirection.PLAYBACK in node.directions) == plays
+        }
+        if (!there) return false
+        return setMetadata(id, SpaAbi.METADATA_KEY_TARGET_OBJECT, null, device)
+    }
+
+    /**
+     * A stream and what it says about itself, or null for one that has gone.
+     *
+     * The second half is on the node and not on its global, so it arrives a
+     * moment after the row does, and a round trip waits that moment out.
+     */
+    private fun describedStream(serial: Long): Map.Entry<Int, GraphNode>? {
+        fun found() = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial }
+        val first = found() ?: return null
+        if (first.value.running != null) return first
+        calls.withLock { if (!closed.get()) roundTrip() }
+        return found()
     }
 
     /**
@@ -1108,6 +1205,7 @@ internal class PipeWireRegistry private constructor(
             add(SpaAbi.KEY_NODE_DESCRIPTION to name)
             add(SpaAbi.KEY_MEDIA_CLASS to SpaAbi.MEDIA_CLASS_SINK)
             add(SpaAbi.KEY_AUDIO_CHANNELS to channels.toString())
+            add(SpaAbi.KEY_MONITOR_CHANNEL_VOLUMES to "true")
             if (positions.isNotEmpty() && positions.none { it == null }) {
                 add(SpaAbi.KEY_AUDIO_POSITION to positions.joinToString(",") { checkNotNull(it) })
             }
@@ -1125,6 +1223,7 @@ internal class PipeWireRegistry private constructor(
                     // would end up naming two devices, and the call that takes
                     // one back would report success having removed the other.
                     if (createdSinks.containsKey(name) || createdModules.containsKey(name)) return@locked false
+                    if (isTaken(name) || !isConnected) return@locked false
                     val proxy = createObject(SpaAbi.FACTORY_ADAPTER, nodeType, SpaAbi.VERSION_NODE, entries)
                     if (proxy.address() == 0L) return@locked false
                     createdSinks[name] = proxy
@@ -1134,6 +1233,18 @@ internal class PipeWireRegistry private constructor(
                 .getOrDefault(false)
         }
     }
+
+    /**
+     * Whether some device on the graph already has this name.
+     *
+     * A device is acted on by its name, so a second one under the same name
+     * would hand out an id that reaches somebody else's. One this connection has
+     * just removed stays listed until the graph says it went, and the round trip
+     * brings that in. Both [calls] and the loop lock must be held.
+     */
+    private fun isTaken(name: String): Boolean = hasDevice(name) && (!roundTripLocked() || hasDevice(name))
+
+    private fun hasDevice(name: String): Boolean = nodes.values.any { !it.isStream && it.name == name }
 
     /**
      * Play the same audio to several devices at once, for as long as this
@@ -1169,6 +1280,7 @@ internal class PipeWireRegistry private constructor(
         runCatching {
             loop.locked {
                 if (createdModules.containsKey(name) || createdSinks.containsKey(name)) return@locked false
+                if (isTaken(name) || !isConnected) return@locked false
                 Arena.ofConfined().use { call ->
                     val module = lib.handle("pw_context_load_module").invokeExact(
                         context, call.allocateFrom(SpaAbi.MODULE_COMBINE_STREAM),
@@ -1724,6 +1836,9 @@ internal class PipeWireRegistry private constructor(
         /** No serial. Real ones are assigned by the graph and positive. */
         private const val NO_SERIAL = 0L
 
+        /** `-EPIPE`, which the client library reports on the core when the server is no longer there. */
+        private const val CONNECTION_LOST = -32
+
         /**
          * How long a connect waits for the graph to answer a sync.
          *
@@ -1890,6 +2005,7 @@ internal class PipeWireRegistry private constructor(
 
     /** The wait itself, for a caller already holding both locks. */
     private fun roundTripLocked(): Boolean {
+        if (!isConnected) return false
         val method = interfaceMethod(core, SpaAbi.CORE_METHOD_SYNC, "sync")
         syncDone = false
         syncFailed = false
@@ -2010,5 +2126,8 @@ private fun nameIn(json: String): String? {
     }
     return null
 }
+
+/** A node name as it stands between the quotes of that JSON, which [nameIn] takes back out. */
+private fun quotable(name: String): String = name.replace("\\", "\\\\").replace("\"", "\\\"")
 
 private const val NAME_FIELD = "\"name\""

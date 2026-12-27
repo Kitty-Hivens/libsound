@@ -54,6 +54,7 @@ internal object PulseAbi {
     const val SINK_INFO_NAME = 0L
     const val SINK_INFO_INDEX = 8L
     const val SINK_INFO_DESCRIPTION = 16L
+    const val SINK_INFO_OWNER_MODULE = 168L
     const val SINK_INFO_VOLUME = 172L
     const val SINK_INFO_MUTE = 304L
     const val SINK_INFO_STATE = 364L
@@ -458,6 +459,11 @@ internal object PulseAbi {
     /** `pa_stream_writable_size` returns this on failure. */
     const val SIZE_ERROR = -1L
 
+    /** What PulseAudio refuses a question about a name with, when no device can have that name. */
+    const val ERR_INVALID = 3
+
+    /** What a request about a stream, a device or a module that is not there is refused with. */
+    const val ERR_NOENTITY = 5
     const val ERR_NODATA = 16
 
     // -- subscription --------------------------------------------------------
@@ -498,4 +504,12 @@ internal object PulseAbi {
     const val PROP_APPLICATION_ID = "application.id"
     const val PROP_APPLICATION_ICON_NAME = "application.icon_name"
     const val PROP_MEDIA_ROLE = "media.role"
+
+    /**
+     * Has WirePlumber refuse a stream whose target is not there. Without it the
+     * stream is linked to the default input instead, so a recording aimed at one
+     * application would carry a microphone. PulseAudio refuses by itself and
+     * takes no notice of the key.
+     */
+    const val PROP_NODE_DONT_FALLBACK = "node.dont-fallback"
 }

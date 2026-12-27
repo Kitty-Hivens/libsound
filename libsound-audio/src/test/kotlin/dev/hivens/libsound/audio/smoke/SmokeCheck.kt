@@ -10,6 +10,7 @@ import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.AudioBackends
 import dev.hivens.libsound.audio.VolumeMixers
+import dev.hivens.libsound.audio.closeWhileOpening
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -90,6 +91,7 @@ private fun devices(backend: AudioBackend) {
     check("devices() returns at least one device", devices.isNotEmpty())
     check("every device has a non-blank name", devices.all { it.name.isNotBlank() })
     check("exactly one device is the default", devices.count { it.isDefault } == 1)
+    check("the default device is listed first", devices.firstOrNull()?.isDefault == true)
     check("defaultDevice() agrees with the list", backend.defaultDevice()?.isDefault == true)
 }
 
@@ -218,6 +220,11 @@ private fun mixer(backend: AudioBackend) {
         streams.firstOrNull { it.isOurs }
             ?.takeIf { Capability.STREAM_CONTROL in mixer.capabilities }
             ?.let { mine -> writeOurOwnRow(mixer, mine) }
+        aVolumePerStream(backend, mixer, ours)
+        val rows = mixer.streams().count { it.isOurs }
+        closeWhileOpening { backend.createSink(SinkConfig(applicationName = APP)) }
+        Thread.sleep(300)
+        check("a sink closed while it opens leaves no row behind", mixer.streams().count { it.isOurs } == rows)
         // Everybody else's rows are read and never written: a diagnostic that
         // quietly changed the volume of whatever the tester had playing would
         // be an unpleasant surprise on a machine that is not ours.
@@ -254,6 +261,50 @@ private fun writeOurOwnRow(mixer: VolumeMixer, mine: AudioStream) {
         "restoreAll puts our own row back where it was",
         back != null && abs(back.volume - mine.volume) < 0.01f && back.muted == mine.muted,
     )
+}
+
+/**
+ * Two streams of one process, each at its own volume.
+ *
+ * Read off the mixer rather than asked of the sinks, because a sink answers
+ * with what it was told and not with what the system plays it at.
+ */
+private fun aVolumePerStream(backend: AudioBackend, mixer: VolumeMixer, first: AudioSink) {
+    fun ourRows() = mixer.streams().filter { it.isOurs }.associate { it.id to it.volume }
+    first.setVolume(QUIET_VOLUME)
+    Thread.sleep(300)
+    val before = ourRows()
+    val second = backend.createSink(SinkConfig(applicationName = APP, mediaRole = MediaRole.EVENT))
+    try {
+        val format = AudioFormat(48_000, 2)
+        second.open(format)
+        second.setVolume(1f)
+        val silence = ByteArray(format.sampleRate / 4 * format.bytesPerFrame)
+        second.write(silence, 0, silence.size)
+        Thread.sleep(300)
+        val both = ourRows()
+        check("a second stream has a row of its own", both.size == before.size + 1)
+        if (backend.name == "wasapi") {
+            // The other two platforms have this from the server, or have no mixer.
+            ourRows().keys.forEach { mixer.setMuted(it, true) }
+            backend.createSink(SinkConfig(applicationName = APP)).use { third ->
+                third.open(format)
+                check("a stream that opens in a muted application is muted", mixer.streams().filter { it.isOurs }.all { it.muted })
+            }
+            both.keys.forEach { mixer.setMuted(it, false) }
+        }
+        check(
+            "a second stream leaves the first one's volume alone",
+            before.isNotEmpty() && before.all { (id, volume) -> both[id]?.let { abs(it - volume) < 0.01f } == true },
+        )
+    } catch (e: Throwable) {
+        check("a second stream opens beside the first (${e.message})", false)
+    } finally {
+        runCatching { second.close() }
+    }
+    Thread.sleep(300)
+    check("a stream that was closed leaves the mixer's list", ourRows().keys == before.keys)
+    first.setVolume(1f)
 }
 
 /** A fade at each end, so the check reports on the backend and not on a click. */

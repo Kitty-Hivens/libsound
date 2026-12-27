@@ -126,10 +126,36 @@ internal class PipeWireMixer private constructor(
      * lowering somebody's volume and putting it back would also undo a mute the
      * user set in between.
      */
-    private val originalStreamVolumes = ConcurrentHashMap<Long, Float>()
-    private val originalStreamMutes = ConcurrentHashMap<Long, Boolean>()
-    private val originalDeviceVolumes = ConcurrentHashMap<String, Float>()
-    private val originalDeviceMutes = ConcurrentHashMap<String, Boolean>()
+    private val streamsFound = Found<Long>()
+    private val devicesFound = Found<String>()
+
+    /**
+     * The same for devices this mixer made, kept apart because the record goes
+     * with the device. One that stayed would be put back on whatever carries
+     * the name next, which can be another program's.
+     */
+    private val ownDevicesFound = Found<String>()
+
+    /** Volumes and mutes as they were found, by whatever names the thing they belong to. */
+    private class Found<K : Any> {
+        val volumes = ConcurrentHashMap<K, List<Float>>()
+        val mutes = ConcurrentHashMap<K, Boolean>()
+
+        val size: Int get() = volumes.size + mutes.size
+    }
+
+    /**
+     * Held over each change together with its record, and over the whole of a
+     * restore.
+     *
+     * A restore that emptied the record in the middle of a change would have
+     * that change file the value it was replacing as the original, and the real
+     * one would be gone. So [restoreAll] waits for the change already under way,
+     * and [close] with it: a moment on a graph that answers, and the two seconds
+     * a change gives one that does not. A change that queued up behind it finds
+     * the mixer closed and writes nothing.
+     */
+    private val changes = ReentrantLock()
 
     private val handlers = CopyOnWriteArrayList<(StreamEvent) -> Unit>()
 
@@ -198,24 +224,24 @@ internal class PipeWireMixer private constructor(
      * this cannot do is tell that case apart from a stream that has gone, which
      * is the same false either way.
      */
-    override fun setVolume(id: StreamId, volume: Float): Boolean {
-        val serial = serialOf(id) ?: return false
-        val before = registry.streamSettings(serial)?.volume ?: return false
-        if (!registry.setStreamProps(serial, volume.coerceIn(0f, 1f), null)) return false
+    override fun setVolume(id: StreamId, volume: Float): Boolean = changes.withLock {
+        val serial = serialOf(id) ?: return@withLock false
+        val before = registry.streamSettings(serial)?.channelVolumes ?: return@withLock false
+        if (!registry.setStreamProps(serial, volume.coerceIn(0f, 1f), null)) return@withLock false
         // After the write and only on success: a record of a change that did
         // not happen is a restore that moves something this process never
         // touched.
-        originalStreamVolumes.putIfAbsent(serial, before)
-        return true
+        streamsFound.volumes.putIfAbsent(serial, before)
+        true
     }
 
     /** As [setVolume], refused for the same reasons and recorded the same way. */
-    override fun setMuted(id: StreamId, muted: Boolean): Boolean {
-        val serial = serialOf(id) ?: return false
-        val before = registry.streamSettings(serial)?.muted ?: return false
-        if (!registry.setStreamProps(serial, null, muted)) return false
-        originalStreamMutes.putIfAbsent(serial, before)
-        return true
+    override fun setMuted(id: StreamId, muted: Boolean): Boolean = changes.withLock {
+        val serial = serialOf(id) ?: return@withLock false
+        val before = registry.streamSettings(serial)?.muted ?: return@withLock false
+        if (!registry.setStreamProps(serial, null, muted)) return@withLock false
+        streamsFound.mutes.putIfAbsent(serial, before)
+        true
     }
 
     override fun moveTo(id: StreamId, device: DeviceId): Boolean {
@@ -227,19 +253,24 @@ internal class PipeWireMixer private constructor(
     }
 
     /** As [setVolume], on the speaker everything plays through rather than one row. */
-    override fun setDeviceVolume(device: DeviceId, volume: Float): Boolean {
-        val before = registry.deviceSettings(device.value)?.volume ?: return false
-        if (!registry.setDeviceProps(device.value, volume.coerceIn(0f, 1f), null)) return false
-        originalDeviceVolumes.putIfAbsent(device.value, before)
-        return true
+    override fun setDeviceVolume(device: DeviceId, volume: Float): Boolean = changes.withLock {
+        if (closed.get()) return@withLock false
+        val before = registry.deviceSettings(device.value)?.channelVolumes ?: return@withLock false
+        if (!registry.setDeviceProps(device.value, volume.coerceIn(0f, 1f), null)) return@withLock false
+        recordFor(device).volumes.putIfAbsent(device.value, before)
+        true
     }
 
+    private fun recordFor(device: DeviceId): Found<String> =
+        if (device.value in registry.createdSinkNames()) ownDevicesFound else devicesFound
+
     /** As [setDeviceVolume], and answering for the same reasons. */
-    override fun setDeviceMuted(device: DeviceId, muted: Boolean): Boolean {
-        val before = registry.deviceSettings(device.value)?.muted ?: return false
-        if (!registry.setDeviceProps(device.value, null, muted)) return false
-        originalDeviceMutes.putIfAbsent(device.value, before)
-        return true
+    override fun setDeviceMuted(device: DeviceId, muted: Boolean): Boolean = changes.withLock {
+        if (closed.get()) return@withLock false
+        val before = registry.deviceSettings(device.value)?.muted ?: return@withLock false
+        if (!registry.setDeviceProps(device.value, null, muted)) return@withLock false
+        recordFor(device).mutes.putIfAbsent(device.value, before)
+        true
     }
 
     /**
@@ -289,7 +320,8 @@ internal class PipeWireMixer private constructor(
      * when [restoreAll] runs without it having been removed.
      *
      * [channels] is honoured or the call is refused, never narrowed, and the
-     * positions travel with it wherever the graph has a name for every one.
+     * positions travel with it wherever the graph has a name for every one. A
+     * [name] some device already has is refused as well.
      */
     override fun createVirtualSink(name: String, channels: Int): DeviceId? {
         if (closed.get() || name.isBlank()) return null
@@ -312,7 +344,42 @@ internal class PipeWireMixer private constructor(
     private fun safeInRule(name: String): Boolean =
         name.isNotBlank() && name.all { it.isLetterOrDigit() || it == '_' || it == '.' || it == '-' }
 
-    override fun removeVirtualSink(id: DeviceId): Boolean = registry.removeNullSink(id.value)
+    override fun removeVirtualSink(id: DeviceId): Boolean = changes.withLock {
+        if (closed.get()) return@withLock false
+        leaveAsFound(listOf(id.value))
+        registry.removeNullSink(id.value)
+    }
+
+    /**
+     * Put back the volume and the mute of devices made here that are about to
+     * go, and forget them.
+     *
+     * The session manager keeps both under a device's name and hands them to
+     * the next one that has it, in this run or in a later one, so a bus turned
+     * down and removed would come back turned down. It hears of a change after
+     * the graph has answered for it, asks for the new values itself and tells
+     * nobody when it has them, and a device that goes before that takes the
+     * change with it. Hence the pause, which nothing announces the end of.
+     */
+    private fun leaveAsFound(names: List<String>) {
+        var wrote = false
+        names.forEach { name ->
+            val volumes = ownDevicesFound.volumes.remove(name)
+            val muted = ownDevicesFound.mutes.remove(name)
+            if (volumes == null && muted == null) return@forEach
+            if (registry.restoreDevice(name, volumes, muted)) {
+                wrote = true
+            } else {
+                log.info("the graph did not undo the volume and mute of {} before its removal", name)
+            }
+        }
+        if (!wrote) return
+        try {
+            Thread.sleep(REMEMBER_MILLIS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
 
     /**
      * One device playing what several play, for as long as this mixer lasts.
@@ -339,11 +406,15 @@ internal class PipeWireMixer private constructor(
      * travel inside a rule and one with a quote in it would be read as more
      * rule than was meant. The length ceiling applies to the name this makes
      * and not to the devices it names, which the graph named already and which
-     * are routinely longer than any ceiling worth setting.
+     * are routinely longer than any ceiling worth setting. A [name] some device
+     * already has is refused as well, as it is in [createVirtualSink].
      */
     override fun combineSinks(name: String, devices: List<DeviceId>): DeviceId? {
         if (closed.get() || devices.isEmpty()) return null
         if (!plain(name) || devices.any { !safeInRule(it.value) }) return null
+        // The rule takes any name and selects what matches, so a device that is
+        // not there would be missing from the result without a word.
+        if (!registry.devices(StreamDirection.PLAYBACK).map { it.id }.containsAll(devices)) return null
         if (!registry.createCombinedSink(name, devices.map { it.value })) return null
         // No count to check against. The interface names none for a combined
         // sink, so refusing one the module laid out differently would invent a
@@ -373,7 +444,7 @@ internal class PipeWireMixer private constructor(
      */
     private fun awaitDevice(name: String, channels: Int?): DeviceId? {
         val deadline = System.nanoTime() + APPEAR_TIMEOUT_NANOS
-        while (System.nanoTime() < deadline) {
+        while (registry.isConnected && System.nanoTime() < deadline) {
             val laid = registry.deviceChannels(name)
             if (laid != null) {
                 if (channels == null || laid == channels) return DeviceId(name)
@@ -407,36 +478,55 @@ internal class PipeWireMixer private constructor(
      * set on them, and both ends of it are here: devices this process created
      * go first, then the volumes and mutes. Card profiles and ports are the
      * step in between and this mixer does not set them.
-     *
-     * Each entry is taken out of the record before it is applied, so a restore
-     * that fails is not a restore to try again for the life of the process.
      */
-    override fun restoreAll() {
-        val streamVolumes = drain(originalStreamVolumes)
-        val streamMutes = drain(originalStreamMutes)
-        val deviceVolumes = drain(originalDeviceVolumes)
-        val deviceMutes = drain(originalDeviceMutes)
-        // Devices this process made go first, which is the contract's own
-        // order: a volume put back onto a sink that is about to vanish is
-        // applied to nothing.
+    override fun restoreAll(): Unit = changes.withLock {
         val made = registry.createdSinkNames()
-        made.forEach { ignoringFailure { registry.removeNullSink(it) } }
-        val total = made.size + streamVolumes.size + streamMutes.size + deviceVolumes.size + deviceMutes.size
-        if (total == 0) return
+        val total = made.size + streamsFound.size + devicesFound.size + ownDevicesFound.size
+        if (total == 0) return@withLock
         log.info("restoring {} setting(s) this process changed", total)
-        streamVolumes.forEach { (serial, volume) ->
-            ignoringFailure { registry.setStreamProps(serial, volume, null) }
+        leaveAsFound(made)
+        made.forEach { registry.removeNullSink(it) }
+        // What is left here belonged to a combined device whose module took
+        // itself down.
+        ownDevicesFound.volumes.clear()
+        ownDevicesFound.mutes.clear()
+        undo(streamsFound.volumes, "the volume of stream", ::streamCanAnswer, registry::restoreStreamVolumes)
+        undo(streamsFound.mutes, "the mute of stream", ::streamCanAnswer) { serial, muted ->
+            registry.setStreamProps(serial, null, muted)
         }
-        streamMutes.forEach { (serial, muted) ->
-            ignoringFailure { registry.setStreamProps(serial, null, muted) }
+        undo(devicesFound.volumes, "the volume of device", { true }) { name, volumes ->
+            registry.restoreDevice(name, volumes, null)
         }
-        deviceVolumes.forEach { (name, volume) ->
-            ignoringFailure { registry.setDeviceProps(name, volume, null) }
-        }
-        deviceMutes.forEach { (name, muted) ->
-            ignoringFailure { registry.setDeviceProps(name, null, muted) }
+        undo(devicesFound.mutes, "the mute of device", { true }) { name, muted ->
+            registry.restoreDevice(name, null, muted)
         }
     }
+
+    /**
+     * Put back what [records] holds, and forget each value the graph has taken.
+     *
+     * A refusal is logged and its record stays, so the next [restoreAll] asks
+     * again. A headset that is off when a video ends comes back later, and what
+     * it was set to before is known to nobody else. Only what cannot come back,
+     * by [canAnswerLater], is forgotten without having been restored.
+     */
+    private fun <K : Any, V : Any> undo(
+        records: ConcurrentHashMap<K, V>,
+        what: String,
+        canAnswerLater: (K) -> Boolean,
+        putBack: (K, V) -> Boolean,
+    ) {
+        records.forEach { (key, found) ->
+            if (putBack(key, found) || !canAnswerLater(key)) {
+                records.remove(key)
+            } else {
+                log.info("the graph did not undo {} {}", what, key)
+            }
+        }
+    }
+
+    /** False once the graph has let a stream go, whose serial it gives to nothing else. */
+    private fun streamCanAnswer(serial: Long): Boolean = registry.streamSettings(serial) != null
 
     /**
      * The three events the contract asks for, worked out from the one the graph
@@ -632,12 +722,6 @@ internal class PipeWireMixer private constructor(
         return PulseStreamHandle.parse(id)?.index?.toLong()
     }
 
-    private fun <K, V> drain(from: ConcurrentHashMap<K, V>): List<Pair<K, V>> {
-        val taken = from.entries.map { it.key to it.value }
-        taken.forEach { from.remove(it.first) }
-        return taken
-    }
-
     /**
      * Compare the graph against what it was and tell everybody what moved.
      *
@@ -691,6 +775,13 @@ internal class PipeWireMixer private constructor(
         /** How long a device just made has to appear before it is taken back. */
         private const val APPEAR_TIMEOUT_NANOS = 5_000_000_000L
         private const val APPEAR_POLL_MILLIS = 25L
+
+        /**
+         * How long the session manager is given to take in what a device was
+         * put back to: a round trip of its own and a moment with nothing else
+         * to do, on a machine that may be busy.
+         */
+        private const val REMEMBER_MILLIS = 100L
 
         /**
          * Open a connection of this mixer's own, or null where no graph

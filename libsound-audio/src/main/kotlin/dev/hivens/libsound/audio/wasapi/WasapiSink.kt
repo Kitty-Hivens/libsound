@@ -14,6 +14,7 @@ import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -46,11 +47,26 @@ internal class WasapiSink(
     private val enumerator: MemorySegment,
     private val config: SinkConfig,
     private val baseCapabilities: Capabilities,
+    /** The rows of the backend this sink came from. */
+    private val rows: WasapiRows,
 ) : AudioSink {
 
     private val log = LoggerFactory.getLogger("libsound.Wasapi")
 
     private val closed = AtomicBoolean(false)
+
+    /**
+     * The audio session this sink plays in, and nothing else does.
+     *
+     * A volume on Windows belongs to a session rather than to a stream. A
+     * client that names none joins the one session its process has by default,
+     * and there every stream is at the level set last: a notification opening
+     * at full put the music back to full with it. The name and the icon belong
+     * to the session as well.
+     *
+     * One for the life of the sink, so a reopen comes back to the same row.
+     */
+    private val sessionId = UUID.randomUUID().toString()
 
     /**
      * Held whenever a pointer below is dereferenced, and not merely while one
@@ -189,9 +205,30 @@ internal class WasapiSink(
             )
         }
         com.ensureComOnThisThread()
+        // Asked before the lock below is taken, since it is asked of the others
+        // under theirs, and before the session that may know is let go of.
+        val muted = if (isOpen) isMuted() else rows.areMuted()
         releaseInterfaces()
         positionBase = 0
+        holdEnumerator()
 
+        try {
+            openHeld(format, muted)
+        } finally {
+            com.release(enumerator)
+        }
+    }
+
+    /**
+     * Keeps the enumerator for the length of an open. A backend that closes
+     * meanwhile lets go of its own reference, having closed this sink first.
+     */
+    private fun holdEnumerator() = synchronized(interfaceLock) {
+        if (closed.get()) throw AudioException("sink is closed")
+        com.method(enumerator, WasapiAbi.ADD_REF, WasapiShapes.SELF).invokeExact(enumerator) as Int
+    }
+
+    private fun openHeld(format: AudioFormat, muted: Boolean) {
         Arena.ofConfined().use { call ->
             // Every interface taken on the way to a published sink, so that a
             // failure anywhere below gives all of it back. COM has no scope and
@@ -221,6 +258,10 @@ internal class WasapiSink(
                 )
 
                 synchronized(interfaceLock) {
+                    // Asked again under the lock a close takes. One that ran
+                    // since the first line found nothing to release, and would
+                    // leave this stream playing with nobody to end it.
+                    if (closed.get()) throw AudioException("sink is closed")
                     // Read before the fields are published, because both of
                     // these throw and what they would leave behind is a sink
                     // holding interfaces it has not taken ownership of yet.
@@ -258,6 +299,8 @@ internal class WasapiSink(
                     // released them out from under both.
                     nameTheSession(call)
                     applyVolumeLocked()
+                    if (muted) muteLocked()
+                    rows.join(this)
                     // The contract's first rule: open starts the device.
                     hr(callClient(WasapiAbi.CLIENT_START), "IAudioClient::Start")
                     running = true
@@ -461,6 +504,7 @@ internal class WasapiSink(
         if (!closed.compareAndSet(false, true)) return
         ignoringFailure {
             com.ensureComOnThisThread()
+            rows.leave(this, isMuted())
             synchronized(interfaceLock) {
                 if (running && client.address() != 0L) callClient(WasapiAbi.CLIENT_STOP)
             }
@@ -579,7 +623,7 @@ internal class WasapiSink(
             WasapiShapes.CLIENT_INITIALIZE,
         ).invokeExact(
             audioClient, WasapiAbi.SHAREMODE_SHARED, flags,
-            duration, 0L, wfx, MemorySegment.NULL,
+            duration, 0L, wfx, WasapiCom.guid(call, sessionId),
         ) as Int
         if (result == WasapiAbi.AUDCLNT_E_UNSUPPORTED_FORMAT) {
             throw AudioException("the audio engine refused $format even with AUTOCONVERTPCM")
@@ -714,6 +758,27 @@ internal class WasapiSink(
                 WasapiShapes.FLOAT_CONTEXT,
             ).invokeExact(volume, volumeValue, MemorySegment.NULL) as Int
         }.onFailure { log.debug("SetMasterVolume failed: {}", it.message) }
+    }
+
+    /** Whether a person has muted this sink's row. False where there is none. */
+    fun isMuted(): Boolean = synchronized(interfaceLock) {
+        val volume = simpleVolume
+        if (volume.address() == 0L) return false
+        Arena.ofConfined().use { call ->
+            val out = call.allocate(ValueLayout.JAVA_INT)
+            val result = com.method(volume, WasapiAbi.VOLUME_GET_MUTE, WasapiShapes.OUT).invokeExact(volume, out) as Int
+            result == WasapiAbi.S_OK && out.get(ValueLayout.JAVA_INT, 0) != 0
+        }
+    }
+
+    /** Caller holds [interfaceLock]. */
+    private fun muteLocked() {
+        val volume = simpleVolume
+        if (volume.address() == 0L) return
+        runCatching {
+            com.method(volume, WasapiAbi.VOLUME_SET_MUTE, WasapiShapes.INT_OUT)
+                .invokeExact(volume, 1, MemorySegment.NULL) as Int
+        }.onFailure { log.debug("SetMute failed: {}", it.message) }
     }
 
     private fun releaseInterfaces() {

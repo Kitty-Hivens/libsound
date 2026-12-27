@@ -3,6 +3,144 @@
 All notable changes to libsound will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Fixed
+- A libpulse sink or source that was never given a volume leaves the slider in
+  the desktop's mixer alone. Every `open` sent the default of 1.0 as though it
+  had been asked for, so a person who had turned an application down found it at
+  full again on the next stream, and the server remembered the full one. A
+  volume that was set is still sent at every open.
+- `setVolume` on the JavaSound fallback works for every shape and for capture.
+  It went through the JDK's own gain, which exists for output of eight or
+  sixteen bits in one or two channels and nowhere else. A capture line never has
+  one, so a source turned down to nothing went on handing back the room at full
+  level while `volume()` answered zero, and that fallback is the only capture on
+  Windows and macOS. The volume is applied to the samples here now, and zero is
+  silence rather than 80 dB down.
+- Recording one application never turns into recording the microphone. With
+  WirePlumber 0.5 a stream that could not be linked to was traded for the default
+  input: one that had ended before the open, on the libpulse backend, and one
+  playing encoded audio, on the native one. The recording is refused now, or its
+  read throws `AudioException`. A level meter is a recording of the same kind and
+  follows the same rule. PulseAudio and WirePlumber 0.4 refused already.
+- A stream on PipeWire that the server has ended fails its reads and writes. A
+  parked call waited for ever where the application being recorded had quit or
+  the daemon had restarted. It throws `AudioException` with the server's reason,
+  as the libpulse backend does. A sink or a source can be opened again, but for a
+  recording of one application, whose stream is gone for good. `writableFrames`
+  offers room so that a consumer that asks before it writes meets the exception
+  too, and an `open` whose stream the server ends throws at once and with the
+  reason, where it took three seconds to say that the stream had not connected.
+- Capture over libpulse has its volume before it starts, so the first fragments
+  are at the level asked for.
+- `VolumeMixer.restoreAll` and `close` put a volume back channel by channel, on
+  both Linux mixers. One number was recorded, the loudest channel held to 100
+  percent, so a balance came back level and an application raised above 100 came
+  back at 100, and the server remembered that.
+- The libpulse mixer puts a device back to the volume, the mute and the port it
+  had when they were changed. It put back what it had seen when it was opened, so
+  speakers somebody had turned down since came back loud.
+- A volume and a mute go back on the port they were found on, and on no other, on
+  the libpulse mixer. Headphones turned down after `setDevicePort` had chosen them
+  stayed that way, because by then the port was the speakers again. A value found
+  on a port that is not in use at the restore is kept for a later one, and nothing
+  is played through that port to reach it.
+- A volume changed before `setCardProfile` is not lost when the libpulse mixer
+  closes. On PipeWire the devices of a profile come back a moment after the
+  profile does, and the restore asked before they were there. It waits for them,
+  up to three seconds.
+- A restore the server refused is logged and tried again by the next
+  `restoreAll`, on both Linux mixers. A headset that was off at that moment kept
+  the lowered volume for good.
+- A device made by `createVirtualSink` or `combineSinks` on the native mixer has
+  its volume and its mute put back before it is removed. The session manager
+  remembers both by the device's name, so a bus that was turned down or muted at
+  the end of one run came up quiet or silent in the next, and so did another
+  program's device of that name. A later `restoreAll` could also change the volume
+  of such a device, which this process had never touched.
+- An application turned down the moment it appears does not go silent at the next
+  `restoreAll` on the libpulse mixer. pipewire-pulse lists a stream before it knows
+  the volume, and the zero it answers until then was recorded as the volume to go
+  back to.
+- The libpulse mixer takes away only devices of its own. pipewire-pulse gives the
+  number of a module that is gone to the next one that is loaded, so a virtual
+  sink somebody had removed cost somebody else theirs at the next `restoreAll` or
+  `close`. A `removeVirtualSink` the server did not carry out is tried again too.
+- A volume changed while `restoreAll` runs can no longer take the place of the
+  value to be restored, on the native mixer, and neither can a card profile on
+  the libpulse one. On both, a change still waiting its turn when the mixer closes
+  is refused. It was made after everything had been put back, and an application
+  lowered by a fade stayed low for good. `createVirtualSink` on the libpulse one
+  answers null then, where it left a device behind that nobody would remove.
+- `VolumeMixer.moveTo` on the native mixer answers false for a device that is not
+  there or only records. It answered true, and the stream went to the default
+  device. The same goes for a recording and a device that plays as well, and for a
+  stream that asks not to be moved, which stayed where it was. A recording of one
+  application is such a stream, and one that had been moved could be ended by the
+  device of that move going away.
+- `createVirtualSink` and `combineSinks` answer null for a name that is taken, on
+  both Linux mixers. They handed back an id that could reach somebody else's
+  device. On PulseAudio the same goes for a name the server would change.
+  `combineSinks` on the native mixer also answers null when one of its devices is
+  not there, where it left it out in silence.
+- The volume and the mute of a device made by `createVirtualSink` on the native
+  mixer are heard by whoever records it. They showed in every mixer and changed
+  nothing. A recording of a bus that was turned down gets quieter by that much.
+- `setDefaultDevice` on the native mixer works for a device with a quote or a
+  backslash in its name.
+- After the sound server goes, the native backend and mixer list nothing instead
+  of their last state, and the mixer reports its rows as gone. A change under way
+  answers false and `createVirtualSink` null right then, where they waited two
+  and five seconds. There is no reconnect, so both have to be opened again.
+- The default device comes first in the device lists on libpulse, WASAPI and
+  CoreAudio, as `AudioBackend` says.
+- A desktop learns when a player starts or stops listening for commands.
+  `CanControl` and the player's other `Can` properties answer whether a handler is
+  registered, and a desktop has usually asked before `open` returns, so Plasma
+  and Quickshell could keep every button dead for the life of the player, and
+  GNOME could leave the player out. The first handler and the last one to go now
+  announce what changed, and the guide registers the handler before the first
+  state.
+- A desktop that reads a player while it publishes no longer goes back to the
+  state before. An answer built from the old state could leave after the signal
+  with the new one, and since a publish sends only what differs, the widget could
+  show a stopped player with no title until the next track.
+- A property the desktop set is in the next publish even where the player kept
+  its old value. A player that answered a request for full volume with the level
+  it already had sent nothing, and the slider stayed where it had been dragged.
+- `SessionReader` no longer starts a player that is not running. The bus launches
+  the owner of a name that has a service file, so `control` on a player that had
+  been closed brought it back and answered true. It answers false now.
+- Setting `Fullscreen` on a player with no handler registered is refused. It was
+  answered with success and went nowhere.
+- The Windows mixer lets go of a session whose last stream has closed, and
+  reports it as gone. An application that quit stayed in the list as though it
+  were paused, for as long as the mixer was open.
+- The Windows mixer announces every session that appears. Of two that came
+  together it reported one, and nothing at all before the list had been read once.
+  A volume it could not put back is logged and tried again by the next
+  `restoreAll`.
+- Every stream on Windows has a volume and a row of its own. Windows keeps both
+  for a session, and every sink of a process played in the one it has by
+  default: setting one stream's volume set them all, and a stream that opened
+  put the others back to full. Where a person has muted all of them, the next one
+  opens muted.
+- Closing a sink or a source from another thread while it opens no longer leaves
+  a stream behind that nobody can end, and for a source that is an open
+  microphone. PulseAudio, Windows, macOS and the JavaSound fallback had it. On
+  PipeWire the open could throw `IllegalStateException` instead, and on PulseAudio
+  it could return as though there were a stream. An `open` that a close overtakes
+  throws `AudioException`, as it promises.
+
+### Changed
+- The documentation of `LatencyProfile` says what a short profile costs the rest
+  of the desktop. PipeWire runs a device at the shortest quantum any running
+  stream asks for, so `LOW` and `LOWEST` shorten it for every application playing
+  there, where the text said they could not. `AudioStream.volume` is documented
+  as the linear amplitude it is, with the conversion to the number a Linux mixer
+  shows.
+
 ## [0.4.2] - 2026-12-27
 
 ### Fixed

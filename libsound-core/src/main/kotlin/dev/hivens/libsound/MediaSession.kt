@@ -84,9 +84,12 @@ public data class TrackMetadata(
  * Published as a unit means every field, every time. A field left out of a
  * later state is not carried over from the last one, it is that field's
  * default, and for [loop], [shuffle] and [fullscreen] the default is absent.
- * Where the platform can say so, which today is MPRIS, the desktop is told the
- * player no longer has the property and the button drawn from it goes away.
  * Build each state from the one before it rather than from scratch.
+ *
+ * Absent keeps a control from being drawn, and does not reliably take back one
+ * that was. On MPRIS a property that leaves is announced as changed with no
+ * value, and a desktop that looks again finds none. Plasma and shells built on
+ * Quickshell do look, and keep the value and the button they had.
  */
 public data class SessionState(
     /** Playing, paused or stopped, which is what a widget draws its button from. */
@@ -361,11 +364,11 @@ public interface MediaSession : AutoCloseable {
      * unsubscribes and is idempotent.
      *
      * Register before the first [publish] if the desktop is meant to offer
-     * transport controls. MPRIS answers `CanControl` from whether anything is
-     * listening at all, and the specification treats that property as one which
-     * does not change, so no notification is emitted when it does: a reader
-     * that asked before the first handler arrived can go on showing dead
-     * buttons for the life of the session.
+     * transport controls. MPRIS answers `CanControl` and every other `Can`
+     * property of the player from whether anything is listening at all. A
+     * desktop is told when that changes, but the specification calls `CanControl` a property
+     * that does not, and a reader that takes it at its word keeps the first
+     * answer it got.
      */
     public fun onCommand(handler: (SessionCommand) -> Unit): () -> Unit
 

@@ -197,6 +197,62 @@ class PulseMixerTest {
     }
 
     @Test
+    fun `a stream goes back with its balance, and as loud as it was above full`() {
+        // A row in a desktop's mixer goes past 100 percent and has a slider for
+        // each channel. The one number a stream is listed with here has
+        // neither, so a restore made from it would flatten both.
+        val row = PulseRow.playing(appName)
+        row.moveChannelsTo(85196, 32768)
+
+        mixer!!.setVolume(checkNotNull(ours()).id, 0.5f) shouldBe true
+        // Half of full on the linear scale, on the server's cubic one.
+        row.channelsShouldSettleAt(52016, 52016)
+
+        mixer!!.restoreAll()
+        row.channelsShouldSettleAt(85196, 32768)
+    }
+
+    @Test
+    fun `a stream somebody has at zero goes back to zero`() {
+        // Which looks like one whose volume the server does not know yet, and
+        // left out for that it would stay as loud as the mixer made it.
+        val row = PulseRow.playing(appName)
+        row.moveChannelsTo(0, 0)
+        try {
+            mixer!!.setVolume(checkNotNull(ours()).id, 0.5f) shouldBe true
+            row.channelsShouldSettleAt(52016, 52016)
+
+            mixer!!.restoreAll()
+            row.channelsShouldSettleAt(0, 0)
+        } finally {
+            // PulseAudio, and WirePlumber up to 0.5.14, remember it for every
+            // stream that plays music, and the next one would start silent.
+            row.moveChannelsTo(65536, 65536)
+        }
+    }
+
+    @Test
+    fun `a stream that has ended is not asked about at every restore`() {
+        // What a server refuses is kept for the next restore, and a stream that
+        // has ended will be refused for ever: its number is not given out again.
+        val counted = checkNotNull(PulseMixer.openOrNull("libsound mixer ended test") as? PulseMixer)
+        try {
+            val id = checkNotNull(counted.streams().firstOrNull { it.applicationName == appName }).id
+            counted.setVolume(id, 0.4f) shouldBe true
+            checkNotNull(sink).close()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (counted.streams().any { it.id == id } && System.nanoTime() < deadline) Thread.sleep(20)
+
+            counted.restoreAll()
+            val before = counted.roundTripsSoFar()
+            counted.restoreAll()
+            counted.roundTripsSoFar() shouldBe before
+        } finally {
+            counted.close()
+        }
+    }
+
+    @Test
     fun `a new stream reaches a subscriber`() {
         val appeared = CountDownLatch(1)
         mixer!!.onStreamsChanged { if (it is StreamEvent.Appeared || it is StreamEvent.Changed) appeared.countDown() }

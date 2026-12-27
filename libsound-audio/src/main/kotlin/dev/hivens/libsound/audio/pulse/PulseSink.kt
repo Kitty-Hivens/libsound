@@ -93,7 +93,11 @@ internal class PulseSink(
      */
     private val closed = AtomicBoolean(false)
 
-    /** Guards the stream pointer swap so a disconnect can happen exactly once. */
+    /**
+     * Guards the stream pointer swap so a disconnect can happen exactly once,
+     * and what an open leaves beside the stream against a close that runs
+     * meanwhile.
+     */
     private val streamLock = Any()
 
     /** Last real playhead reading, held so a failed query cannot report zero. */
@@ -114,8 +118,15 @@ internal class PulseSink(
     @Volatile
     private var framesWritten = 0L
 
+    /**
+     * The volume last set, or null until somebody sets one.
+     *
+     * Kept apart from full, because the server hands a new stream the volume a
+     * person left this application at, and sending a full nobody asked for
+     * would put their slider back up at every open.
+     */
     @Volatile
-    private var volumeValue = 1f
+    private var volumeValue: Float? = null
 
     /**
      * Times the server ran out of audio to play since the last [open].
@@ -324,22 +335,35 @@ internal class PulseSink(
                     }
                     pulse.await()
                 }
+                // Asked again under the lock a close takes. One that ran since the
+                // first line found no stream to disconnect, and would leave this
+                // one playing with nobody to end it.
+                if (closed.get()) {
+                    lib.handle("pa_stream_disconnect").invokeExact(fresh) as Int
+                    lib.handle("pa_stream_unref").invokeExact(fresh) as Unit
+                    throw AudioException("sink is closed")
+                }
                 stream = fresh
             } finally {
                 pulse.unlock()
             }
         }
 
-        openFormat = format
         val granted = grantedTlengthBytes() ?: tlength
         grantedNanos = format.nanosFor(format.framesIn(granted.toLong()))
-        val arena = Arena.ofShared()
-        scratchArena?.let { ignoringFailure { it.close() } }
-        scratchArena = arena
-        // Sized from what the server granted rather than what was asked for,
-        // and floored: at five milliseconds the request is under a kilobyte,
-        // and a scratch that small turns one write into a hundred copies.
-        scratch = arena.allocate(maxOf(granted, MIN_SCRATCH_BYTES).toLong(), 8)
+        synchronized(streamLock) {
+            // A close that has been here already cleared both, and set now they
+            // would stay behind on a closed sink.
+            if (closed.get()) throw AudioException("sink is closed")
+            openFormat = format
+            val arena = Arena.ofShared()
+            scratchArena?.let { ignoringFailure { it.close() } }
+            scratchArena = arena
+            // Sized from what the server granted rather than what was asked for,
+            // and floored: at five milliseconds the request is under a kilobyte,
+            // and a scratch that small turns one write into a hundred copies.
+            scratch = arena.allocate(maxOf(granted, MIN_SCRATCH_BYTES).toLong(), 8)
+        }
 
         awaitTimingInfo()
         // Attempted here as well as on the first write, so a consumer reading
@@ -349,6 +373,9 @@ internal class PulseSink(
         // The contract's first rule: open starts the device.
         cork(false)
         applyVolume()
+        // A close since then took the stream with it, and an open that returned
+        // would say there is one.
+        if (closed.get()) throw AudioException("sink is closed")
         // A profile is a request and the graph's quantum is a floor under it,
         // so what was granted is worth one line: a consumer that asked for five
         // milliseconds on a desktop nobody configured for audio work gets
@@ -484,7 +511,7 @@ internal class PulseSink(
         applyVolume()
     }
 
-    override fun volume(): Float = volumeValue
+    override fun volume(): Float = volumeValue ?: 1f
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -497,10 +524,12 @@ internal class PulseSink(
         if (overflows.get() > 0) {
             log.debug("the server refused audio {} time(s): a producer wrote past what write returned", overflows.get())
         }
-        scratchArena?.let { ignoringFailure { it.close() } }
-        scratchArena = null
-        scratch = MemorySegment.NULL
-        openFormat = null
+        synchronized(streamLock) {
+            scratchArena?.let { ignoringFailure { it.close() } }
+            scratchArena = null
+            scratch = MemorySegment.NULL
+            openFormat = null
+        }
     }
 
     // -- internals -----------------------------------------------------------
@@ -589,6 +618,7 @@ internal class PulseSink(
     }
 
     private fun applyVolume() {
+        val volume = volumeValue ?: return
         val format = openFormat ?: return
         pulse.locked {
             val current = stream
@@ -600,7 +630,7 @@ internal class PulseSink(
                 // hand-filled pa_cvolume cannot disagree with a layout it did
                 // not write, but it can disagree with a scale it did not choose.
                 val level = lib.handle("pa_sw_volume_from_linear")
-                    .invokeExact(volumeValue.toDouble()) as Int
+                    .invokeExact(volume.toDouble()) as Int
                 lib.handle("pa_cvolume_set").invokeExact(cvolume, format.channels, level) as MemorySegment
                 val op = lib.handle("pa_context_set_sink_input_volume").invokeExact(
                     pulse.context, index, cvolume, MemorySegment.NULL, MemorySegment.NULL,
