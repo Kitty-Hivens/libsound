@@ -99,6 +99,9 @@ class DBusSymbols private constructor(
             Triple("dbus_message_get_path", ADDR, listOf(ADDR)),
             Triple("dbus_message_get_sender", ADDR, listOf(ADDR)),
             Triple("dbus_message_get_no_reply", I32, listOf(ADDR)),
+            // For a call that must not launch whoever it is addressed to, which
+            // the bus otherwise does for any name with a service file.
+            Triple("dbus_message_set_auto_start", null, listOf(ADDR, I32)),
             // What lets the loop match a reply to the round trip that is waiting
             // for it, so no thread has to block inside libdbus to get one.
             Triple("dbus_message_get_reply_serial", I32, listOf(ADDR)),

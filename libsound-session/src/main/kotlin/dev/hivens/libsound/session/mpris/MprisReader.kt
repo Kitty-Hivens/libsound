@@ -319,8 +319,7 @@ internal class MprisReader private constructor(
                         symbols.appendVariantBoolean(call, it, command.fullscreen)
                     }
             }
-            val message = bus.newCall(call, playerId, Mpris.OBJECT_PATH, iface, member)
-                ?: return@use false
+            val message = playerCall(call, playerId, iface, member) ?: return@use false
             if (argument != null) {
                 val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
                 symbols.handle("dbus_message_iter_init_append").invokeExact(message, iter) as Unit
@@ -569,6 +568,19 @@ internal class MprisReader private constructor(
 
     // -- reads -----------------------------------------------------------------
 
+    /**
+     * A call to a player, which fails where the player is not running.
+     *
+     * Some players install a service file, and the bus starts one of those for
+     * any message addressed to it. A player somebody has just closed would come
+     * back because a widget still holding its name asked it to pause.
+     */
+    private fun playerCall(call: Arena, name: String, iface: String, member: String): MemorySegment? {
+        val message = bus.newCall(call, name, Mpris.OBJECT_PATH, iface, member) ?: return null
+        symbols.handle("dbus_message_set_auto_start").invokeExact(message, 0) as Unit
+        return message
+    }
+
     /** One round trip, counted. */
     private fun ask(message: MemorySegment): MemorySegment? {
         roundTrips.incrementAndGet()
@@ -679,8 +691,7 @@ internal class MprisReader private constructor(
      * the message as it is appended, so the arena can go before it is sent.
      */
     private fun getAllMessage(name: String, iface: String): MemorySegment? = Arena.ofConfined().use { call ->
-        val message = bus.newCall(call, name, Mpris.OBJECT_PATH, Mpris.PROPERTIES_INTERFACE, "GetAll")
-            ?: return null
+        val message = playerCall(call, name, Mpris.PROPERTIES_INTERFACE, "GetAll") ?: return null
         val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
         symbols.handle("dbus_message_iter_init_append").invokeExact(message, iter) as Unit
         symbols.appendString(call, iter, DBusAbi.TYPE_STRING, iface)
@@ -879,8 +890,7 @@ internal class MprisReader private constructor(
         property: String,
         value: (MemorySegment) -> Unit,
     ): Boolean {
-        val message = bus.newCall(call, playerId, Mpris.OBJECT_PATH, Mpris.PROPERTIES_INTERFACE, "Set")
-            ?: return false
+        val message = playerCall(call, playerId, Mpris.PROPERTIES_INTERFACE, "Set") ?: return false
         val iter = call.allocate(DBusAbi.MESSAGE_ITER_LAYOUT)
         symbols.handle("dbus_message_iter_init_append").invokeExact(message, iter) as Unit
         symbols.appendString(call, iter, DBusAbi.TYPE_STRING, iface)
