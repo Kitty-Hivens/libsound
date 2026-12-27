@@ -359,6 +359,9 @@ internal class PipeWireMixer private constructor(
     override fun combineSinks(name: String, devices: List<DeviceId>): DeviceId? {
         if (closed.get() || devices.isEmpty()) return null
         if (!plain(name) || devices.any { !safeInRule(it.value) }) return null
+        // The rule takes any name and selects what matches, so a device that is
+        // not there would be missing from the result without a word.
+        if (!registry.devices(StreamDirection.PLAYBACK).map { it.id }.containsAll(devices)) return null
         if (!registry.createCombinedSink(name, devices.map { it.value })) return null
         // No count to check against. The interface names none for a combined
         // sink, so refusing one the module laid out differently would invent a

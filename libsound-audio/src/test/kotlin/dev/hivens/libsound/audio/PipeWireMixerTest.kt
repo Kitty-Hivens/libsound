@@ -706,6 +706,18 @@ class PipeWireMixerTest {
     }
 
     @Test
+    fun `a combined device is refused where one of the devices it names is not there`() {
+        val mixer = checkNotNull(mixer)
+        val pid = ProcessHandle.current().pid()
+        val there = checkNotNull(mixer.createVirtualSink("libsound_pw_half_a_$pid"))
+        val name = "libsound_pw_half_$pid"
+        mixer.combineSinks(name, listOf(there, DeviceId("libsound_pw_absent_$pid"))) shouldBe null
+        withClue("the graph has a device that was refused") {
+            (name in pactl("list", "sinks", "short")) shouldBe false
+        }
+    }
+
+    @Test
     fun `a name that would change the rule it travels in is refused`() {
         // The device names go inside a rule that selects them, so one carrying
         // a quote would be read as more rule than was meant. Refused rather
