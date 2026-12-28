@@ -115,10 +115,14 @@ internal enum class StreamAnswer {
     TAKEN,
     REFUSED,
 
-    /** The stream is not there any more. */
+    /** The stream is not there any more, as far as the connection knows that was asked. */
     GONE,
 
-    /** The request went out and nothing came back, so it may still be carried out. */
+    /**
+     * The request went out, and nothing came back or nothing shows. It may still
+     * be carried out, and may never be: a program that is stopped does so when it
+     * goes on, and a volume does nothing to encoded audio.
+     */
     NONE,
 }
 
@@ -127,8 +131,14 @@ internal interface StreamTimer : AutoCloseable {
 
     fun nanoTime(): Long
 
-    /** Runs [work] once, after [nanos] and not on the thread that asks. */
+    /** Runs [work] once, after [nanos] and not on the thread that asks. One at a time. */
     fun after(nanos: Long, work: () -> Unit)
+
+    /** Waits on the thread that asks, also on an interrupted one. */
+    fun pause(nanos: Long)
+
+    /** Nothing is begun after this. What is running goes on to its end, and may be what closes this. */
+    override fun close()
 }
 
 /** A thread of its own, started by the first work it is given. */
@@ -148,13 +158,19 @@ internal class StreamThread(private val name: String) : StreamTimer {
         }
     }
 
-    private fun start() = ScheduledThreadPoolExecutor(1) { work -> Thread(work, name).apply { isDaemon = true } }
-        .also { executor = it }
+    override fun pause(nanos: Long) = pauseFor(nanos)
 
+    private fun start() = ScheduledThreadPoolExecutor(1) { work -> Thread(work, name).apply { isDaemon = true } }
+        .also {
+            it.executeExistingDelayedTasksAfterShutdownPolicy = false
+            executor = it
+        }
+
+    /** Without an interrupt, which would reach into the question of a hush and so into the caller's code. */
     override fun close() {
         synchronized(lifecycle) {
             isClosed = true
-            executor?.shutdownNow()
+            executor?.shutdown()
         }
     }
 }

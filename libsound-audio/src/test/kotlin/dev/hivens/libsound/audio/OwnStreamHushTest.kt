@@ -78,6 +78,37 @@ class OwnStreamHushTest {
     }
 
     @Test
+    fun `where a period is shorter than that the next one goes on from there`() {
+        listOf(32, 100, 256).forEach { frames ->
+            val short = OwnStream()
+            val shortName = OwnStreams.newName().also(short::plays)
+            played(short, frames).last() shouldBe 1f
+            listOf(0f, 0.8f, 1f).fold(1f) { from, to ->
+                OwnStreams.turn(shortName, this, to)
+                val samples = listOf(from) + List(2_048 / frames) { played(short, frames) }.flatten()
+                val jump = samples.zipWithNext().maxOf { (one, next) -> abs(next - one) }
+                withClue("in periods of $frames frames, on the way to $to") { jump shouldBeLessThan 0.05f }
+                samples.last() shouldBe to
+                to
+            }
+            short.end()
+        }
+    }
+
+    @Test
+    fun `a level that changes on the way is gone to from where the samples are`() {
+        val short = OwnStream()
+        val shortName = OwnStreams.newName().also(short::plays)
+        OwnStreams.turn(shortName, this, 0f)
+        val down = played(short, 512)
+        OwnStreams.turn(shortName, this, 1f)
+        val up = played(short, 1_024)
+        abs(up.first() - down.last()) shouldBeLessThan 0.05f
+        up.last() shouldBe 1f
+        short.end()
+    }
+
+    @Test
     fun `a sink that opens again in the middle of a hush is not heard between its two streams`() {
         val first = server.open("us", own = name)
         val hush = changes.hush(0f, null) { true }

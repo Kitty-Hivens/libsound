@@ -30,11 +30,26 @@ internal class ModelServer(
 
     val written = mutableListOf<Written>()
 
-    /** How the next write is answered. */
+    /** How a write is answered. */
     var answer = StreamAnswer.TAKEN
+
+    /** How a write to one stream is answered, where that is unlike the others. */
+    val answers = HashMap<StreamId, StreamAnswer>()
+
+    /** Whether it refuses every volume and takes every mute, as PulseAudio does for encoded audio. */
+    var refusesVolumes = false
+
+    /** Whether a volume it takes does nothing and shows nowhere, as with encoded audio on PipeWire. */
+    var ignoresVolumes = false
+
+    /** What the next write throws, after it has been carried out. */
+    var failure: Throwable? = null
 
     /** What somebody else does the moment a stream has been written to. */
     var afterWrite: (StreamId) -> Unit = {}
+
+    /** The applications of all streams it was asked to change, whether it did or not. */
+    val asked = mutableListOf<String>()
 
     private val rows = LinkedHashMap<StreamId, Row>()
 
@@ -87,19 +102,22 @@ internal class ModelServer(
 
     override fun read(ids: Set<StreamId>): List<StreamReading<List<Float>>> = readAll().filter { it.stream.id in ids }
 
-    /** Writes to streams that are there, carried out or not. */
-    var asked = 0
-        private set
+    override fun write(writes: List<StreamWrite<List<Float>>>): List<StreamAnswer> = writes.map { write(it) }
 
-    override fun write(writes: List<StreamWrite<List<Float>>>): List<StreamAnswer> = writes.map { write ->
-        val row = rows[write.id] ?: return@map StreamAnswer.GONE
-        asked++
-        if (answer == StreamAnswer.TAKEN) {
-            written += Written(clock.millis, row.application, write.level, write.muted)
-            set(write.id, write.level, write.muted)
-            afterWrite(write.id)
+    private fun write(write: StreamWrite<List<Float>>): StreamAnswer {
+        val row = rows[write.id] ?: return StreamAnswer.GONE
+        asked += row.application
+        val said = answers[write.id] ?: answer
+        if (said != StreamAnswer.TAKEN) return said
+        val level = write.level.takeUnless { refusesVolumes || ignoresVolumes }
+        written += Written(clock.millis, row.application, level, write.muted)
+        set(write.id, level, write.muted)
+        afterWrite(write.id)
+        failure?.let {
+            failure = null
+            throw it
         }
-        answer
+        return if (level == write.level) StreamAnswer.TAKEN else if (ignoresVolumes) StreamAnswer.NONE else StreamAnswer.REFUSED
     }
 
     override fun scaled(level: List<Float>, factor: Float): List<Float> = level.map { it * factor }
@@ -139,6 +157,14 @@ internal class ModelClock : StreamTimer {
             next.work()
         }
         now = end
+    }
+
+    /** What happens elsewhere while somebody waits. */
+    var whilePausing: () -> Unit = {}
+
+    override fun pause(nanos: Long) {
+        now += nanos
+        whilePausing()
     }
 
     override fun close() = waiting.clear()

@@ -20,10 +20,11 @@ import kotlin.math.pow
  * ## Whose change it is
  *
  * A server says that a stream changed and not who did it. Every change made here
- * is waited for, so a stream that is found anywhere but where it was last put
- * has been put there by somebody else. That stream is let go: what they set
- * stays, and if that is only one of the two, what a hush did to the other goes
- * back at once.
+ * is waited for, and a stream is looked at again right before each. So one that
+ * is found anywhere but where it was last put has been put there by somebody
+ * else. That stream is let go: what they set stays, and if that is only one of
+ * the two, what a hush did to the other goes back at once. The hushes that had
+ * it leave later streams of its application alone as well.
  *
  * Except for a stream that has only just appeared, which its application and the
  * session manager are still setting up. What they set then is where the stream
@@ -35,13 +36,22 @@ import kotlin.math.pow
  * stream. So the record of a stream that ends at a value written here outlives
  * it, and a new stream that starts at that value takes the record over.
  *
- * A stream that a hush has silenced is muted, and its volume goes back to
- * [A_HAIR_BELOW] what it was. A person who unmutes it hears it as before, also
- * after a crash. The hair is what tells our mute from a person's where a server
- * hands it to another application with the same role.
+ * Some servers file by the role of a stream first, so it may be the stream of
+ * another application. That the value is ours is then told by nothing but the
+ * value. So a hush never sets quite what it was asked for, but [A_HAIR_BELOW] of
+ * it, and a person's slider does not stop there.
+ *
+ * A stream that a hush has silenced is muted, and its volume goes back to the
+ * same hair below what it was. A person who unmutes it hears it as before, also
+ * after a crash.
+ *
+ * ## Who waits for whom
  *
  * Everything runs under one lock, writes included, so a fade that has been ended
- * writes nothing after the call that ended it has returned.
+ * writes nothing after the call that ended it has returned. Everything but the
+ * question of a hush, which is the caller's own code. It may take locks of its
+ * own, or call the mixer it is asked by. So it is asked without the lock, and
+ * counts only if nothing has overtaken it, see [Held.pending].
  */
 internal class StreamChanges<L : Any>(
     private val server: StreamServer<L>,
@@ -52,11 +62,14 @@ internal class StreamChanges<L : Any>(
 
     private var isClosed = false
 
+    /** From when the mixer begins to close, which is the last chance to give anything back. */
+    private var isEnding = false
+
     /** Every stream that is there, for as long as there is a reason to know. */
     private val streams = LinkedHashMap<StreamId, Held<L>>()
 
-    /** Those the server is not done with yet, and when each appeared, as in [Held.since]. */
-    private val arriving = HashMap<StreamId, Long?>()
+    /** Those the server is not done with yet. */
+    private val arriving = HashMap<StreamId, Arrival>()
 
     /** Streams that have ended, for as long as their application may be handed what was written to them. */
     private val ended = ArrayList<Held<L>>()
@@ -74,6 +87,12 @@ internal class StreamChanges<L : Any>(
 
     /** When the timer is due, which tells the wake that is waited for from one that was overtaken. */
     private var wakesAt = NEVER
+
+    /** Whether [ask] is on its way or at work. */
+    private var isAskQueued = false
+
+    /** Whether a call to the server ended with an interrupt, which is passed on once nobody waits for it any more. */
+    private var wasInterrupted = false
 
     /** Whether news of the streams is of any use. Each costs the mixer a question. */
     @Volatile
@@ -107,19 +126,14 @@ internal class StreamChanges<L : Any>(
         require(to in 0f..1f) { "to is a factor from 0 to 1 and not $to" }
         fade?.let(::noteSteps)
         val hush = OpenHush(to, fade, which, ::end)
-        locked {
-            isWatching = true
-            look()
-            // All of them before the first is touched, since the question is
-            // the caller's own code and may throw.
-            val picked = streams.values.toList().filter { it.canBeHushed && which(it.row) }
-            hushes += hush
-            picked.forEach { stream ->
-                stream.hushes += hush
-                aim(stream, fade)
-            }
-            log.info("turning {} stream(s) down to {} of what they are at", picked.size, to)
+        val asked = open(hush)
+        val picked = try {
+            asked.filter { (_, row) -> which(row) }.map { (stream, _) -> stream }
+        } catch (failure: Throwable) {
+            locked { withdraw(hush) }
+            throw failure
         }
+        locked { begin(hush, asked.map { (stream, _) -> stream }, picked) }
         return hush
     }
 
@@ -128,7 +142,8 @@ internal class StreamChanges<L : Any>(
 
     override fun close() {
         locked {
-            giveBack()
+            isEnding = true
+            if (isWatching) giveBackAtLast()
             isClosed = true
         }
         timer.close()
@@ -145,7 +160,76 @@ internal class StreamChanges<L : Any>(
         }
     }
 
+    // -- the questions, without the lock -----------------------------------------
+
+    /** Asks about every stream that has come since its hushes began, one question after the other. */
+    private fun ask() {
+        while (true) {
+            val question = lock.withLock { nextQuestion() } ?: return
+            val isPicked = question.hush.picks(question.row)
+            unattended { locked { decide(question.stream, question.hush, isPicked, fade = null) } }
+        }
+    }
+
     // -- under the lock ----------------------------------------------------------
+
+    private fun nextQuestion(): Question<L>? {
+        val stream = streams.values.firstOrNull { it.hasQuestion }
+        if (stream == null) {
+            isAskQueued = false
+            return null
+        }
+        return Question(stream, stream.pending.first { it.hasBegun }, stream.row)
+    }
+
+    /**
+     * [hush] is open from here on, so that whatever ends every hush ends it too.
+     * Returns the streams it has to be asked about first, with what to ask.
+     */
+    private fun open(hush: OpenHush): List<Pair<Held<L>, AudioStream>> {
+        var asked = emptyList<Pair<Held<L>, AudioStream>>()
+        locked {
+            isWatching = true
+            look()
+            hushes += hush
+            asked = streams.values.filter { it.canBeHushed }.map { it to it.row }
+            asked.forEach { (stream, _) -> stream.pending += hush }
+        }
+        return asked
+    }
+
+    private fun begin(hush: OpenHush, asked: List<Held<L>>, picked: List<Held<L>>) {
+        if (hush !in hushes) return
+        hush.hasBegun = true
+        asked.forEach { decide(it, hush, it in picked, hush.fade) }
+        log.info("turning {} stream(s) down to {} of what they are at", picked.size, hush.to)
+    }
+
+    /** Takes in what [hush] was told about [stream], unless something has overtaken the question. */
+    private fun decide(stream: Held<L>, hush: OpenHush, isPicked: Boolean, fade: Fade?) {
+        if (!stream.takesAnswerOf(hush)) return
+        if (isPicked) stream.holds[hush] = Hold().also { it.go(hush.to, fade, timer.nanoTime()) }
+        moved += stream
+    }
+
+    /** As though [hush] had never been asked for. */
+    private fun withdraw(hush: OpenHush) {
+        hushes -= hush
+        streams.values.forEach { if (it.takesAnswerOf(hush)) moved += it }
+    }
+
+    private fun end(hush: OpenHush) = locked {
+        if (!hushes.remove(hush)) return@locked
+        val time = timer.nanoTime()
+        (streams.values + ended).forEach { stream ->
+            if (stream.takesAnswerOf(hush)) moved += stream
+            val hold = stream.holds[hush] ?: return@forEach
+            hold.isEnding = true
+            hold.go(1f, hush.fade.takeIf { isThere(stream) }, time)
+            stream.dropOver()
+            moved += stream
+        }
+    }
 
     /** Runs [body] and then does what came of it, also where it throws. Nothing at all once closed. */
     private fun locked(body: () -> Unit) {
@@ -157,8 +241,24 @@ internal class StreamChanges<L : Any>(
                 send()
                 tidy()
                 plan()
+                if (wasInterrupted) {
+                    wasInterrupted = false
+                    Thread.currentThread().interrupt()
+                }
             }
         }
+    }
+
+    /**
+     * What the server answers to [question], or null where that throws. One call
+     * that fails is not to cost the streams after it their turn.
+     */
+    private fun <T> attempt(question: () -> T): T? = try {
+        question()
+    } catch (failure: Throwable) {
+        if (failure is InterruptedException) wasInterrupted = true
+        log.warn("the server could not be asked: {}", failure.toString())
+        null
     }
 
     private fun wake(time: Long) {
@@ -167,15 +267,30 @@ internal class StreamChanges<L : Any>(
     }
 
     /** Takes in the news and makes the next step of every fade. */
-    private fun goOn() {
-        try {
-            locked {
-                if (!isWatching) return@locked
-                if (hasNews.getAndSet(false) || arriving.isNotEmpty()) look()
-                step()
+    private fun goOn() = unattended {
+        locked {
+            if (!isWatching) return@locked
+            if (hasNews.getAndSet(false) || arriving.isNotEmpty()) look()
+            val time = timer.nanoTime()
+            (streams.values + ended).forEach { stream ->
+                if (stream.nextStepAt <= time) {
+                    stream.advance(time)
+                    moved += stream
+                }
+                if ((stream.retryAt ?: NEVER) <= time) {
+                    stream.retryAt = null
+                    moved += stream
+                }
             }
+        }
+    }
+
+    /** For what runs on the timer, where nobody else would hear that it failed. */
+    private fun unattended(work: () -> Unit) {
+        try {
+            work()
         } catch (failure: Exception) {
-            log.warn("a step of a hush threw: {}", failure.message)
+            log.warn("a step of a hush threw: {}", failure.toString())
         }
     }
 
@@ -183,18 +298,22 @@ internal class StreamChanges<L : Any>(
         var isTaken = false
         locked {
             isWatching = true
-            val asked = setOf(id)
-            hear(server.read(asked) ?: return@locked, asked)
+            lookAgain(id)
             send()
             val stream = streams[id] ?: return@locked
             val write = wanted(stream)
-            val answer = server.write(listOf(write)).single()
+            val answer = put(write)
             isTaken = answer == StreamAnswer.TAKEN
-            if (!isTaken && answer != StreamAnswer.NONE) return@locked
-            stream.letGo()
-            write.level?.let(stream.volume::choose)
-            write.muted?.let(stream.mute::choose)
-            settle(stream, write, answer)
+            when (answer) {
+                StreamAnswer.TAKEN, StreamAnswer.NONE -> {
+                    stream.letGo()
+                    write.level?.let(stream.volume::choose)
+                    write.muted?.let(stream.mute::choose)
+                    settle(stream, write, applied = 1f, answer)
+                }
+                StreamAnswer.REFUSED -> refused(stream, write, applied = 1f)
+                StreamAnswer.GONE -> gone(stream, write, applied = 1f)
+            }
             moved += stream
         }
         return isTaken
@@ -202,36 +321,58 @@ internal class StreamChanges<L : Any>(
 
     private fun giveBack() {
         hushes.clear()
-        // Somebody may have changed one since, and that is theirs.
-        if (streams.values.any { it.owes > 0 }) look()
         val time = timer.nanoTime()
-        streams.values.forEach { stream ->
+        (streams.values + ended).forEach { stream ->
             stream.recall(time)
             moved += stream
-        }
-        ended.forEach { stream ->
-            stream.recall(time)
-            if (server.writesToEnded) moved += stream
         }
         send(isLast = true)
     }
 
-    private fun end(hush: OpenHush) = locked {
-        if (!hushes.remove(hush)) return@locked
+    /**
+     * Gives back what can be reached until nobody is here any more to do so.
+     *
+     * A player may have gone on to a stream that no news has come of yet. Or that
+     * the server is still setting up, and hands the quiet volume to only then. So
+     * one that may be handed something from here is waited for, a moment and no
+     * longer.
+     */
+    private fun giveBackAtLast() {
+        lookAndGiveBack()
+        // The first time can take seconds where a program does not answer, and a
+        // stream that ended meanwhile may have a successor.
+        lookAndGiveBack()
+        var waited = 0L
+        while (waited < LAST_ARRIVAL_NANOS && isExpectingHeir()) {
+            timer.pause(LOOK_AGAIN_NANOS)
+            waited += LOOK_AGAIN_NANOS
+            lookAndGiveBack()
+        }
+    }
+
+    private fun lookAndGiveBack() {
         look()
-        streams.values.forEach { if (it.hushes.remove(hush)) aim(it, hush.fade) }
-        ended.forEach { stream ->
-            if (stream.hushes.remove(hush) && stream.hushes.isEmpty() && server.writesToEnded) {
-                stream.letGo()
-                moved += stream
-            }
+        giveBack()
+    }
+
+    /** Whether a stream is on its way that the server may hand something from here. */
+    private fun isExpectingHeir(): Boolean {
+        val time = timer.nanoTime()
+        return arriving.values.any { arrival ->
+            arrival.isRecent(time) &&
+                (streams.values + ended).any { it.isRemembered && it.memory.mayBeSharedWith(arrival.memory) }
         }
     }
 
     private fun look() {
-        val readings = server.readAll() ?: return
+        val readings = attempt { server.readAll() } ?: return
         hear(readings, streams.keys + arriving.keys)
         hasLooked = true
+    }
+
+    private fun lookAgain(id: StreamId) {
+        val asked = setOf(id)
+        attempt { server.read(asked) }?.let { hear(it, asked) }
     }
 
     /** What the server says of the streams [asked], and of any others it names. */
@@ -246,16 +387,22 @@ internal class StreamChanges<L : Any>(
 
     private fun meet(reading: StreamReading<L>) {
         val id = reading.stream.id
-        if (id !in arriving) arriving[id] = if (hasLooked || !reading.isSettled) timer.nanoTime() else null
-        val level = reading.level
-        val muted = reading.muted
-        if (level == null || muted == null || !reading.isSettled) return
-        val stream = Held(reading, arriving.remove(id), Setting(level), Setting(muted))
-        inherit(stream, level, muted)
+        val arrival = arriving.getOrPut(id) {
+            Arrival(if (hasLooked || !reading.isSettled) timer.nanoTime() else null, reading.memory)
+        }
+        val level = reading.level ?: return
+        val muted = reading.muted ?: return
+        if (!reading.isSettled && !isEnding) return
+        val stream = Held(reading, arrival.since, Setting(level), Setting(muted))
+        inherit(stream, hasNewLevel = true, hasNewMute = true)
+        // At the end a value from here is known whatever else is still to come.
+        // Any other stream is being set up by somebody, and is their affair.
+        if (!reading.isSettled && !stream.isRemembered) return
+        stream.measure()
+        arriving.remove(id)
         ended.removeAll { it.id == id }
         streams[id] = stream
-        if (stream.canBeHushed) stream.hushes += hushes.toList().filter { it.picks(stream.row) }
-        aim(stream, null)
+        if (stream.canBeHushed) stream.awaits(hushes.filterNot { it.leavesAlone(stream.memory.application) })
         moved += stream
     }
 
@@ -263,142 +410,207 @@ internal class StreamChanges<L : Any>(
         stream.row = reading.stream
         val level = reading.level ?: return
         val muted = reading.muted ?: return
-        stream.unanswered?.let { before ->
-            val hasLevel = !server.isSame(level, before.level)
-            val hasMute = muted != before.muted
-            if (!hasLevel && !hasMute) return
-            stream.unanswered = null
-            // Of two things it was asked for it may have done one. The other goes
-            // out again, with what was held back since.
-            if (!hasLevel) stream.volume.missed(level)
-            if (!hasMute) stream.mute.missed(muted)
+        val lacksLevel = stream.volume.isStillAt(level, server::isSame)
+        val lacksMute = stream.mute.isStillAt(muted) { one, other -> one == other }
+        if (stream.volume.isWaiting && !lacksLevel || stream.mute.isWaiting && !lacksMute) {
+            // It does what it is asked again. Of two things it may have done one,
+            // and the other goes out once more, with what was held back since.
+            if (lacksLevel) stream.volume.missed(level) else stream.volume.arrived()
+            if (lacksMute) stream.mute.missed(muted) else stream.mute.arrived()
             moved += stream
         }
-        val isNewLevel = !server.isSame(level, stream.volume.now)
-        val isNewMute = muted != stream.mute.now
-        if (!isNewLevel && !isNewMute) return
-        // The server remembers this now, and not what an earlier stream was left at.
-        ended.filter { it.memory == stream.memory }.forEach {
-            if (isNewLevel) it.volume.forget()
-            if (isNewMute) it.mute.forget()
+        baseAfterResize(stream, level)?.let { base ->
+            stream.volume = stream.volume.resized(level, base)
+            stream.measure()
+            moved += stream
         }
+        val isNewLevel = !stream.volume.isWaiting && !server.isSame(level, stream.volume.now)
+        val isNewMute = !stream.mute.isWaiting && muted != stream.mute.now
+        if (!isNewLevel && !isNewMute) return
         val volume = stream.volume
         val mute = stream.mute
-        if (isNewLevel) stream.volume = Setting(level)
+        if (isNewLevel) {
+            stream.volume = Setting(level)
+            stream.applied = 1f
+        }
         if (isNewMute) stream.mute = Setting(muted)
         if (stream.isNew(timer.nanoTime())) {
-            inherit(stream, level.takeIf { isNewLevel }, muted.takeIf { isNewMute })
+            inherit(stream, isNewLevel, isNewMute)
             if (isNewLevel) stream.volume.keepChoiceOf(volume)
             if (isNewMute) stream.mute.keepChoiceOf(mute)
         } else {
+            (stream.holds.keys + stream.pending).forEach { it.leaveAlone(stream.memory.application) }
             stream.letGo()
         }
+        if (isNewLevel) stream.measure()
+        stream.mark(timer.nanoTime())
+        replaceMemory(stream, isNewLevel, isNewMute, isOurs = false)
         moved += stream
+    }
+
+    /**
+     * Where a stream that goes on with another number of channels is without a
+     * hush, or null for any other change.
+     *
+     * A server makes one volume out of those there were and gives it to every
+     * channel there is now. Nobody has set anything, and what a hush took off is
+     * still off, so it can be put back on. One that is louder than that comes to
+     * has been set by somebody, its own application most likely.
+     */
+    private fun baseAfterResize(stream: Held<L>, level: L): L? {
+        val now = stream.volume.now
+        if (stream.applied == 1f || stream.volume.isChosen || stream.volume.isWaiting || server.isSame(level, now)) return null
+        if (server.isSame(server.flat(level, 1f), server.flat(now, 1f))) return null
+        val loudest = stream.row.volume
+        val isOneVolume = server.isSame(level, server.flat(level, loudest))
+        val isNoLouder = loudest <= stream.loudest * stream.applied * 1.001f
+        return if (isOneVolume && isNoLouder) server.scaled(level, 1 / stream.applied) else null
     }
 
     private fun leave(id: StreamId) {
         arriving.remove(id)
         val stream = streams.remove(id) ?: return
-        stream.fade = null
+        stream.end()
         ended += stream
     }
+
+    private fun isThere(stream: Held<L>): Boolean = streams[stream.id] === stream
 
     /**
      * Gives [stream] the record of an earlier one that left the server at what
      * this one is at, for the volume, the mute or both.
      *
-     * A volume written here is told from any other by its number. A mute is one
-     * of two, so by itself it counts only for the same application.
+     * For the same application a volume is told by its number, as long as nothing
+     * else has taken its place in the server's memory. A mute is one of two, so
+     * there it is only that memory that tells.
+     *
+     * What another application starts at may be its own as well, since the server
+     * may not file by the role at all. So there it takes both at once, the volume
+     * to a hair and the mute, and as the server had them since [stream] appeared.
+     * That holds beside a mute that is told by the application, which says
+     * nothing of where the volume is from.
+     * In the middle of a fade that is a step or two behind by the time the server
+     * is done with the new stream.
      */
-    private fun inherit(stream: Held<L>, level: L?, muted: Boolean?) {
-        val others = (streams.values + ended).filter { it !== stream && it.memory.mayBeSharedWith(stream.memory) }
-        val quiet = level?.let { others.firstOrNull { it.volume.wasLeftAt(level, server::isSame) } }
-        val silent = muted?.let {
-            others.filter { it === quiet || it.memory.application == stream.memory.application }
-                .firstOrNull { it.mute.wasLeftAt(muted) { one, other -> one == other } }
+    private fun inherit(stream: Held<L>, hasNewLevel: Boolean, hasNewMute: Boolean) {
+        val level = stream.volume.now
+        val muted = stream.mute.now
+        val (family, strangers) = (streams.values + ended)
+            .filter { it !== stream && it.memory.mayBeSharedWith(stream.memory) }
+            .partition { it.memory.application == stream.memory.application }
+        val quiet = family.firstOrNull { it.volume.wasLeftAt(level, server::isSame) }
+        val silent = family.filter { it.mute.wasLeftAt(muted) { one, other -> one == other } }
+            .let { muting -> muting.firstOrNull { it === quiet } ?: muting.firstOrNull() }
+        val stranger = strangers.takeIf { quiet == null }
+            ?.firstOrNull { it.wasMarkedAt(level, muted, stream.since, server::isSame) }
+        val volumeOf = quiet ?: stranger
+        val muteOf = silent ?: stranger?.takeIf { source -> source.mute.wasLeftAt(muted) { one, other -> one == other } }
+        if (hasNewLevel && volumeOf != null) {
+            stream.volume = volumeOf.volume.handOver(level, isInFamily = volumeOf !== stranger)
+            stream.applied = volumeOf.applied
         }
-        if (level != null && quiet != null) {
-            stream.volume = quiet.volume.handOver(level)
-            if (quiet in ended) quiet.volume.forget()
-        }
-        if (muted != null && silent != null) {
-            stream.mute = silent.mute.handOver(muted)
-            if (silent in ended) silent.mute.forget()
-        }
-    }
-
-    /** Sends [stream] to where its hushes want it, by a [fade] or at once. */
-    private fun aim(stream: Held<L>, fade: Fade?) {
-        val to = stream.hushes.minOfOrNull { it.to } ?: 1f
-        if (to == (stream.fade?.to ?: stream.factor)) return
-        if (fade == null || fade.millis == 0L || stream.mute.base) {
-            stream.fade = null
-            stream.factor = to
-            moved += stream
-        } else {
-            stream.fade = Way(stream.factor, to, timer.nanoTime(), fade)
-        }
+        if (hasNewMute && muteOf != null) stream.mute = muteOf.mute.handOver(muted, isInFamily = muteOf !== stranger)
+        if (hasNewLevel && volumeOf != null && volumeOf in ended) volumeOf.volume.forget()
+        if (hasNewMute && muteOf != null && muteOf in ended) muteOf.mute.forget()
+        stream.mark(timer.nanoTime())
     }
 
     /**
-     * One stream after the other, and each is looked at right before it is
-     * written to. What somebody sets on it between the two is lost, so as little
-     * as possible comes in between.
+     * What was put on other streams of the application of [stream] is no longer
+     * what the server remembers for it.
      */
-    private fun step() {
+    private fun replaceMemory(stream: Held<L>, hasLevel: Boolean, hasMute: Boolean, isOurs: Boolean) {
         val time = timer.nanoTime()
-        val due = streams.values.filter { stream -> stream.fade?.let { it.stepAt(time) != it.taken } ?: false }
-        due.forEach { stream ->
-            val asked = setOf(stream.id)
-            server.read(asked)?.let { hear(it, asked) }
-            val way = stream.fade ?: return@forEach
-            way.taken = way.stepAt(time)
-            stream.factor = way.factorAt(way.taken)
-            if (way.taken == way.steps) stream.fade = null
-            moved += stream
-            send()
+        (streams.values + ended).filter { it !== stream && it.memory == stream.memory }.forEach { other ->
+            val hasEnded = !isThere(other)
+            if (hasLevel) other.volume.replaced(time, hasEnded)
+            if (hasMute) other.mute.replaced(time, hasEnded)
+            // Somebody else's mute looks like ours from the first moment on.
+            if (hasMute && !isOurs) other.mute.forgetWritten()
         }
     }
 
     /**
-     * A stream that has a write still to answer gets no other, until it has or
-     * until this is what everything is left at.
+     * Brings the server to where every stream in [moved] is to be, one after the
+     * other. Each is looked at right before it is written to. What somebody sets
+     * on it between the two is lost, so nothing else comes in between.
+     *
+     * What was asked for and neither answered nor seen is not asked for again,
+     * until it shows or until this is what everything is left at.
      */
     private fun send(isLast: Boolean = false) {
-        val changed = moved.toList()
-        moved.clear()
-        changed.forEach { stream -> stream.own?.let { turn(it, stream.factor) } }
-        val writes = changed.filter { isLast || it.unanswered == null }
-            .mapNotNull { stream -> writeFor(stream)?.let { stream to it } }
-        if (writes.isEmpty()) return
-        val answers = server.write(writes.map { it.second })
-        writes.zip(answers).forEach { (change, answer) ->
-            val (stream, write) = change
-            when (answer) {
-                StreamAnswer.TAKEN, StreamAnswer.NONE -> settle(stream, write, answer)
-                StreamAnswer.GONE -> leave(stream.id)
-                StreamAnswer.REFUSED -> {
-                    log.info("the server did not let {} be changed", stream.id)
-                    stream.letGo()
-                }
+        val tried = HashSet<Held<L>>()
+        while (moved.isNotEmpty()) {
+            val stream = moved.minBy(::patience)
+            moved -= stream
+            if (stream.isUndecided) continue
+            stream.own?.let { turn(it, stream.factor) }
+            if (stream in tried || writeFor(stream, isLast) == null && !stream.isWaiting) continue
+            if (isThere(stream)) lookAgain(stream.id)
+            if (!isThere(stream) && !(server.writesToEnded && stream.holds.isEmpty())) continue
+            val write = writeFor(stream, isLast) ?: continue
+            val applied = appliedTo(stream)
+            tried += stream
+            when (val answer = put(write)) {
+                StreamAnswer.TAKEN, StreamAnswer.NONE -> settle(stream, write, applied, answer)
+                StreamAnswer.REFUSED -> refused(stream, write, applied)
+                StreamAnswer.GONE -> gone(stream, write, applied)
             }
         }
     }
 
-    /** What brings the server to where [stream] is to be, or null where it is there. */
-    private fun writeFor(stream: Held<L>): StreamWrite<L>? {
-        val factor = if (stream.own == null) stream.factor else 1f
+    /**
+     * Whose turn it is first. A write to a process that does not answer is waited
+     * for a long time, so it comes after those to everybody else, and one to the
+     * same application right before it.
+     */
+    private fun patience(stream: Held<L>): Int = when {
+        stream.own != null -> 0
+        stream.isWaiting -> 3
+        streams.values.any { it.isWaiting && it.memory.application == stream.memory.application } -> 2
+        else -> 1
+    }
+
+    /**
+     * Asks for one change. Where that throws it may have been carried out all the
+     * same, and the server says so itself.
+     */
+    private fun put(write: StreamWrite<L>): StreamAnswer {
+        attempt { server.write(listOf(write)).single() }?.let { return it }
+        val done = doneOf(write) ?: return StreamAnswer.NONE
+        return if (done.level == write.level && done.muted == write.muted) StreamAnswer.TAKEN else StreamAnswer.REFUSED
+    }
+
+    /** As much of [write] as the server has by now, or null where it does not say. */
+    private fun doneOf(write: StreamWrite<L>): StreamWrite<L>? {
+        val reading = attempt { server.read(setOf(write.id)) }?.singleOrNull() ?: return null
+        return StreamWrite(
+            write.id,
+            write.level?.takeIf { level -> reading.level?.let { server.isSame(it, level) } ?: false },
+            write.muted?.takeIf { it == reading.muted },
+        )
+    }
+
+    /** By how much the volume of [stream] is to be less than without a hush, as a factor. */
+    private fun appliedTo(stream: Held<L>): Float = when {
+        // One of ours goes down in its samples, and one that somebody has muted
+        // is silent as it is.
+        stream.own != null || stream.mute.base || stream.factor == 1f -> 1f
+        stream.factor == 0f -> A_HAIR_BELOW
+        else -> stream.factor * A_HAIR_BELOW
+    }
+
+    /**
+     * What brings the server to where [stream] is to be, or null where it is
+     * there. Without what is still waited for, unless this [isLast].
+     */
+    private fun writeFor(stream: Held<L>, isLast: Boolean = false): StreamWrite<L>? {
+        val applied = appliedTo(stream)
         val base = stream.volume.base
-        val level = when {
-            // Somebody had muted it before, and silent is what it is to be.
-            factor == 0f && stream.mute.base -> stream.volume.now
-            factor == 0f -> server.scaled(base, A_HAIR_BELOW)
-            factor == 1f -> base
-            else -> server.scaled(base, factor)
-        }
-        val muted = stream.mute.base || factor == 0f
-        val newLevel = level.takeIf { it != stream.volume.now }
-        val newMute = muted.takeIf { it != stream.mute.now }
+        val level = if (applied == 1f) base else server.scaled(base, applied)
+        val muted = stream.mute.base || stream.own == null && stream.factor == 0f
+        val newLevel = level.takeIf { it != stream.volume.now && (isLast || !stream.volume.isWaiting) }
+        val newMute = muted.takeIf { it != stream.mute.now && (isLast || !stream.mute.isWaiting) }
         return if (newLevel == null && newMute == null) null else StreamWrite(stream.id, newLevel, newMute)
     }
 
@@ -407,23 +619,55 @@ internal class StreamChanges<L : Any>(
         if (factor == 1f) turnedDown -= own else turnedDown += own
     }
 
-    /** [write] was carried out, or may still be, and the server remembers it for the application. */
-    private fun settle(stream: Held<L>, write: StreamWrite<L>, answer: StreamAnswer) {
+    /**
+     * [write] was carried out, or may still be, and the server remembers it for
+     * the application. [applied] is by how much its volume is less than without a
+     * hush.
+     */
+    private fun settle(stream: Held<L>, write: StreamWrite<L>, applied: Float, answer: StreamAnswer) {
         val time = timer.nanoTime()
-        if (answer == StreamAnswer.NONE && stream.unanswered == null) {
-            stream.unanswered = Place(stream.volume.now, stream.mute.now)
+        val isAnswered = answer != StreamAnswer.NONE
+        if (isAnswered) {
+            stream.retryAt = null
+            stream.refusals = 0
         }
-        write.level?.let { stream.volume.put(it, time) }
-        write.muted?.let { stream.mute.put(it, time) }
-        ended.filter { it !== stream && it.memory == stream.memory }.forEach {
-            if (write.level != null) it.volume.pay(time)
-            if (write.muted != null) it.mute.pay(time)
+        write.level?.let {
+            stream.volume.put(it, isAnswered, time)
+            stream.applied = applied
         }
+        write.muted?.let { stream.mute.put(it, isAnswered, time) }
+        stream.mark(time)
+        replaceMemory(stream, write.level != null, write.muted != null, isOurs = true)
+    }
+
+    /**
+     * The record stays as it was, but for what was carried out of [write] all the
+     * same, a mute without its volume for one. What is owed is asked for again
+     * after a while, and by the next step or the end of a hush in any case.
+     */
+    private fun refused(stream: Held<L>, write: StreamWrite<L>, applied: Float) {
+        val done = doneOf(write)
+        if (done != null && (done.level != null || done.muted != null)) settle(stream, done, applied, StreamAnswer.TAKEN)
+        if (writeFor(stream) == null) return
+        if (stream.refusals == 0) log.info("the server did not let {} be changed", stream.id)
+        stream.retryAt = timer.nanoTime() + (RETRY_NANOS shl minOf(stream.refusals, MOST_DOUBLINGS))
+        stream.refusals++
+    }
+
+    /**
+     * Whoever was asked for [write] does not know the stream. That may be a
+     * connection that is behind, or has been lost, so only one that the server
+     * does not list either has ended.
+     */
+    private fun gone(stream: Held<L>, write: StreamWrite<L>, applied: Float) {
+        val isListed = attempt { server.read(setOf(stream.id)) }?.isNotEmpty() ?: true
+        if (isListed) refused(stream, write, applied) else leave(stream.id)
     }
 
     private fun tidy() {
         val time = timer.nanoTime()
-        (streams.values + ended).forEach { it.expire(time) }
+        val oldestArrival = arriving.values.mapNotNull { it.since }.minOrNull()
+        (streams.values + ended).forEach { it.expire(time, oldestArrival) }
         ended.removeAll { !it.isRemembered }
         if (hushes.isEmpty()) {
             val there = streams.values.mapNotNullTo(HashSet()) { it.own }
@@ -443,15 +687,19 @@ internal class StreamChanges<L : Any>(
 
     private fun plan() {
         if (!isWatching) return
+        if (!isAskQueued && streams.values.any { it.hasQuestion }) {
+            isAskQueued = true
+            timer.after(0, ::ask)
+        }
         val time = timer.nanoTime()
         // One that takes longer is not about to be done with, and an event says
         // when it is.
-        val isLookingAgain = arriving.values.any { it != null && time - it < ARRIVING_NANOS }
+        val isLookingAgain = arriving.values.any { it.isRecent(time) }
         var next = if (isLookingAgain) time + LOOK_AGAIN_NANOS else NEVER
         (streams.values + ended).forEach { stream ->
-            stream.fade?.let { next = minOf(next, it.timeOf(it.taken + 1)) }
-            stream.volume.paidAt?.let { next = minOf(next, it + LINGER_NANOS) }
-            stream.mute.paidAt?.let { next = minOf(next, it + LINGER_NANOS) }
+            next = minOf(next, stream.nextStepAt, stream.retryAt ?: NEVER)
+            // One that is past its time already waits for a stream to arrive.
+            stream.lingersUntil(after = time)?.let { next = minOf(next, it) }
         }
         if (next >= wakesAt) return
         wakesAt = next
@@ -459,15 +707,25 @@ internal class StreamChanges<L : Any>(
     }
 
     internal companion object {
-        /** A fortieth of a decibel. Nobody hears it, and a mixer rounds it away. */
+        /**
+         * What a hush sets is this much of what it was asked for. A fortieth of a
+         * decibel, which nobody hears and a mixer rounds away, and three times as
+         * much as a server does.
+         */
         const val A_HAIR_BELOW = 0.997f
 
         private const val NEVER = Long.MAX_VALUE
 
         private const val LOOK_AGAIN_NANOS = 10_000_000L
 
-        /** Past the longest any mixer takes to call a stream settled that nothing more is heard of. */
-        private const val ARRIVING_NANOS = 2_000_000_000L
+        /** Several times what a server takes to set a stream up, and little to whoever closes a mixer. */
+        private const val LAST_ARRIVAL_NANOS = 300_000_000L
+
+        /** How long a refusal stands before the same is asked for again, and twice as long after each. */
+        private const val RETRY_NANOS = 1_000_000_000L
+
+        /** So never more than about a minute apart. */
+        private const val MOST_DOUBLINGS = 6
 
         private val notedFades: MutableSet<Fade> = ConcurrentHashMap.newKeySet()
 
@@ -497,6 +755,12 @@ private const val LINGER_NANOS = 1_000_000_000L
 /** How many steps of a fade a server may be behind. */
 private const val MOST_WRITTEN = 64
 
+/** How long a server may take to note what a stream is at, for the next one. */
+private const val BEHIND_NANOS = 200_000_000L
+
+/** Past the longest any mixer takes to call a stream settled that nothing more is heard of. */
+private const val ARRIVING_NANOS = 2_000_000_000L
+
 /** Not a data class, because two hushes that say the same are still two. */
 private class OpenHush(
     val to: Float,
@@ -505,11 +769,23 @@ private class OpenHush(
     private val end: (OpenHush) -> Unit,
 ) : Hush {
 
+    /** False while it is asked about the streams that were there first. Until then it is asked about no other. */
+    var hasBegun = false
+
+    private val leftAlone = HashSet<String>()
+
+    /** Somebody else has had the last word on [application]. */
+    fun leaveAlone(application: String) {
+        leftAlone += application
+    }
+
+    fun leavesAlone(application: String): Boolean = application in leftAlone
+
     /** For a stream that comes later, on a thread where nobody catches what the caller's code throws. */
-    fun picks(stream: AudioStream): Boolean = try {
-        which(stream)
-    } catch (failure: Exception) {
-        log.warn("a hush could not be asked about {}: {}", stream.id, failure.message)
+    fun picks(row: AudioStream): Boolean = try {
+        which(row)
+    } catch (failure: Throwable) {
+        log.warn("a hush could not be asked about {}: {}", row.id, failure.toString())
         false
     }
 
@@ -517,19 +793,73 @@ private class OpenHush(
         try {
             end(this)
         } catch (failure: Exception) {
-            log.warn("the end of a hush threw: {}", failure.message)
+            log.warn("the end of a hush threw: {}", failure.toString())
         }
     }
 }
 
-/** Where a stream was. */
-private class Place<L : Any>(val level: L, val muted: Boolean)
+/** Something to ask [hush] about [stream], which looked like [row] when that came up. */
+private class Question<L : Any>(val stream: Held<L>, val hush: OpenHush, val row: AudioStream)
+
+/** A stream the server is not done with yet. [since] is as in [Held.since]. */
+private class Arrival(val since: Long?, val memory: StreamMemory) {
+
+    /** Whether it may be done with any moment, and not only once its application goes on. */
+    fun isRecent(time: Long): Boolean = since != null && time - since < ARRIVING_NANOS
+}
+
+/** Where a hush had a stream on the server, which is what the server remembered meanwhile. */
+private class Mark<L : Any>(val level: L, val muted: Boolean) {
+
+    /** When something else took its place, or null while nothing has. */
+    var until: Long? = null
+}
+
+/** What one hush does to one stream. Each has a fade of its own, and none waits for another's. */
+private class Hold {
+
+    /** Where the hush has the stream at this moment, of where it is without any. */
+    var factor = 1f
+        private set
+
+    /** Whether the hush has been closed, and this is its way back. */
+    var isEnding = false
+
+    private var way: Way? = null
+
+    val isOver: Boolean get() = isEnding && way == null
+
+    val nextStepAt: Long get() = way?.let { it.timeOf(it.taken + 1) } ?: Long.MAX_VALUE
+
+    /** By a [fade], or at once where there is none. */
+    fun go(to: Float, fade: Fade?, time: Long) {
+        if (fade == null || fade.millis == 0L) {
+            way = null
+            factor = to
+        } else {
+            way = Way(factor, to, time, fade)
+        }
+    }
+
+    fun advance(time: Long) {
+        val current = way ?: return
+        val step = current.stepAt(time)
+        if (step == current.taken) return
+        current.taken = step
+        factor = current.factorAt(step)
+        if (step == current.steps) way = null
+    }
+
+    fun stop() {
+        way = null
+    }
+}
 
 /** One stream, there or ended. */
 private class Held<L : Any>(
     reading: StreamReading<L>,
     /** When it appeared, or null for one that was there before anybody looked. */
-    private val since: Long?,
+    val since: Long?,
     var volume: Setting<L>,
     var mute: Setting<Boolean>,
 ) {
@@ -548,40 +878,133 @@ private class Held<L : Any>(
     val canBeHushed: Boolean =
         row.direction == StreamDirection.PLAYBACK && (own == null || OwnStreams.isPlayed(own))
 
-    val hushes = LinkedHashSet<OpenHush>()
+    /**
+     * The hushes that have yet to be asked about this stream, or are being asked.
+     * One that is not in here any more when the answer comes has been overtaken:
+     * the hush was closed, the stream has ended, or somebody has moved it.
+     */
+    val pending = LinkedHashSet<OpenHush>()
 
-    /** Where its hushes have it, of where it is without any. */
-    var factor = 1f
+    val hasQuestion: Boolean get() = pending.any { it.hasBegun }
 
-    var fade: Way? = null
+    /** Those of [pending] that had begun when it appeared. */
+    private val awaited = HashSet<OpenHush>()
 
-    /** Where it was before a write that the server never answered, and may still be. */
-    var unanswered: Place<L>? = null
+    /**
+     * Whether nobody knows yet where it is to be. A player's next stream starts
+     * where a hush had the last one, and is not to be heard in between.
+     */
+    val isUndecided: Boolean get() = awaited.isNotEmpty()
+
+    val holds = LinkedHashMap<OpenHush, Hold>()
+
+    /** Where its hushes have it, of where it is without any. The deepest counts. */
+    val factor: Float get() = holds.values.minOfOrNull { it.factor } ?: 1f
+
+    val nextStepAt: Long get() = holds.values.minOfOrNull { it.nextStepAt } ?: Long.MAX_VALUE
+
+    /** By how much the volume last put on it is less than it is without a hush. */
+    var applied = 1f
+
+    /** What another application may have been handed, the latest last. */
+    private val marks = ArrayDeque<Mark<L>>()
+
+    /** Its loudest channel without a hush, linear and held to full. */
+    var loudest = 1f
+        private set
+
+    /** When to ask again for what the server refused. */
+    var retryAt: Long? = null
+
+    /** How often in a row it has. */
+    var refusals = 0
 
     val owes: Int get() = listOf(volume, mute).count { it.isOwed }
 
-    val isHeld: Boolean get() = factor != 1f || fade != null
+    val isHeld: Boolean get() = holds.isNotEmpty()
+
+    /** Whether something it was asked for has neither been answered nor shown. */
+    val isWaiting: Boolean get() = volume.isWaiting || mute.isWaiting
 
     fun isNew(time: Long): Boolean = since != null && time - since < NEW_NANOS
 
     /** Whether the server may hand what was written here to another stream. */
     val isRemembered: Boolean get() = volume.isRemembered || mute.isRemembered
 
-    fun expire(time: Long) {
-        volume.expire(time)
-        mute.expire(time)
+    /** Takes note of where the server has it by now, if that is somewhere a hush has put it. */
+    fun mark(time: Long) {
+        val last = marks.lastOrNull()
+        if (last != null && last.until == null) last.until = time
+        if (applied != 1f) marks += Mark(volume.now, mute.now)
+        if (marks.size > MOST_WRITTEN) marks.removeFirst()
+    }
+
+    /** Whether a stream that appeared [since] then can have been handed this [level] and this mute from here. */
+    fun wasMarkedAt(level: L, muted: Boolean, since: Long?, isSame: (L, L) -> Boolean): Boolean {
+        if (!volume.wasLeftAt(level, isSame)) return false
+        val first = since?.let { it - BEHIND_NANOS } ?: Long.MAX_VALUE
+        return marks.any { (it.until ?: Long.MAX_VALUE) >= first && it.muted == muted && isSame(it.level, level) }
+    }
+
+    /** It has just appeared, and [hushes] have to be asked about it first. */
+    fun awaits(hushes: List<OpenHush>) {
+        pending += hushes
+        awaited += hushes.filter { it.hasBegun }
+    }
+
+    /** Whether the answer of [hush] was still waited for. From here on it is not. */
+    fun takesAnswerOf(hush: OpenHush): Boolean {
+        awaited -= hush
+        return pending.remove(hush)
+    }
+
+    /** Takes note of how loud it is, by the row it has now. */
+    fun measure() {
+        loudest = row.volume / applied
+    }
+
+    fun advance(time: Long) {
+        holds.values.forEach { it.advance(time) }
+        dropOver()
+    }
+
+    /** Forgets the hushes that have been closed and are all the way back. */
+    fun dropOver() {
+        holds.values.removeIf { it.isOver }
     }
 
     fun letGo() {
-        hushes.clear()
-        fade = null
-        factor = 1f
+        holds.clear()
+        pending.clear()
+        awaited.clear()
     }
 
     fun recall(time: Long) {
         letGo()
         volume.recall(time)
         mute.recall(time)
+    }
+
+    /** It is not there any more, and only the server's memory of it counts. */
+    fun end() {
+        pending.clear()
+        awaited.clear()
+        retryAt = null
+        holds.values.forEach { it.stop() }
+        dropOver()
+        volume.end()
+        mute.end()
+    }
+
+    /** The first moment after [after] at which something here is of no more use. */
+    fun lingersUntil(after: Long): Long? =
+        listOfNotNull(volume.lingersUntil, mute.lingersUntil).filter { it > after }.minOrNull()
+
+    fun expire(time: Long, oldestArrival: Long?) {
+        volume.expire(time, oldestArrival)
+        mute.expire(time, oldestArrival)
+        val first = minOf(time, oldestArrival ?: time) - LINGER_NANOS
+        marks.removeIf { mark -> mark.until?.let { it < first } ?: false }
     }
 }
 
@@ -600,24 +1023,27 @@ private class Setting<T : Any>(value: T) {
     private var found: T? = null
 
     /** Whether [base] was asked for by a call that names the stream, and so outlasts a hush. */
-    private var isChosen = false
+    var isChosen = false
+        private set
 
+    /** What the server may remember for the application from here. */
     private val written = ArrayDeque<T>()
 
-    /** When the last of it went back, for as long as that has yet to get about. */
-    var paidAt: Long? = null
-        private set
+    /** When the server took something else in its place, which takes a moment to get about. */
+    private var replacedAt: Long? = null
+
+    /** Where it was before something was put that has neither been answered nor shown, and may still be. */
+    private var before: T? = null
+
+    val isWaiting: Boolean get() = before != null
 
     val isOwed: Boolean get() = found != null
 
     private val original: T get() = found ?: base
 
-    val isRemembered: Boolean get() = isOwed || paidAt != null
+    val isRemembered: Boolean get() = isOwed || written.isNotEmpty()
 
-    fun expire(time: Long) {
-        val since = paidAt ?: return
-        if (time - since >= LINGER_NANOS) forget()
-    }
+    val lingersUntil: Long? get() = replacedAt?.let { it + LINGER_NANOS }
 
     /** What takes a hush off it, or null where there is none on it. */
     fun wayBack(): T? = base.takeIf { it != now }
@@ -627,53 +1053,98 @@ private class Setting<T : Any>(value: T) {
         base = value
     }
 
-    fun put(value: T, time: Long) {
+    fun put(value: T, isAnswered: Boolean, time: Long) {
+        if (isAnswered) before = null else if (before == null) before = now
         if (found == null) found = now
         now = value
-        paidAt = null
+        replacedAt = null
         written += value
         if (written.size > MOST_WRITTEN) written.removeFirst()
         if (!isChosen && now == base) pay(time)
     }
 
-    /** What was put did not arrive, and the server still has it at [value]. */
+    /** Whether a stream that is at [value] has yet to do what it was asked. */
+    fun isStillAt(value: T, isSame: (T, T) -> Boolean): Boolean = before?.let { isSame(it, value) } ?: false
+
+    /** What was put has shown, or something else has. */
+    fun arrived() {
+        before = null
+    }
+
+    /** What was put will not show, and the server still has it at [value]. */
     fun missed(value: T) {
+        before = null
         now = value
+        if (!isChosen && value == found) forget()
+    }
+
+    /** The same after the server has made [value] of what was put, which is [base] without a hush. */
+    fun resized(value: T, base: T): Setting<T> {
+        val after = Setting(value)
+        after.base = base
+        after.found = base
+        after.written += value
+        return after
     }
 
     /** Nothing is owed any more. */
-    fun pay(time: Long) {
-        if (found == null) return
+    private fun pay(time: Long) {
+        settleUp()
+        replaced(time, hasEnded = false)
+    }
+
+    private fun settleUp() {
         base = original
         found = null
         isChosen = false
-        paidAt = time
+    }
+
+    /** The server remembers something else for the application. For a stream that [hasEnded] that settles it. */
+    fun replaced(time: Long, hasEnded: Boolean) {
+        if (hasEnded) settleUp()
+        if (written.isNotEmpty() && replacedAt == null) replacedAt = time
     }
 
     fun recall(time: Long) {
         base = original
         isChosen = false
-        if (now == base) pay(time)
+        if (isOwed && now == base) pay(time)
+    }
+
+    /** The stream has ended. What the server has forgotten since is owed to nobody then. */
+    fun end() {
+        if (written.isEmpty() || replacedAt != null) settleUp()
     }
 
     fun forget() {
-        base = original
-        found = null
-        isChosen = false
-        paidAt = null
+        settleUp()
+        forgetWritten()
+    }
+
+    fun forgetWritten() {
         written.clear()
+        replacedAt = null
+    }
+
+    /** A stream that was on its way before may still turn out to have been handed the value. */
+    fun expire(time: Long, oldestArrival: Long?) {
+        val end = lingersUntil ?: return
+        if (time >= end && (oldestArrival == null || oldestArrival > end)) forgetWritten()
     }
 
     /** Whether a stream that is at [value] may have it from here, and not from before it was changed. */
     fun wasLeftAt(value: T, isSame: (T, T) -> Boolean): Boolean =
-        isRemembered && !isSame(value, original) && written.any { isSame(it, value) }
+        !isSame(value, original) && written.any { isSame(it, value) }
 
-    /** The same record for another stream, which is at [value]. */
-    fun handOver(value: T): Setting<T> {
+    /**
+     * The same record for another stream, which is at [value]. What was chosen
+     * for one application by its name is nothing to a stream of another.
+     */
+    fun handOver(value: T, isInFamily: Boolean): Setting<T> {
         val heir = Setting(value)
-        heir.base = base
+        heir.base = if (isInFamily) base else original
         heir.found = original
-        heir.isChosen = isChosen
+        heir.isChosen = isInFamily && isChosen
         heir.written += value
         return heir
     }

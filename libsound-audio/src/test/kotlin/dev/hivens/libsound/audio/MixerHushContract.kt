@@ -23,10 +23,14 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
+import kotlin.math.cbrt
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -134,15 +138,41 @@ abstract class MixerHushContract {
         val player = Player("player")
         player.row.moveChannelsTo(FULL, FULL / 2)
         val hush = mixer.hush(to = 0.125f, which = ::isOfThisRun)
-        // The slider shows the cube root, so an eighth is half way.
-        player.row.channelsShouldSettleAt(FULL / 2, FULL / 4)
+        player.row.channelsShouldSettleAt(halfOf(FULL), halfOf(FULL / 2))
         player.row.shouldBeMuted(false)
         hush.close()
         player.row.channelsShouldSettleAt(FULL, FULL / 2)
     }
 
+    /**
+     * Where a hush to an eighth has a slider that was at [level]. It shows the
+     * cube root, so that is half way, less the hair that marks what a hush sets.
+     */
+    private fun halfOf(level: Int): Int = (level * cbrt(0.125 * StreamChanges.A_HAIR_BELOW)).roundToInt()
+
     @Test
-    fun `a person at the mixer during a hush has the last word`() {
+    fun `a question may ask the mixer for anything, also while somebody else puts everything back`() {
+        val player = Player("player")
+        awaitSetUp()
+        val isAsked = CountDownLatch(1)
+        val hushing = CompletableFuture.supplyAsync {
+            mixer.hush { stream ->
+                isAsked.countDown()
+                Thread.sleep(300)
+                mixer.setDeviceVolume(DeviceId("no such device"), 0.5f)
+                mixer.streams()
+                isOfThisRun(stream)
+            }
+        }
+        isAsked.await(10, TimeUnit.SECONDS) shouldBe true
+        CompletableFuture.runAsync { mixer.restoreAll() }.get(20, TimeUnit.SECONDS)
+        hushing.get(20, TimeUnit.SECONDS).close()
+        player.row.shouldBeMuted(false)
+        player.row.channelsShouldSettleAt(FULL, FULL)
+    }
+
+    @Test
+    fun `a person at the mixer during a hush has the last word, for the next track as well`() {
         val moved = Player("moved")
         val unmuted = Player("unmuted")
         val left = Player("left")
@@ -156,6 +186,11 @@ abstract class MixerHushContract {
         moved.row.shouldBeMuted(false)
         unmuted.row.press(false)
         unmuted.row.channelsShouldSettleAt(50_000, 40_000)
+        unmuted.stop()
+        val next = Player("unmuted")
+        // Past the moment in which a hush would have it down.
+        Thread.sleep(300)
+        next.row.isMuted() shouldBe false
         hush.close()
         left.row.shouldBeMuted(false)
         moved.row.channelsShouldSettleAt(30_000, 20_000)
@@ -197,10 +232,10 @@ abstract class MixerHushContract {
         val first = Player("player")
         first.row.moveChannelsTo(50_000, 40_000)
         val hush = mixer.hush(to = 0.125f, which = ::isOfThisRun)
-        first.row.channelsShouldSettleAt(25_000, 20_000)
+        first.row.channelsShouldSettleAt(halfOf(50_000), halfOf(40_000))
         first.stop()
         val second = Player("player")
-        second.row.channelsShouldSettleAt(25_000, 20_000)
+        second.row.channelsShouldSettleAt(halfOf(50_000), halfOf(40_000))
         hush.close()
         second.row.channelsShouldSettleAt(50_000, 40_000)
     }

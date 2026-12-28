@@ -85,15 +85,31 @@ internal class OwnStream {
     @Volatile
     private var level: OwnStreams.Level? = null
 
-    /** Where the last samples were turned to. Only for the thread that hands samples over. */
+    // The way from one level to the next, which can take several calls. Only for
+    // the thread that hands samples over.
+
+    /** Where the last sample was turned to. */
     private var heard = 1f
+
+    /** Where the way began. */
+    private var from = 1f
+
+    /** Where it leads, or where it led. */
+    private var to = 1f
+
+    /** How many frames of it have been handed over. */
+    private var done = RAMP_FRAMES
 
     /** From here on this sink plays the stream called [name], and no other. */
     @Synchronized
     fun plays(name: String) {
         if (this.name == name) return
         end()
-        level = OwnStreams.enter(name).also { heard = it.factor }
+        level = OwnStreams.enter(name).also {
+            heard = it.factor
+            to = heard
+            done = RAMP_FRAMES
+        }
         this.name = name
     }
 
@@ -110,22 +126,27 @@ internal class OwnStream {
      *
      * Allocates nothing, because it runs in a callback on some backends. A new
      * level is reached over a few milliseconds and not from one sample to the
-     * next, which would be a click.
+     * next, which would be a click. Where a call has fewer frames than that, the
+     * next one goes on from there.
      */
     fun turnDown(samples: MemorySegment, length: Long, format: AudioFormat) {
-        val from = heard
-        val to = level?.factor ?: 1f
-        if (from == 1f && to == 1f) return
-        heard = to
-        val frame = format.bytesPerFrame
-        val ramp = if (from == to) 0L else minOf(length, RAMP_FRAMES * frame)
-        var done = 0L
-        while (done < ramp) {
-            val slice = minOf(SLICE_FRAMES * frame, ramp - done)
-            done += slice
-            SampleVolume.scale(samples, done - slice, slice, format.encoding, from + (to - from) * done / ramp)
+        val wanted = level?.factor ?: 1f
+        if (wanted != to) {
+            from = heard
+            to = wanted
+            done = 0
         }
-        SampleVolume.scale(samples, ramp, length - ramp, format.encoding, to)
+        if (heard == 1f && to == 1f) return
+        val frames = length / format.bytesPerFrame
+        var at = 0L
+        while (at < frames && done < RAMP_FRAMES) {
+            val slice = minOf(SLICE_FRAMES, RAMP_FRAMES - done, frames - at)
+            done += slice
+            heard = if (done == RAMP_FRAMES) to else from + (to - from) * done / RAMP_FRAMES
+            SampleVolume.scale(samples, at * format.bytesPerFrame, slice * format.bytesPerFrame, format.encoding, heard)
+            at += slice
+        }
+        SampleVolume.scale(samples, at * format.bytesPerFrame, (frames - at) * format.bytesPerFrame, format.encoding, heard)
     }
 
     private companion object {
