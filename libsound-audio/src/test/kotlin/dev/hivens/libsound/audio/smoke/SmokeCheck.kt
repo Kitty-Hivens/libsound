@@ -499,9 +499,7 @@ private fun aHushOnWhatTheJdkPlays(mixer: VolumeMixer) {
         return
     }
     try {
-        // A mixer takes a moment to learn that no sink of ours plays this one.
-        repeat(20) { if (!person.setVolume(found.id, 0.6f)) Thread.sleep(50) }
-        check("somebody else's mixer moves it", isAt(0.6f, muted = false))
+        check("a mixer that has just opened moves it", person.setVolume(found.id, 0.6f) && isAt(0.6f, muted = false))
         Thread.sleep(1_200)
         val faded = mixer.hush(fade = Fade(600), which = ::isTheJdks)
         check("a hush with a fade returns before the stream is down", row()?.muted == false)

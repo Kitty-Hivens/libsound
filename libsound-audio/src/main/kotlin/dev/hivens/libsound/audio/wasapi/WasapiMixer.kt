@@ -21,6 +21,7 @@ import dev.hivens.libsound.audio.StreamThread
 import dev.hivens.libsound.audio.StreamWrite
 import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.isSameVolume
+import dev.hivens.libsound.audio.pauseFor
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -84,7 +85,9 @@ internal class WasapiMixer private constructor(
 
     private val listeners = CopyOnWriteArrayList<(StreamEvent) -> Unit>()
 
-    private val streamChanges = StreamChanges(SessionStreams(), StreamThread("libsound-wasapi-volumes"))
+    private val sessions = SessionStreams()
+
+    private val streamChanges = StreamChanges(sessions, StreamThread("libsound-wasapi-volumes"))
 
     /**
      * What tells the changes made here from everybody else's when the service
@@ -166,10 +169,23 @@ internal class WasapiMixer private constructor(
     }
 
     override fun setVolume(id: StreamId, volume: Float): Boolean =
-        !closed.get() && streamChanges.setVolume(id, volume)
+        awaitSettled(id) && streamChanges.setVolume(id, volume)
 
     override fun setMuted(id: StreamId, muted: Boolean): Boolean =
-        !closed.get() && streamChanges.setMuted(id, muted)
+        awaitSettled(id) && streamChanges.setMuted(id, muted)
+
+    /**
+     * Waits until it is known who plays in a session of this process, see
+     * [readingOf], and answers whether there is still a mixer to ask. Outside
+     * every lock, so nothing else is held up by it.
+     */
+    private fun awaitSettled(id: StreamId): Boolean {
+        while (!closed.get()) {
+            if (sessions.read(setOf(id)).singleOrNull()?.isSettled != false) break
+            pauseFor(CLAIM_POLL_NANOS)
+        }
+        return !closed.get()
+    }
 
     override fun hush(to: Float, fade: Fade?, which: (AudioStream) -> Boolean): Hush =
         streamChanges.hush(to, fade, which)
@@ -205,13 +221,18 @@ internal class WasapiMixer private constructor(
             return roundTrip.withLock { writes.map { if (isReleased) StreamAnswer.GONE else write(it) } }
         }
 
+        /**
+         * Each of the three whatever became of the others. A session whose volume
+         * cannot be put back is at least to be heard again.
+         */
         private fun write(write: StreamWrite<Float>): StreamAnswer {
             val watch = watched[write.id.value] ?: return StreamAnswer.GONE
             val isDone = runCatching {
                 withVolumeOf(watch) { volume ->
-                    (write.muted != true || writeMute(volume, true)) &&
-                        (write.level == null || writeVolume(volume, write.level)) &&
-                        (write.muted != false || writeMute(volume, false))
+                    val isSilenced = write.muted != true || writeMute(volume, true)
+                    val isMoved = write.level == null || writeVolume(volume, write.level)
+                    val isHeard = write.muted != false || writeMute(volume, false)
+                    isSilenced && isMoved && isHeard
                 }
             }.getOrNull()
             return if (isDone == true) StreamAnswer.TAKEN else StreamAnswer.REFUSED
@@ -361,6 +382,9 @@ internal class WasapiMixer private constructor(
         dispatch.shutdown()
         ignoringFailure { dispatch.awaitTermination(2, TimeUnit.SECONDS) }
         ignoringFailure { streamChanges.close() }
+        // For what is let go of below. A close with nothing to put back has not
+        // been near COM on this thread.
+        ignoringFailure { com.ensureComOnThisThread() }
         // Under the walk lock. com.close() frees the arena holding the vtables
         // the audio service calls through, and a walk in flight is holding
         // interfaces from it. One that waits for the lock finds it released.
@@ -952,6 +976,7 @@ internal class WasapiMixer private constructor(
 
         /** Many times what a sink takes from its session being there to claiming it. */
         private const val UNCLAIMED_NANOS = 250_000_000L
+        private const val CLAIM_POLL_NANOS = 10_000_000L
 
         /** Open a mixer, or null anywhere that is not a Windows with an audio service. */
         fun openOrNull(): VolumeMixer? {

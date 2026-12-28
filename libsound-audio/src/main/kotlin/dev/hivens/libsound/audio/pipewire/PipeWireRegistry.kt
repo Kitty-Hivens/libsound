@@ -188,8 +188,8 @@ internal class PipeWireRegistry private constructor(
          * in the moment it appears is drawn as a paused one.
          */
         val running: Boolean? = null,
-        /** When this connection first heard of it. */
-        val since: Long = System.nanoTime(),
+        /** When it appeared, or null for one that was there before this connection. */
+        val since: Long?,
     ) {
         /** Whether a property is set and set to yes, by the spellings the session manager takes. */
         fun says(property: String): Boolean =
@@ -261,6 +261,10 @@ internal class PipeWireRegistry private constructor(
 
     /** Built once, so a profile event hands its numbers to the same object every cycle. */
     private val recordFollower = SpaPodReader.FollowerSink(missed::record)
+
+    /** False while what arrives is what was on the graph already, see [settle]. */
+    @Volatile
+    private var hasSettled = false
 
     /** The metadata global this is bound to, or -1 while nothing is. */
     @Volatile
@@ -435,8 +439,16 @@ internal class PipeWireRegistry private constructor(
      */
     fun isPlaying(serial: Long): Boolean {
         if (playing.containsKey(serial)) return true
-        calls.withLock { if (!closed.get()) roundTrip() }
+        catchUp()
         return playing.containsKey(serial)
+    }
+
+    /**
+     * Takes in all that the graph has said by now. A round trip, so not from a
+     * thread of either loop and not under the lock of one.
+     */
+    fun catchUp() {
+        calls.withLock { if (!closed.get()) roundTrip() }
     }
 
     /**
@@ -935,6 +947,7 @@ internal class PipeWireRegistry private constructor(
             isStream = streaming != null,
             serial = serial,
             properties = entries,
+            since = if (hasSettled) System.nanoTime() else null,
         )
         // What a capture aimed at one application checks against. Playback only,
         // because recording something that is itself recording is not a thing
@@ -1091,8 +1104,12 @@ internal class PipeWireRegistry private constructor(
      * the stream says of itself comes with its first state, and before that it
      * cannot be told whose it is.
      */
-    private fun isSettled(id: Int, node: GraphNode): Boolean = node.running != null &&
-        (links.values.any { (output, input) -> output == id || input == id } || System.nanoTime() - node.since > UNLINKED_NANOS)
+    private fun isSettled(id: Int, node: GraphNode): Boolean {
+        if (node.running == null) return false
+        val since = node.since ?: return true
+        return links.values.any { (output, input) -> output == id || input == id } ||
+            System.nanoTime() - since > UNLINKED_NANOS
+    }
 
     /**
      * Write a volume, a mute or both to one of the rows a mixer draws, by its
@@ -1103,14 +1120,20 @@ internal class PipeWireRegistry private constructor(
      * more from this connection until that has answered. A stopped one never
      * does, and what waited behind it would be carried out when it goes on, long
      * after it was meant.
+     *
+     * The caller learned of the stream over another connection, which can be
+     * ahead of this one. The first round trip brings in the stream and the second
+     * its volume, which is asked for when the stream is heard of.
      */
     fun changeStream(serial: Long, write: StreamWrite<List<Float>>): StreamAnswer = calls.withLock {
         if (closed.get()) return@withLock StreamAnswer.GONE
         runCatching {
             loop.locked {
-                val (id, node) = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial }
-                    ?: return@locked StreamAnswer.GONE
+                fun found() = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial }
+                repeat(2) { if ((found()?.value?.volumeChannels ?: 0) == 0) roundTripLocked() }
+                val (id, node) = found() ?: return@locked StreamAnswer.GONE
                 val proxy = nodeProxies[id] ?: return@locked StreamAnswer.GONE
+                if (write.level != null && node.volumeChannels == 0) return@locked StreamAnswer.REFUSED
                 val volumes = write.level?.let { perChannel(it, node.volumeChannels) }
                 val proxyId = proxyId(proxy)
                 refusedProxies -= proxyId
@@ -2065,11 +2088,10 @@ internal class PipeWireRegistry private constructor(
     private fun settle() {
         if (!roundTrip()) {
             log.debug("the graph did not answer the first sync; the device list may be short")
-            return
-        }
-        if (!roundTrip()) {
+        } else if (!roundTrip()) {
             log.debug("the graph did not answer the second sync; the default may be unknown")
         }
+        hasSettled = true
     }
 
     /**

@@ -437,10 +437,16 @@ class PipeWireMixerTest {
             "a new device" to { mixer, _ -> mixer.createVirtualSink(name) },
         ).forEach { (what, call) ->
             GraphRelay.toTheServer().use { relay ->
-                checkNotNull(relay.through { PipeWireMixer.openOrNull("$appName relayed") }).use { mixer ->
-                    val row = eventually("our own row") {
-                        mixer.streams().firstOrNull { it.applicationName == appName && it.device != null }
-                    }.id
+                fun rowIn(mixer: VolumeMixer) = eventually("our own row") {
+                    mixer.streams().firstOrNull { it.applicationName == appName && it.device != null }
+                }.id
+                val opened = relay.through {
+                    // The first change opens a connection for all of them, which
+                    // has to go through the relay like the one that listens.
+                    PipeWireMixer.openOrNull("$appName relayed")?.also { it.setVolume(rowIn(it), 1f) shouldBe true }
+                }
+                checkNotNull(opened).use { mixer ->
+                    val row = rowIn(mixer)
                     relay.hold()
                     val underWay = CompletableFuture.supplyAsync { call(mixer, row) }
                     eventually("$what to be asked for") { true.takeIf { relay.hasHeldSomething() } }

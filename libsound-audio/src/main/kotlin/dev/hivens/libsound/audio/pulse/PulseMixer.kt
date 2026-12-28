@@ -24,8 +24,10 @@ import dev.hivens.libsound.audio.StreamReading
 import dev.hivens.libsound.audio.StreamServer
 import dev.hivens.libsound.audio.StreamThread
 import dev.hivens.libsound.audio.StreamWrite
+import dev.hivens.libsound.audio.heardOf
 import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.isSameVolume
+import dev.hivens.libsound.audio.pauseFor
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -89,8 +91,6 @@ import kotlin.math.roundToInt
 internal class PulseMixer private constructor(
     private val pulse: PulseContext,
     private val applicationName: String,
-    /** The mixer this one is the [standIn] of, which is told what happens to streams. */
-    private val owner: PulseMixer?,
 ) : VolumeMixer {
 
     private val log = LoggerFactory.getLogger("libsound.Mixer")
@@ -133,7 +133,7 @@ internal class PulseMixer private constructor(
     private val devices = PulseDeviceUndo(DeviceServer())
 
     /** Which streams have been here long enough for a silence to be somebody's choice. */
-    private val silence = PulseSilence(System::nanoTime, ::pause)
+    private val silence = PulseSilence(System::nanoTime) { pauseFor(it) }
 
     /** Which device each stream was last seen on, so a meter knows where to listen. */
     private val lastDeviceIndexes = ConcurrentHashMap<PulseStreamHandle, Int>()
@@ -305,15 +305,16 @@ internal class PulseMixer private constructor(
     }
 
     /**
-     * A second connection for the streams, once a write over this one went
-     * unanswered. Under the lock of [streamChanges].
+     * The connection that volumes and mutes of streams go out on, opened for the
+     * first of them. Under the lock of [streamChanges].
      *
-     * pipewire-pulse speaks to the graph over one connection for each client,
-     * and the graph reads nothing more from it until the process that the last
-     * write went to has answered. A stopped one never does. From then on nothing
-     * is changed over this connection, and no volume is heard of either.
+     * Never the one everything else is asked over. pipewire-pulse speaks to the
+     * graph over one connection for each client, and the graph reads nothing
+     * more from it until the process that the last write went to has answered. A
+     * stopped one never does, and this mixer would list no new stream and change
+     * no device from there on.
      */
-    private var standIn: PulseMixer? = null
+    private var writer: PulseMixer? = null
 
     private lateinit var sinkInputStub: MemorySegment
     private lateinit var sourceOutputStub: MemorySegment
@@ -424,17 +425,19 @@ internal class PulseMixer private constructor(
      */
     private fun streamNow(handle: PulseStreamHandle): AudioStream? = rowNow(handle)?.toStream()
 
-    private fun rowNow(handle: PulseStreamHandle): Row? {
-        val row = roundTrip.withLock {
+    private fun rowNow(handle: PulseStreamHandle): Row? = rowsNow(handle)?.firstOrNull()
+
+    /** The same, empty for a stream that is not there and null where the server did not answer. */
+    private fun rowsNow(handle: PulseStreamHandle): List<Row>? {
+        val found = roundTrip.withLock {
             if (isReleased) return null
-            val found = walkOne(handle)?.firstOrNull() ?: return null
-            if (found.deviceIndex != INVALID_INDEX && !deviceNames(found.direction).containsKey(found.deviceIndex)) {
-                resolveDeviceName(found.direction, found.deviceIndex)
-            }
-            found
+            val rows = walkOne(handle) ?: return null
+            rows.filter { it.deviceIndex != INVALID_INDEX && !deviceNames(it.direction).containsKey(it.deviceIndex) }
+                .forEach { resolveDeviceName(it.direction, it.deviceIndex) }
+            rows
         }
-        noted(row)
-        return row
+        found.forEach(::noted)
+        return found
     }
 
     /**
@@ -490,16 +493,12 @@ internal class PulseMixer private constructor(
         return time - placed > OVERTAKEN_NANOS || age > PLACED_NANOS
     }
 
-    // The three below are what [StreamChanges] asks of one connection.
-
-    private fun readings(): List<StreamReading<List<Int>>>? = rowsNow()?.map(::readingOf)
-
-    private fun readingOf(id: StreamId): StreamReading<List<Int>>? =
-        PulseStreamHandle.parse(id)?.let(::rowNow)?.let(::readingOf)
-
     /**
      * One request after the other. What waits behind one that is not answered
      * would be carried out when the process goes on, long after it was meant.
+     *
+     * A refusal of one does not cost the other its turn. A stream whose volume
+     * cannot be put back is at least to be heard again.
      */
     private fun changeStream(write: StreamWrite<List<Int>>): StreamAnswer {
         val handle = PulseStreamHandle.parse(write.id) ?: return StreamAnswer.GONE
@@ -508,15 +507,16 @@ internal class PulseMixer private constructor(
             write.level?.let { volumeOf(handle, it) },
             muteOf(handle, false).takeIf { write.muted == false },
         )
+        var answer = StreamAnswer.TAKEN
         requests.forEach { request ->
             when (controlStream(request)) {
                 0 -> Unit
                 NO_ANSWER -> return StreamAnswer.NONE
                 PulseAbi.ERR_NOENTITY -> return StreamAnswer.GONE
-                else -> return StreamAnswer.REFUSED
+                else -> answer = StreamAnswer.REFUSED
             }
         }
-        return StreamAnswer.TAKEN
+        return answer
     }
 
     /** One whose volume cannot be set has a volume of no channels here, and a hush can only silence it. */
@@ -532,32 +532,47 @@ internal class PulseMixer private constructor(
     /** The streams of this server as [StreamChanges] sees them, with volumes on the server's own cubic scale. */
     private inner class PulseStreams : StreamServer<List<Int>> {
 
-        override fun readAll(): List<StreamReading<List<Int>>>? = (standIn ?: this@PulseMixer).readings()
+        override fun readAll(): List<StreamReading<List<Int>>>? = rowsNow()?.map(::readingOf)
 
+        /**
+         * One stream is looked at right before it is written to, so the
+         * connection for that is made ready first. Opening it in between would
+         * leave a gap in which somebody could change the stream unseen.
+         */
         override fun read(ids: Set<StreamId>): List<StreamReading<List<Int>>>? {
             val only = ids.singleOrNull() ?: return readAll()?.filter { it.stream.id in ids }
-            return listOfNotNull((standIn ?: this@PulseMixer).readingOf(only))
+            val handle = PulseStreamHandle.parse(only) ?: return emptyList()
+            writerNow()
+            return rowsNow(handle)?.map(::readingOf).also { looked = it?.singleOrNull() }
         }
+
+        /** What the last look at one stream found. */
+        private var looked: StreamReading<List<Int>>? = null
 
         /** The streams whose process did not answer. */
         private val unanswering = HashSet<StreamId>()
 
-        override fun write(writes: List<StreamWrite<List<Int>>>): List<StreamAnswer> =
-            writes.map { if (it.id in unanswering) lastWord(it) else tell(it) }
+        override fun write(writes: List<StreamWrite<List<Int>>>): List<StreamAnswer> = writes.map { write ->
+            val before = looked?.takeIf { it.stream.id == write.id } ?: read(setOf(write.id))?.singleOrNull()
+            if (write.id in unanswering) lastWord(write, before) else tell(write, before)
+        }
 
-        private fun tell(write: StreamWrite<List<Int>>): StreamAnswer {
-            val answer = (standIn ?: this@PulseMixer).changeStream(write)
-            if (answer != StreamAnswer.NONE) return answer
-            val next = openOrNull(applicationName, owner = this@PulseMixer) ?: return answer
+        private fun tell(write: StreamWrite<List<Int>>, before: StreamReading<List<Int>>?): StreamAnswer {
+            val answer = (writerNow() ?: this@PulseMixer).changeStream(write)
+            if (answer != StreamAnswer.NONE) return answer.onceHeardOf(write, before)
             log.info("the process of {} does not answer, so the others are asked over another connection", write.id)
             unanswering += write.id
-            goOnOver(next)
+            writer?.close()
+            writer = null
             return answer
         }
 
-        private fun goOnOver(next: PulseMixer) {
-            standIn?.close()
-            standIn = next
+        /** The one there is, or another where it has been lost. Null where this mixer has lost its own. */
+        private fun writerNow(): PulseMixer? {
+            writer?.takeIf { it.isConnected() }?.let { return it }
+            writer?.close()
+            writer = if (isConnected()) writerOrNull(applicationName) else null
+            return writer
         }
 
         /**
@@ -566,21 +581,28 @@ internal class PulseMixer private constructor(
          * here. A volume and a mute are two requests, and take a connection each
          * where the first is not answered.
          */
-        private fun lastWord(write: StreamWrite<List<Int>>): StreamAnswer {
-            val alone = openOrNull(applicationName, owner = this@PulseMixer) ?: return StreamAnswer.NONE
-            val answer = alone.changeStream(write)
-            if (answer == StreamAnswer.TAKEN) {
+        private fun lastWord(write: StreamWrite<List<Int>>, before: StreamReading<List<Int>>?): StreamAnswer {
+            val answer = alone(write)
+            if (answer != StreamAnswer.NONE) {
                 unanswering -= write.id
-                // The one that knows of it. Another hears of it a moment later,
-                // and until then would have the stream where it was before.
-                goOnOver(alone)
-                return answer
+                return answer.onceHeardOf(write, before)
             }
-            alone.close()
-            if (answer != StreamAnswer.NONE || write.level == null || write.muted == null) return answer
+            if (write.level == null || write.muted == null) return answer
             // In the order changeStream has them, so this is the one it did not come to.
-            val second = StreamWrite(write.id, write.level.takeIf { write.muted }, write.muted.takeIf { !write.muted })
-            return openOrNull(applicationName, owner = null)?.use { it.changeStream(second) } ?: StreamAnswer.NONE
+            return alone(StreamWrite(write.id, write.level.takeIf { write.muted }, write.muted.takeIf { !write.muted }))
+        }
+
+        private fun alone(write: StreamWrite<List<Int>>): StreamAnswer =
+            writerOrNull(applicationName)?.use { it.changeStream(write) } ?: StreamAnswer.NONE
+
+        /** The answer, given once this connection knows of all that was carried out. */
+        private fun StreamAnswer.onceHeardOf(write: StreamWrite<List<Int>>, before: StreamReading<List<Int>>?) = when {
+            this == StreamAnswer.TAKEN -> heardOf(write, before)
+            this == StreamAnswer.REFUSED && write.level != null && write.muted != null -> {
+                heardOf(StreamWrite(write.id, null, write.muted), before)
+                this
+            }
+            else -> this
         }
 
         override fun scaled(level: List<Int>, factor: Float): List<Int> {
@@ -763,6 +785,10 @@ internal class PulseMixer private constructor(
         runCatching(part).onFailure { log.warn("a part of the restore failed: {}", it.message) }
     }
 
+    private fun isConnected(): Boolean = roundTrip.withLock {
+        !isReleased && pulse.locked { lib.handle("pa_context_get_state").invokeExact(pulse.context) as Int == PulseAbi.CONTEXT_READY }
+    }
+
     private fun refusal(): String = if (controlError == 0) "no answer" else lib.strerror(controlError)
 
     override fun onStreamsChanged(handler: (StreamEvent) -> Unit): () -> Unit {
@@ -864,7 +890,7 @@ internal class PulseMixer private constructor(
         ignoringFailure { restoreOnClose() }
         // What was asked for between that restore and this goes back too.
         ignoringFailure { streamChanges.close() }
-        standIn?.close()
+        writer?.close()
         // Under the round-trip lock, because closing frees the mainloop and the
         // arena holding every upcall stub. A caller that passed the closed check
         // a moment earlier is inside a round trip right now, and the flag alone
@@ -923,26 +949,7 @@ internal class PulseMixer private constructor(
 
         override fun nanoTime(): Long = System.nanoTime()
 
-        override fun pause(nanos: Long) = this@PulseMixer.pause(nanos)
-    }
-
-    /**
-     * Sleep for all of [nanos], on an interrupted thread too. A close is often
-     * run by one, and what it waits for is needed then as much as ever.
-     */
-    private fun pause(nanos: Long) {
-        val deadline = System.nanoTime() + nanos
-        var interrupted = false
-        while (true) {
-            val left = deadline - System.nanoTime()
-            if (left <= 0) break
-            try {
-                TimeUnit.NANOSECONDS.sleep(left)
-            } catch (_: InterruptedException) {
-                interrupted = true
-            }
-        }
-        if (interrupted) Thread.currentThread().interrupt()
+        override fun pause(nanos: Long) = pauseFor(nanos)
     }
 
     /**
@@ -1065,7 +1072,7 @@ internal class PulseMixer private constructor(
         val deadline = System.nanoTime() + INTROSPECT_TIMEOUT_NANOS
         while (!expected(sinkNow(name))) {
             if (System.nanoTime() > deadline) return false
-            pause(DEVICE_POLL_NANOS)
+            pauseFor(DEVICE_POLL_NANOS)
         }
         return true
     }
@@ -1519,7 +1526,7 @@ internal class PulseMixer private constructor(
             placedAt.remove(handle)
         }
         if (kind == PulseAbi.SUBSCRIPTION_EVENT_NEW) appearedAt[handle] = System.nanoTime()
-        (owner ?: this).streamChanges.stir()
+        streamChanges.stir()
         if (listeners.isEmpty()) return
         val reported = when (kind) {
             PulseAbi.SUBSCRIPTION_EVENT_NEW -> PulseEventBatch.Kind.NEW
@@ -1807,6 +1814,7 @@ internal class PulseMixer private constructor(
 
         private const val INTROSPECT_TIMEOUT_NANOS = 2_000_000_000L
 
+
         /** One round trip per poll while a device is on its way into the list or out of it. */
         private const val DEVICE_POLL_NANOS = 20_000_000L
 
@@ -1827,16 +1835,21 @@ internal class PulseMixer private constructor(
          * connection a sink is writing through puts introspection traffic on the
          * path that carries audio timing.
          */
-        fun openOrNull(applicationName: String): VolumeMixer? = openOrNull(applicationName, owner = null)
+        fun openOrNull(applicationName: String): VolumeMixer? = connectOrNull(applicationName) {
+            primeDeviceNames()
+            deviceRows.values.forEach { devices.knownFromBefore(it.reading()) }
+            subscribe()
+        }
 
-        private fun openOrNull(applicationName: String, owner: PulseMixer?): PulseMixer? {
+        /** One that is only written over, see [writer]. It lists nothing and hears of nothing. */
+        private fun writerOrNull(applicationName: String): PulseMixer? = connectOrNull(applicationName) {}
+
+        private fun connectOrNull(applicationName: String, prepare: PulseMixer.() -> Unit): PulseMixer? {
             val context = PulseContext.connectOrNull(applicationName) ?: return null
             return runCatching {
-                PulseMixer(context, applicationName, owner).apply {
+                PulseMixer(context, applicationName).apply {
                     installStubs()
-                    primeDeviceNames()
-                    deviceRows.values.forEach { devices.knownFromBefore(it.reading()) }
-                    subscribe()
+                    prepare()
                 }
             }.getOrElse {
                 log.debug("mixer unavailable: {}", it.message)
