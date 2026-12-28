@@ -3,6 +3,14 @@
 All notable changes to libsound will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Fixed
+- The processing sinks round to the nearest step of an integer encoding. They cut
+  towards zero, which silenced whatever was within a step of silence and took a
+  step off every sample once a `LimiterSink` had held anything down, long after it
+  let go.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added
