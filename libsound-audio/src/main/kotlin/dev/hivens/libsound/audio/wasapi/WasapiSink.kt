@@ -9,6 +9,7 @@ import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.GroupVolume
 import dev.hivens.libsound.audio.GroupVolumes
+import dev.hivens.libsound.audio.OwnStream
 import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.identityOfVolume
 import dev.hivens.libsound.audio.ignoringFailure
@@ -76,6 +77,9 @@ internal class WasapiSink(
     private val group: GroupVolume? = volumes.of(config)
 
     private val volumeHandlers = volumes.handlers()
+
+    /** Where a hush turns this sink's session down. */
+    private val ownStream = OwnStream()
 
     /**
      * Which session a sink in a group is in while it is open: the endpoint's and
@@ -306,6 +310,7 @@ internal class WasapiSink(
                     // since the first line found nothing to release, and would
                     // leave this stream playing with nobody to end it.
                     if (closed.get()) throw AudioException("sink is closed")
+                    services.session?.let(com::sessionInstance)?.let(ownStream::plays)
                     // Read before the fields are published, because both of
                     // these throw and what they would leave behind is a sink
                     // holding interfaces it has not taken ownership of yet.
@@ -408,11 +413,12 @@ internal class WasapiSink(
                     val bytes = (chunkFrames * format.bytesPerFrame).toInt()
                     val from = (offset + writtenFrames * format.bytesPerFrame).toInt()
                     val scaled = scaledHere(data, from, bytes, format)
-                    val buffer = getBuffer(call, renderClient, chunkFrames.toInt())
+                    val chunk = getBuffer(call, renderClient, chunkFrames.toInt()).reinterpret(bytes.toLong())
                     MemorySegment.copy(
                         scaled ?: data, if (scaled == null) from else 0,
-                        buffer.reinterpret(bytes.toLong()), ValueLayout.JAVA_BYTE, 0L, bytes,
+                        chunk, ValueLayout.JAVA_BYTE, 0L, bytes,
                     )
+                    ownStream.turnDown(chunk, bytes.toLong(), format)
                     releaseBuffer(renderClient, chunkFrames.toInt())
                     writtenFrames += chunkFrames
                 }
@@ -723,6 +729,7 @@ internal class WasapiSink(
         }
         running = false
         releaseInterfaces()
+        ownStream.end()
         volumeHandlers.clear()
         openFormat = null
     }

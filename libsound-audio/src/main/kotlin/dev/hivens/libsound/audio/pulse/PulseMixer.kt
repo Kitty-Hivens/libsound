@@ -8,12 +8,26 @@ import dev.hivens.libsound.AudioDevice
 import dev.hivens.libsound.CardId
 import dev.hivens.libsound.ChannelLayout
 import dev.hivens.libsound.DeviceId
+import dev.hivens.libsound.Fade
+import dev.hivens.libsound.Hush
 import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.StreamEvent
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.VolumeMixer
+import dev.hivens.libsound.audio.OwnProperties
+import dev.hivens.libsound.audio.OwnStreams
+import dev.hivens.libsound.audio.StreamAnswer
+import dev.hivens.libsound.audio.StreamChanges
+import dev.hivens.libsound.audio.StreamMemory
+import dev.hivens.libsound.audio.StreamReading
+import dev.hivens.libsound.audio.StreamServer
+import dev.hivens.libsound.audio.StreamThread
+import dev.hivens.libsound.audio.StreamWrite
+import dev.hivens.libsound.audio.heardOf
 import dev.hivens.libsound.audio.ignoringFailure
+import dev.hivens.libsound.audio.isSameVolume
+import dev.hivens.libsound.audio.pauseFor
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
@@ -25,12 +39,16 @@ import java.lang.invoke.MethodType
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.cbrt
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Everyone else's streams, over the same libpulse the sink uses.
@@ -49,7 +67,14 @@ import kotlin.concurrent.withLock
  * not undo another the user set meanwhile: a stream's volume and mute, a
  * device's volume and mute, the connector a device plays out of, and the
  * profile a card is on. [close] restores whatever is still outstanding. What
- * concerns devices and cards is [PulseDeviceUndo]'s to keep.
+ * concerns devices and cards is [PulseDeviceUndo]'s to keep, and what concerns
+ * streams is [StreamChanges]'s.
+ *
+ * PulseAudio has an extension that reads and writes what it remembers for an
+ * application with no stream open. It is not used. Only PulseAudio itself has
+ * it for every application, where pipewire-pulse passes on the notifications
+ * alone, and an entry is written whole, the device somebody pinned the
+ * application to included.
  *
  * The last two are the ones worth stating plainly, because they are the ones a
  * user cannot undo from a volume slider. A card left on a profile nobody chose
@@ -65,6 +90,7 @@ import kotlin.concurrent.withLock
  */
 internal class PulseMixer private constructor(
     private val pulse: PulseContext,
+    private val applicationName: String,
 ) : VolumeMixer {
 
     private val log = LoggerFactory.getLogger("libsound.Mixer")
@@ -78,25 +104,14 @@ internal class PulseMixer private constructor(
 
     private val listeners = CopyOnWriteArrayList<(StreamEvent) -> Unit>()
 
-    /**
-     * Volume and mute as we first found them, kept apart on purpose.
-     *
-     * One snapshot covering both would restore a field this process never
-     * touched -- lower somebody's volume, and an unrelated mute the user set
-     * afterwards would be undone along with it.
-     *
-     * A volume is kept as the server's own struct, see [copyOf].
-     */
-    private val originalVolumes = ConcurrentHashMap<PulseStreamHandle, ByteArray>()
-    private val originalMutes = ConcurrentHashMap<PulseStreamHandle, Boolean>()
+    /** What this process changed on streams, and how it goes back. */
+    private val streamChanges = StreamChanges(PulseStreams(), StreamThread("libsound-mixer-volumes"))
 
-    /**
-     * Channel count per stream. A cvolume carries its own channel count and the
-     * server matches it against the stream's: sending a fixed two at a mono
-     * stream is a request a strict server is entitled to reject, and half the
-     * streams on a desktop are mono.
-     */
-    private val channelCounts = ConcurrentHashMap<PulseStreamHandle, Int>()
+    /** When each stream appeared that was not there before this mixer, see [isSettled]. */
+    private val appearedAt = ConcurrentHashMap<PulseStreamHandle, Long>()
+
+    /** When each of those was first seen on a device. */
+    private val placedAt = ConcurrentHashMap<PulseStreamHandle, Long>()
 
     private val sinkNames = ConcurrentHashMap<Int, String>()
 
@@ -118,7 +133,7 @@ internal class PulseMixer private constructor(
     private val devices = PulseDeviceUndo(DeviceServer())
 
     /** Which streams have been here long enough for a silence to be somebody's choice. */
-    private val silence = PulseSilence(System::nanoTime, ::pause)
+    private val silence = PulseSilence(System::nanoTime) { pauseFor(it) }
 
     /** Which device each stream was last seen on, so a meter knows where to listen. */
     private val lastDeviceIndexes = ConcurrentHashMap<PulseStreamHandle, Int>()
@@ -141,6 +156,9 @@ internal class PulseMixer private constructor(
      * Always taken before the mainloop lock, never while holding it.
      */
     private val roundTrip = ReentrantLock()
+
+    /** Whether the connection is gone, which is at the very end of a close. Under [roundTrip]. */
+    private var isReleased = false
 
     /** Handlers never run on the mainloop thread. See PulseBackend for why. */
     private val dispatch = Executors.newSingleThreadExecutor { runnable ->
@@ -240,6 +258,64 @@ internal class PulseMixer private constructor(
     /** Why the server refused the last control, or zero where it did not or never answered. */
     private var controlError = 0
 
+    /** What [controlStream] waits for, under the mainloop lock. */
+    private var streamControl: StreamControl? = null
+
+    /**
+     * One request about a stream, and what the server says to it.
+     *
+     * Waited for with a latch and not on the mainloop, which has no wait that
+     * ends by itself. A request that nobody will answer would hold it for the
+     * thirty seconds libpulse gives one.
+     */
+    private class StreamControl(private val token: Long) {
+
+        @Volatile
+        private var error = NO_ANSWER
+
+        private val answered = CountDownLatch(1)
+
+        /** False for the answer to something else. */
+        fun take(token: Long, error: Int): Boolean {
+            if (token != this.token) return false
+            answer(error)
+            return true
+        }
+
+        fun answer(error: Int) {
+            this.error = error
+            answered.countDown()
+        }
+
+        /** An error code, or zero where it was carried out. Also on an interrupted thread, as a close may be. */
+        fun await(): Int {
+            val deadline = System.nanoTime() + INTROSPECT_TIMEOUT_NANOS
+            var isInterrupted = false
+            while (true) {
+                try {
+                    answered.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+                    break
+                } catch (_: InterruptedException) {
+                    isInterrupted = true
+                }
+            }
+            if (isInterrupted) Thread.currentThread().interrupt()
+            return error
+        }
+    }
+
+    /**
+     * The connection that volumes and mutes of streams go out on, opened for the
+     * first of them. Under the lock of [streamChanges].
+     *
+     * Never the one everything else is asked over. pipewire-pulse speaks to the
+     * graph over one connection for each client, and the graph reads nothing
+     * more from it until the process that the last write went to has answered. A
+     * stopped one never does, and this mixer would list no new stream and change
+     * no device from there on.
+     */
+    private var writer: PulseMixer? = null
+
     private lateinit var sinkInputStub: MemorySegment
     private lateinit var sourceOutputStub: MemorySegment
     private lateinit var sinkStub: MemorySegment
@@ -269,18 +345,21 @@ internal class PulseMixer private constructor(
 
     override val isOpen: Boolean get() = !closed.get()
 
+    override fun streams(): List<AudioStream> =
+        if (closed.get()) emptyList() else rowsNow().orEmpty().map { it.toStream() }
+
     /**
-     * Both facilities, in one list.
+     * Both facilities, in one list, or null where the server did not answer.
      *
      * Two round trips rather than one, because the server has two lists and no
      * call that answers both. They are taken under the same lock so that a
      * consumer cannot see half of a change, and the rows carry
      * [AudioStream.direction] so that a panel drawing one half can filter.
      */
-    override fun streams(): List<AudioStream> {
+    private fun rowsNow(): List<Row>? {
         val collected = roundTrip.withLock {
-            if (closed.get()) return emptyList()
-            val playback = walk("pa_context_get_sink_input_info_list", sinkInputStub) ?: return emptyList()
+            if (isReleased) return null
+            val playback = walk("pa_context_get_sink_input_info_list", sinkInputStub) ?: return null
             val capture = walk("pa_context_get_source_output_info_list", sourceOutputStub) ?: emptyList()
             // Name any device we have not seen yet. Priming at open catches the
             // devices that existed then, and this catches one plugged in since,
@@ -294,12 +373,15 @@ internal class PulseMixer private constructor(
                 .forEach { resolveDeviceName(StreamDirection.CAPTURE, it) }
             playback + capture
         }
-        collected.forEach {
-            silence.seen(it.handle)
-            channelCounts[it.handle] = it.channels
-            if (it.deviceIndex != INVALID_INDEX) lastDeviceIndexes[it.handle] = it.deviceIndex
-        }
-        return collected.map { it.toStream() }
+        collected.forEach(::noted)
+        return collected
+    }
+
+    private fun noted(row: Row) {
+        silence.seen(row.handle)
+        if (row.deviceIndex == INVALID_INDEX) return
+        lastDeviceIndexes[row.handle] = row.deviceIndex
+        if (appearedAt.containsKey(row.handle)) placedAt.putIfAbsent(row.handle, System.nanoTime())
     }
 
     /** One introspection walk into [rows]. Caller holds [roundTrip]. */
@@ -343,19 +425,19 @@ internal class PulseMixer private constructor(
      */
     private fun streamNow(handle: PulseStreamHandle): AudioStream? = rowNow(handle)?.toStream()
 
-    private fun rowNow(handle: PulseStreamHandle): Row? {
-        val row = roundTrip.withLock {
-            if (closed.get()) return null
-            val found = walkOne(handle)?.firstOrNull() ?: return null
-            if (found.deviceIndex != INVALID_INDEX && !deviceNames(found.direction).containsKey(found.deviceIndex)) {
-                resolveDeviceName(found.direction, found.deviceIndex)
-            }
-            found
+    private fun rowNow(handle: PulseStreamHandle): Row? = rowsNow(handle)?.firstOrNull()
+
+    /** The same, empty for a stream that is not there and null where the server did not answer. */
+    private fun rowsNow(handle: PulseStreamHandle): List<Row>? {
+        val found = roundTrip.withLock {
+            if (isReleased) return null
+            val rows = walkOne(handle) ?: return null
+            rows.filter { it.deviceIndex != INVALID_INDEX && !deviceNames(it.direction).containsKey(it.deviceIndex) }
+                .forEach { resolveDeviceName(it.direction, it.deviceIndex) }
+            rows
         }
-        silence.seen(row.handle)
-        channelCounts[row.handle] = row.channels
-        if (row.deviceIndex != INVALID_INDEX) lastDeviceIndexes[row.handle] = row.deviceIndex
-        return row
+        found.forEach(::noted)
+        return found
     }
 
     /**
@@ -373,33 +455,174 @@ internal class PulseMixer private constructor(
      */
     private inline fun change(body: () -> Boolean): Boolean = roundTrip.withLock { !closed.get() && body() }
 
-    override fun setVolume(id: StreamId, volume: Float): Boolean {
-        val handle = PulseStreamHandle.parse(id) ?: return false
-        if (closed.get()) return false
-        if (!originalVolumes.containsKey(handle)) awaitVolume(handle)
-        return change {
-            rememberVolume(handle)
-            applyVolume(handle, volume)
-        }
-    }
+    override fun setVolume(id: StreamId, volume: Float): Boolean =
+        awaitSettled(id) && streamChanges.setVolume(id, volume)
 
-    override fun setMuted(id: StreamId, muted: Boolean): Boolean {
+    override fun setMuted(id: StreamId, muted: Boolean): Boolean =
+        awaitSettled(id) && streamChanges.setMuted(id, muted)
+
+    override fun hush(to: Float, fade: Fade?, which: (AudioStream) -> Boolean): Hush =
+        streamChanges.hush(to, fade, which)
+
+    /**
+     * Wait until what a stream reads is its own, and answer whether it can be
+     * asked for a change. Outside every lock, so nothing else is held up by it.
+     */
+    private fun awaitSettled(id: StreamId): Boolean {
         val handle = PulseStreamHandle.parse(id) ?: return false
         if (closed.get()) return false
-        if (!originalMutes.containsKey(handle)) awaitVolume(handle)
-        return change {
-            rememberMute(handle)
-            applyMute(handle, muted)
-        }
+        if (!streamChanges.isOwed(id)) silence.outwait(handle) { rowNow(handle)?.let { !isSettled(it) } }
+        return !closed.get()
     }
 
     /**
-     * Wait until what a stream reads is its own, see [PulseSilence]. The mute
-     * comes with the volume and is not known before it either. Outside
-     * [roundTrip], so nothing else is held up by it.
+     * Whether the volume and the mute of a stream are its own by now.
+     *
+     * PulseAudio knows them before it has the stream. pipewire-pulse lists one
+     * before it has heard of either, see [PulseSilence], and then with what it
+     * came up with. The session manager writes what it remembers for the
+     * application over that and only then gives it a device, and the news of the
+     * device can overtake the other by a moment.
      */
-    private fun awaitVolume(handle: PulseStreamHandle) =
-        silence.outwait(handle) { rowNow(handle)?.let { it.cvolume != null && it.volume == 0f } }
+    private fun isSettled(row: Row): Boolean {
+        val levels = row.levels
+        if ((levels == null || levels.isNotEmpty() && levels.max() == 0) && silence.isInDoubt(row.handle)) return false
+        val time = System.nanoTime()
+        val age = time - (appearedAt[row.handle] ?: return true)
+        val placed = placedAt[row.handle] ?: return age > UNPLACED_NANOS
+        return time - placed > OVERTAKEN_NANOS || age > PLACED_NANOS
+    }
+
+    /**
+     * One request after the other. What waits behind one that is not answered
+     * would be carried out when the process goes on, long after it was meant.
+     *
+     * A refusal of one does not cost the other its turn. A stream whose volume
+     * cannot be put back is at least to be heard again.
+     */
+    private fun changeStream(write: StreamWrite<List<Int>>): StreamAnswer {
+        val handle = PulseStreamHandle.parse(write.id) ?: return StreamAnswer.GONE
+        val requests = listOfNotNull(
+            muteOf(handle, true).takeIf { write.muted == true },
+            write.level?.let { volumeOf(handle, it) },
+            muteOf(handle, false).takeIf { write.muted == false },
+        )
+        var answer = StreamAnswer.TAKEN
+        requests.forEach { request ->
+            when (controlStream(request)) {
+                0 -> Unit
+                NO_ANSWER -> return StreamAnswer.NONE
+                PulseAbi.ERR_NOENTITY -> return StreamAnswer.GONE
+                else -> answer = StreamAnswer.REFUSED
+            }
+        }
+        return answer
+    }
+
+    /** One whose volume cannot be set has a volume of no channels here, and a hush can only silence it. */
+    private fun readingOf(row: Row) = StreamReading(
+        stream = row.toStream(),
+        level = row.levels ?: emptyList(),
+        muted = row.muted,
+        memory = row.memory,
+        own = row.ownName,
+        isSettled = isSettled(row),
+    )
+
+    /** The streams of this server as [StreamChanges] sees them, with volumes on the server's own cubic scale. */
+    private inner class PulseStreams : StreamServer<List<Int>> {
+
+        override fun readAll(): List<StreamReading<List<Int>>>? = rowsNow()?.map(::readingOf)
+
+        /**
+         * One stream is looked at right before it is written to, so the
+         * connection for that is made ready first. Opening it in between would
+         * leave a gap in which somebody could change the stream unseen.
+         */
+        override fun read(ids: Set<StreamId>): List<StreamReading<List<Int>>>? {
+            val only = ids.singleOrNull() ?: return readAll()?.filter { it.stream.id in ids }
+            val handle = PulseStreamHandle.parse(only) ?: return emptyList()
+            writerNow()
+            return rowsNow(handle)?.map(::readingOf).also { looked = it?.singleOrNull() }
+        }
+
+        /** What the last look at one stream found. */
+        private var looked: StreamReading<List<Int>>? = null
+
+        /** The streams whose process did not answer. */
+        private val unanswering = HashSet<StreamId>()
+
+        override fun write(writes: List<StreamWrite<List<Int>>>): List<StreamAnswer> = writes.map { write ->
+            val before = looked?.takeIf { it.stream.id == write.id } ?: read(setOf(write.id))?.singleOrNull()
+            if (write.id in unanswering) lastWord(write, before) else tell(write, before)
+        }
+
+        private fun tell(write: StreamWrite<List<Int>>, before: StreamReading<List<Int>>?): StreamAnswer {
+            val answer = (writerNow() ?: this@PulseMixer).changeStream(write)
+            if (answer != StreamAnswer.NONE) return answer.onceHeardOf(write, before)
+            log.info("the process of {} does not answer, so the others are asked over another connection", write.id)
+            unanswering += write.id
+            writer?.close()
+            writer = null
+            return answer
+        }
+
+        /** The one there is, or another where it has been lost. Null where this mixer has lost its own. */
+        private fun writerNow(): PulseMixer? {
+            writer?.takeIf { it.isConnected() }?.let { return it }
+            writer?.close()
+            writer = if (isConnected()) writerOrNull(applicationName) else null
+            return writer
+        }
+
+        /**
+         * Over a connection of its own, where it is the first and is handed on
+         * to wait until the process answers, whether or not this one is still
+         * here. A volume and a mute are two requests, and take a connection each
+         * where the first is not answered.
+         */
+        private fun lastWord(write: StreamWrite<List<Int>>, before: StreamReading<List<Int>>?): StreamAnswer {
+            val answer = alone(write)
+            if (answer != StreamAnswer.NONE) {
+                unanswering -= write.id
+                return answer.onceHeardOf(write, before)
+            }
+            if (write.level == null || write.muted == null) return answer
+            // In the order changeStream has them, so this is the one it did not come to.
+            return alone(StreamWrite(write.id, write.level.takeIf { write.muted }, write.muted.takeIf { !write.muted }))
+        }
+
+        private fun alone(write: StreamWrite<List<Int>>): StreamAnswer =
+            writerOrNull(applicationName)?.use { it.changeStream(write) } ?: StreamAnswer.NONE
+
+        /** The answer, given once this connection knows of all that was carried out. */
+        private fun StreamAnswer.onceHeardOf(write: StreamWrite<List<Int>>, before: StreamReading<List<Int>>?) = when {
+            this == StreamAnswer.TAKEN -> heardOf(write, before)
+            this == StreamAnswer.REFUSED && write.level != null && write.muted != null -> {
+                heardOf(StreamWrite(write.id, null, write.muted), before)
+                this
+            }
+            else -> this
+        }
+
+        override fun scaled(level: List<Int>, factor: Float): List<Int> {
+            val cubic = cbrt(factor.toDouble())
+            return level.map { (it * cubic).roundToInt() }
+        }
+
+        override fun flat(like: List<Int>, volume: Float): List<Int> {
+            val level = lib.handle("pa_sw_volume_from_linear").invokeExact(volume.toDouble()) as Int
+            return List(like.size) { level }
+        }
+
+        /** pipewire-pulse keeps a volume as a linear float and rounds it back. */
+        override fun isSame(one: List<Int>, other: List<Int>): Boolean =
+            one.size == other.size && one.indices.all { PulseVolumeTurns.isSame(one[it], other[it]) || isSameLinear(one[it], other[it]) }
+
+        private fun isSameLinear(one: Int, other: Int): Boolean = isSameVolume(linear(one), linear(other))
+
+        private fun linear(level: Int): Float = (level.toDouble() / PulseAbi.VOLUME_NORM).pow(3).toFloat()
+    }
 
     /** A capture stream moves to another input. The call differs, the shape does not. */
     override fun moveTo(id: StreamId, device: DeviceId): Boolean {
@@ -554,8 +777,7 @@ internal class PulseMixer private constructor(
         // last, on the devices that are left standing.
         ownedModules.keys.toList().forEach { name -> attempt { roundTrip.withLock { removeOwned(name) } } }
         attempt { devices.putBack() }
-        undo(originalVolumes, "the volume of stream", ::putBackVolume)
-        undo(originalMutes, "the mute of stream", ::applyMute)
+        attempt { streamChanges.restoreAll() }
     }
 
     /** One part of a restore, whose failure must not cost the parts after it. */
@@ -563,36 +785,8 @@ internal class PulseMixer private constructor(
         runCatching(part).onFailure { log.warn("a part of the restore failed: {}", it.message) }
     }
 
-    /**
-     * Put back what [records] holds about streams, and forget each value the
-     * server has taken.
-     *
-     * A refusal is logged and its record stays, so the next [restoreAll] asks
-     * again. A stream the server says is gone is forgotten, because its number
-     * is not given out twice.
-     *
-     * One value at a time under [roundTrip], which the setters hold while they
-     * record, so none of them finds a value recorded and already put back.
-     */
-    private fun <V : Any> undo(
-        records: ConcurrentHashMap<PulseStreamHandle, V>,
-        what: String,
-        putBack: (PulseStreamHandle, V) -> Boolean,
-    ) {
-        records.keys.toList().forEach { key ->
-            roundTrip.withLock {
-                val found = records[key] ?: return@withLock
-                controlError = 0
-                val taken = runCatching { putBack(key, found) }
-                    .onFailure { log.warn("could not undo {} {}: {}", what, key, it.message) }
-                    .getOrNull() ?: return@withLock
-                if (taken || controlError == PulseAbi.ERR_NOENTITY) {
-                    records.remove(key)
-                } else {
-                    log.info("the server did not undo {} {}: {}", what, key, refusal())
-                }
-            }
-        }
+    private fun isConnected(): Boolean = roundTrip.withLock {
+        !isReleased && pulse.locked { lib.handle("pa_context_get_state").invokeExact(pulse.context) as Int == PulseAbi.CONTEXT_READY }
     }
 
     private fun refusal(): String = if (controlError == 0) "no answer" else lib.strerror(controlError)
@@ -694,11 +888,17 @@ internal class PulseMixer private constructor(
         meters.forEach { ignoringFailure { it.close() } }
         meters.clear()
         ignoringFailure { restoreOnClose() }
+        // What was asked for between that restore and this goes back too.
+        ignoringFailure { streamChanges.close() }
+        writer?.close()
         // Under the round-trip lock, because closing frees the mainloop and the
         // arena holding every upcall stub. A caller that passed the closed check
         // a moment earlier is inside a round trip right now, and the flag alone
         // does not wait for it.
-        roundTrip.withLock { pulse.close() }
+        roundTrip.withLock {
+            isReleased = true
+            pulse.close()
+        }
     }
 
     /** The server as [PulseDeviceUndo] sees it. */
@@ -749,26 +949,7 @@ internal class PulseMixer private constructor(
 
         override fun nanoTime(): Long = System.nanoTime()
 
-        override fun pause(nanos: Long) = this@PulseMixer.pause(nanos)
-    }
-
-    /**
-     * Sleep for all of [nanos], on an interrupted thread too. A close is often
-     * run by one, and what it waits for is needed then as much as ever.
-     */
-    private fun pause(nanos: Long) {
-        val deadline = System.nanoTime() + nanos
-        var interrupted = false
-        while (true) {
-            val left = deadline - System.nanoTime()
-            if (left <= 0) break
-            try {
-                TimeUnit.NANOSECONDS.sleep(left)
-            } catch (_: InterruptedException) {
-                interrupted = true
-            }
-        }
-        if (interrupted) Thread.currentThread().interrupt()
+        override fun pause(nanos: Long) = pauseFor(nanos)
     }
 
     /**
@@ -891,7 +1072,7 @@ internal class PulseMixer private constructor(
         val deadline = System.nanoTime() + INTROSPECT_TIMEOUT_NANOS
         while (!expected(sinkNow(name))) {
             if (System.nanoTime() > deadline) return false
-            pause(DEVICE_POLL_NANOS)
+            pauseFor(DEVICE_POLL_NANOS)
         }
         return true
     }
@@ -931,7 +1112,7 @@ internal class PulseMixer private constructor(
         character.isLetterOrDigit() || character == '_' || character == '.' || character == '-'
 
     private fun restoreOnClose() {
-        val outstanding = originalVolumes.size + originalMutes.size + devices.outstanding + ownedModules.size
+        val outstanding = streamChanges.outstanding + devices.outstanding + ownedModules.size
         if (outstanding == 0) return
         log.info("restoring {} setting(s) this process changed", outstanding)
         undoEverything()
@@ -1064,40 +1245,50 @@ internal class PulseMixer private constructor(
 
     // -- control, each waiting for the server's own answer ----------------------
 
-    private fun applyVolume(handle: PulseStreamHandle, volume: Float): Boolean {
-        // The channel count comes from the cache rather than a fresh
-        // enumeration: reading the value this replaces has filled it.
-        val channels = (channelCounts[handle] ?: FALLBACK_CHANNELS).coerceIn(1, PulseAbi.CHANNELS_MAX)
-        return sendVolume(handle) { call -> flatVolume(call, channels, volume) }
-    }
-
-    /** The volume [found] on a stream, every channel as it was. */
-    private fun putBackVolume(handle: PulseStreamHandle, found: ByteArray): Boolean =
-        sendVolume(handle) { call -> foundVolume(call, found) }
-
-    private fun sendVolume(handle: PulseStreamHandle, volume: (Arena) -> MemorySegment): Boolean {
+    /** The request for a volume of every channel of one stream. */
+    private fun volumeOf(handle: PulseStreamHandle, levels: List<Int>): (Arena, MemorySegment) -> MemorySegment {
         val symbol = when (handle.direction) {
             StreamDirection.PLAYBACK -> "pa_context_set_sink_input_volume"
             StreamDirection.CAPTURE -> "pa_context_set_source_output_volume"
         }
-        return awaitControl { call, token ->
-            val cvolume = volume(call)
+        return { call, token ->
+            val cvolume = call.allocate(PulseAbi.CVOLUME_SIZE, 4)
+            cvolume.set(ValueLayout.JAVA_BYTE, PulseAbi.CVOLUME_CHANNELS, levels.size.toByte())
+            MemorySegment.copy(levels.toIntArray(), 0, cvolume, ValueLayout.JAVA_INT, PulseAbi.CVOLUME_VALUES, levels.size)
             lib.handle(symbol).invokeExact(
                 pulse.context, handle.index, cvolume, successStub, token,
             ) as MemorySegment
         }
     }
 
-    private fun applyMute(handle: PulseStreamHandle, muted: Boolean): Boolean {
+    private fun muteOf(handle: PulseStreamHandle, muted: Boolean): (Arena, MemorySegment) -> MemorySegment {
         val symbol = when (handle.direction) {
             StreamDirection.PLAYBACK -> "pa_context_set_sink_input_mute"
             StreamDirection.CAPTURE -> "pa_context_set_source_output_mute"
         }
-        return awaitControl { _, token ->
+        return { _, token ->
             lib.handle(symbol).invokeExact(
                 pulse.context, handle.index, if (muted) 1 else 0, successStub, token,
             ) as MemorySegment
         }
+    }
+
+    /**
+     * Issue one request about a stream and return its error code, which is zero
+     * where it was carried out and [NO_ANSWER] where nobody said.
+     */
+    private fun controlStream(issue: (Arena, MemorySegment) -> MemorySegment): Int = roundTrip.withLock {
+        if (isReleased) return PulseAbi.ERR_NOENTITY
+        val asked = pulse.locked {
+            val token = beginRoundTrip()
+            val control = StreamControl(token.address()).also { streamControl = it }
+            Arena.ofConfined().use { call ->
+                val op = issue(call, token)
+                if (op.address() == 0L) control.answer(pulse.errno()) else pulse.releaseOperation(op)
+            }
+            control
+        }
+        asked.await().also { pulse.locked { streamControl = null } }
     }
 
     /**
@@ -1131,17 +1322,6 @@ internal class PulseMixer private constructor(
         }
     }
 
-    private fun rememberVolume(handle: PulseStreamHandle) {
-        if (originalVolumes.containsKey(handle)) return
-        originalVolumes.putIfAbsent(handle, rowNow(handle)?.cvolume ?: return)
-    }
-
-    private fun rememberMute(handle: PulseStreamHandle) {
-        if (originalMutes.containsKey(handle)) return
-        val current = streamNow(handle) ?: return
-        originalMutes.putIfAbsent(handle, current.muted)
-    }
-
     // -- upcalls, on the mainloop thread with its lock held ---------------------
 
     // Public rather than internal: Kotlin mangles an internal name and
@@ -1161,23 +1341,27 @@ internal class PulseMixer private constructor(
             val head = info.reinterpret(PulseAbi.SINK_INPUT_HEAD)
             val proplist = head.get(ValueLayout.ADDRESS, PulseAbi.SINK_INPUT_PROPLIST)
             val cvolume = head.asSlice(PulseAbi.SINK_INPUT_VOLUME, PulseAbi.CVOLUME_SIZE)
+            val hasVolume = head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_HAS_VOLUME) != 0
+            val isWritable = head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_VOLUME_WRITABLE) != 0
+            val handle =
+                PulseStreamHandle(StreamDirection.PLAYBACK, head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_INDEX))
             rows.add(
                 Row(
-                    direction = StreamDirection.PLAYBACK,
-                    index = head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_INDEX),
+                    handle = handle,
                     deviceIndex = head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_SINK),
                     applicationName = prop(proplist, PulseAbi.PROP_APPLICATION_NAME)
                         ?: prop(proplist, PulseAbi.PROP_APPLICATION_PROCESS_BINARY),
                     applicationId = prop(proplist, PulseAbi.PROP_APPLICATION_ID),
                     iconName = prop(proplist, PulseAbi.PROP_APPLICATION_ICON_NAME),
                     mediaName = prop(proplist, PulseAbi.PROP_MEDIA_NAME),
-                    role = roleOf(prop(proplist, PulseAbi.PROP_MEDIA_ROLE)),
-                    volume = readVolume(cvolume),
-                    cvolume = copyOf(cvolume),
-                    channels = channelsOf(cvolume),
+                    role = roleOf(proplist),
+                    volume = if (hasVolume) readVolume(cvolume) else 1f,
+                    levels = if (hasVolume && isWritable) levelsOf(cvolume) else emptyList(),
                     muted = head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_MUTE) != 0,
                     active = head.get(ValueLayout.JAVA_INT, PulseAbi.SINK_INPUT_CORKED) == 0,
                     ours = prop(proplist, PulseAbi.PROP_APPLICATION_PROCESS_ID)?.toLongOrNull() == OUR_PID,
+                    ownName = prop(proplist, OwnProperties.STREAM_NAME)?.takeIf(OwnStreams::isOurs),
+                    memory = memoryOf(handle, proplist),
                 ),
             )
         }.onFailure { log.warn("sink input callback threw: {}", it.message) }
@@ -1202,23 +1386,25 @@ internal class PulseMixer private constructor(
             // A source output need not have a volume of its own, and where it
             // has none the field above holds nothing the server chose.
             val hasVolume = head.get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_OUTPUT_HAS_VOLUME) != 0
+            val handle =
+                PulseStreamHandle(StreamDirection.CAPTURE, head.get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_OUTPUT_INDEX))
             rows.add(
                 Row(
-                    direction = StreamDirection.CAPTURE,
-                    index = head.get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_OUTPUT_INDEX),
+                    handle = handle,
                     deviceIndex = head.get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_OUTPUT_SOURCE),
                     applicationName = prop(proplist, PulseAbi.PROP_APPLICATION_NAME)
                         ?: prop(proplist, PulseAbi.PROP_APPLICATION_PROCESS_BINARY),
                     applicationId = prop(proplist, PulseAbi.PROP_APPLICATION_ID),
                     iconName = prop(proplist, PulseAbi.PROP_APPLICATION_ICON_NAME),
                     mediaName = prop(proplist, PulseAbi.PROP_MEDIA_NAME),
-                    role = roleOf(prop(proplist, PulseAbi.PROP_MEDIA_ROLE)),
+                    role = roleOf(proplist),
                     volume = if (hasVolume) readVolume(cvolume) else 1f,
-                    cvolume = if (hasVolume) copyOf(cvolume) else null,
-                    channels = channelsOf(cvolume),
+                    levels = if (hasVolume) levelsOf(cvolume) else emptyList(),
                     muted = head.get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_OUTPUT_MUTE) != 0,
                     active = head.get(ValueLayout.JAVA_INT, PulseAbi.SOURCE_OUTPUT_CORKED) == 0,
                     ours = prop(proplist, PulseAbi.PROP_APPLICATION_PROCESS_ID)?.toLongOrNull() == OUR_PID,
+                    ownName = null,
+                    memory = memoryOf(handle, proplist),
                 ),
             )
         }.onFailure { log.warn("source output callback threw: {}", it.message) }
@@ -1307,6 +1493,8 @@ internal class PulseMixer private constructor(
 
     fun onControlSuccess(unusedContext: MemorySegment, success: Int, userData: MemorySegment) {
         ignoringFailure {
+            val isTaken = streamControl?.take(userData.address(), if (success != 0) 0 else pulse.errno())
+            if (isTaken == true) return@ignoringFailure
             if (!ours(userData)) return@ignoringFailure
             controlSuccess = success != 0
             // Read here, where the reply that set it is the one being told.
@@ -1332,10 +1520,13 @@ internal class PulseMixer private constructor(
         // subscriber kept a row for every stream the machine had ever played,
         // for the life of the process.
         if (kind == PulseAbi.SUBSCRIPTION_EVENT_REMOVE) {
-            channelCounts.remove(handle)
             lastDeviceIndexes.remove(handle)
             silence.forget(handle)
+            appearedAt.remove(handle)
+            placedAt.remove(handle)
         }
+        if (kind == PulseAbi.SUBSCRIPTION_EVENT_NEW) appearedAt[handle] = System.nanoTime()
+        streamChanges.stir()
         if (listeners.isEmpty()) return
         val reported = when (kind) {
             PulseAbi.SUBSCRIPTION_EVENT_NEW -> PulseEventBatch.Kind.NEW
@@ -1389,22 +1580,25 @@ internal class PulseMixer private constructor(
 
     /** One row as the callback read it, before the device index has a name. */
     private class Row(
-        val direction: StreamDirection,
-        val index: Int,
+        val handle: PulseStreamHandle,
         val deviceIndex: Int,
         val applicationName: String?,
         val applicationId: String?,
         val iconName: String?,
         val mediaName: String?,
         val role: MediaRole?,
+        /** The loudest channel, held to full. The balance and a volume past full are only in [levels]. */
         val volume: Float,
-        val cvolume: ByteArray?,
-        val channels: Int,
+        /** Every channel on the server's own scale, or null while the server has none to tell. */
+        val levels: List<Int>?,
         val muted: Boolean,
         val active: Boolean,
         val ours: Boolean,
+        /** What [OwnStreams] calls it, or null for somebody else's. */
+        val ownName: String?,
+        val memory: StreamMemory,
     ) {
-        val handle: PulseStreamHandle get() = PulseStreamHandle(direction, index)
+        val direction: StreamDirection get() = handle.direction
     }
 
     private fun Row.toStream() = AudioStream(
@@ -1448,6 +1642,11 @@ internal class PulseMixer private constructor(
     private fun copyOf(cvolume: MemorySegment): ByteArray? =
         if (channelsOf(cvolume) == 0) null else cvolume.toArray(ValueLayout.JAVA_BYTE)
 
+    /** The same for a stream, channel by channel. */
+    private fun levelsOf(cvolume: MemorySegment): List<Int>? = channelsOf(cvolume).takeIf { it > 0 }?.let { channels ->
+        List(channels) { cvolume.get(ValueLayout.JAVA_INT, PulseAbi.CVOLUME_VALUES + it * Int.SIZE_BYTES) }
+    }
+
     private fun foundVolume(call: Arena, found: ByteArray): MemorySegment {
         val cvolume = call.allocate(PulseAbi.CVOLUME_SIZE, 4)
         MemorySegment.copy(found, 0, cvolume, ValueLayout.JAVA_BYTE, 0L, found.size)
@@ -1471,8 +1670,20 @@ internal class PulseMixer private constructor(
         }
     }
 
-    private fun roleOf(wireName: String?): MediaRole? =
-        wireName?.lowercase()?.let { name -> MediaRole.entries.firstOrNull { it.wireName == name } }
+    private fun roleOf(proplist: MemorySegment): MediaRole? {
+        val name = prop(proplist, PulseAbi.PROP_MEDIA_ROLE) ?: prop(proplist, OwnProperties.MEDIA_ROLE)
+        return MediaRole.entries.firstOrNull { it.wireName.equals(name, ignoreCase = true) }
+    }
+
+    /**
+     * PulseAudio says on the stream itself what it goes by. pipewire-pulse says
+     * what PulseAudio would, which is the role where there is one, and whether
+     * its session manager goes by that is not to be learned here.
+     */
+    private fun memoryOf(handle: PulseStreamHandle, proplist: MemorySegment): StreamMemory {
+        val memory = StreamMemory.of(handle.id(), handle.direction) { prop(proplist, it) }
+        return prop(proplist, PulseAbi.PROP_STREAM_RESTORE_ID)?.let { memory.copy(role = it) } ?: memory
+    }
 
     /**
      * Stamp the round trip about to be issued, and hand back the token it
@@ -1583,13 +1794,26 @@ internal class PulseMixer private constructor(
         private val OUR_PID = ProcessHandle.current().pid()
 
         /**
-         * Only reached when a stream or a device could not be read before it is
-         * set, and a server that cannot find it refuses the set as well. Stereo
-         * is the least surprising thing to send where it does not.
+         * Only reached when a device could not be read before it is set, and a
+         * server that cannot find it refuses the set as well. Stereo is the
+         * least surprising thing to send where it does not.
          */
         private const val FALLBACK_CHANNELS = 2
 
+        /** Not an error code of the server's, which are positive. */
+        private const val NO_ANSWER = -1
+
+        /** Several times what pipewire-pulse takes to hear of a volume after it has heard of a device. */
+        private const val OVERTAKEN_NANOS = 10_000_000L
+
+        /** By when a stream that is found on a device has been there for longer than that. */
+        private const val PLACED_NANOS = 100_000_000L
+
+        /** How long a stream without a device is taken for one that is about to get one. */
+        private const val UNPLACED_NANOS = 1_000_000_000L
+
         private const val INTROSPECT_TIMEOUT_NANOS = 2_000_000_000L
+
 
         /** One round trip per poll while a device is on its way into the list or out of it. */
         private const val DEVICE_POLL_NANOS = 20_000_000L
@@ -1611,14 +1835,21 @@ internal class PulseMixer private constructor(
          * connection a sink is writing through puts introspection traffic on the
          * path that carries audio timing.
          */
-        fun openOrNull(applicationName: String): VolumeMixer? {
+        fun openOrNull(applicationName: String): VolumeMixer? = connectOrNull(applicationName) {
+            primeDeviceNames()
+            deviceRows.values.forEach { devices.knownFromBefore(it.reading()) }
+            subscribe()
+        }
+
+        /** One that is only written over, see [writer]. It lists nothing and hears of nothing. */
+        private fun writerOrNull(applicationName: String): PulseMixer? = connectOrNull(applicationName) {}
+
+        private fun connectOrNull(applicationName: String, prepare: PulseMixer.() -> Unit): PulseMixer? {
             val context = PulseContext.connectOrNull(applicationName) ?: return null
             return runCatching {
-                PulseMixer(context).apply {
+                PulseMixer(context, applicationName).apply {
                     installStubs()
-                    primeDeviceNames()
-                    deviceRows.values.forEach { devices.knownFromBefore(it.reading()) }
-                    subscribe()
+                    prepare()
                 }
             }.getOrElse {
                 log.debug("mixer unavailable: {}", it.message)

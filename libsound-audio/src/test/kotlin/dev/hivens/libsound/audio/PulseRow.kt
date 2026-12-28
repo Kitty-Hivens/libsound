@@ -37,6 +37,12 @@ internal class PulseRow private constructor(
         channelsShouldSettleAt(*levels)
     }
 
+    /** What a slider sends while a person has hold of it: one place after another, whether or not any holds. */
+    fun dragThrough(levels: Iterable<Int>) {
+        val index = index()
+        levels.forEach { pactl(setter, index, "$it") }
+    }
+
     fun channelsShouldSettleAt(vararg levels: Int) {
         shouldSettle("${levels.toList()}", { "${levelsIn(row())}" }) { isAt(row(), *levels) }
     }
@@ -44,6 +50,28 @@ internal class PulseRow private constructor(
     /** The two lines of the row that say how loud the server plays it. */
     fun volumesAndMute(): List<String> =
         row().lines().map { it.trim() }.filter { it.startsWith("Volume:") || it.startsWith("Mute:") }
+
+    /** Where every channel is, in the server's own numbers. */
+    fun channels(): List<Int> = levelsIn(row())
+
+    /** The same, or null once it is muted. Both out of one answer, since the two can change together. */
+    fun channelsUnlessMuted(): List<Int>? = row().let { if (isMuted(it)) null else levelsIn(it) }
+
+    /** What a person does with the mute beside the slider. */
+    fun press(muted: Boolean) {
+        pactl(setter.replace("volume", "mute"), index(), if (muted) "1" else "0")
+        shouldBeMuted(muted)
+    }
+
+    fun isMuted(): Boolean = isMuted(row())
+
+    private fun isMuted(entry: String): Boolean = entry.lines().any { it.trim() == "Mute: yes" }
+
+    fun shouldBeMuted(expected: Boolean) {
+        shouldSettle("mute: $expected", { "mute: ${isMuted()}" }) { isMuted() == expected }
+    }
+
+    fun isListed(): Boolean = levelsIn(rows().firstOrNull().orEmpty()).any { it > 0 }
 
     /** Waited for, because another connection hears of a change a moment after the one that made it. */
     private fun shouldSettle(expected: String, seen: () -> String, holds: () -> Boolean) {
@@ -54,7 +82,9 @@ internal class PulseRow private constructor(
 
     private fun index(): String = checkNotNull(Regex("^(\\d+)").find(row())) { "a row with no index" }.groupValues[1]
 
-    private fun row(): String = pactl("list", list).split("$title #").single {
+    private fun row(): String = rows().single()
+
+    private fun rows(): List<String> = pactl("list", list).split("$title #").filter {
         "application.name = \"$application\"" in it
     }
 
@@ -98,11 +128,11 @@ internal class PulseRow private constructor(
          * left at. WirePlumber does behind pipewire-pulse, and on PulseAudio it
          * is a module a server can run without.
          */
-        fun assumeRemembered() {
-            val remembers = "on PipeWire" in pactl("info") ||
-                "module-stream-restore" in pactl("list", "modules", "short")
-            Assumptions.assumeTrue(remembers, "this server does not remember a volume per application")
-        }
+        fun assumeRemembered() =
+            Assumptions.assumeTrue(isRemembered(), "this server does not remember a volume per application")
+
+        fun isRemembered(): Boolean =
+            "on PipeWire" in pactl("info") || "module-stream-restore" in pactl("list", "modules", "short")
 
         /** The volume of every channel in one entry of a `pactl list`. */
         fun levelsIn(entry: String): List<Int> {

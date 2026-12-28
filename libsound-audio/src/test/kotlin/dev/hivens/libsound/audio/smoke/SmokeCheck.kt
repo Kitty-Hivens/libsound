@@ -5,14 +5,17 @@ import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
 import dev.hivens.libsound.AudioStream
 import dev.hivens.libsound.Capability
+import dev.hivens.libsound.Fade
 import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.VolumeGroup
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.AudioBackends
+import dev.hivens.libsound.audio.OwnStreams
 import dev.hivens.libsound.audio.VolumeMixers
 import dev.hivens.libsound.audio.closeWhileOpening
 import dev.hivens.libsound.audio.wasapi.WasapiSink
+import javax.sound.sampled.AudioSystem
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -206,6 +209,9 @@ private fun mixer(backend: AudioBackend) {
     closeWhileOpening { backend.createSink(SinkConfig(applicationName = APP)) }
     Thread.sleep(300)
     check("a sink closed while it opens leaves no row behind", mixer.streams().none { it.isOurs })
+    // Also before, since Windows has one row for what the JDK plays and for our
+    // sinks in no group, and a hush leaves that row to the sinks.
+    aHushOnWhatTheJdkPlays(mixer)
     // A stream of our own, alive for this section. The list is otherwise empty
     // on a machine where nothing else happens to be playing, which is every
     // clean test runner -- and an empty list would read as a broken mixer
@@ -235,6 +241,7 @@ private fun mixer(backend: AudioBackend) {
             ?.let { mine -> writeOurOwnRow(mixer, mine) }
         if (backend.name == "wasapi") oneRowForTheApplication(backend, mixer, ours) else aRowPerStream(backend, mixer, ours)
         aSliderPerGroup(backend, mixer)
+        aHushOnOurOwnSink(backend, mixer)
         // Everybody else's rows are read and never written: a diagnostic that
         // quietly changed the volume of whatever the tester had playing would
         // be an unpleasant surprise on a machine that is not ours.
@@ -433,6 +440,104 @@ private fun aSliderPerGroup(backend: AudioBackend, mixer: VolumeMixer) {
         }
         Thread.sleep(300)
         opened.asReversed().forEach { runCatching { it.close() } }
+    }
+}
+
+/** A stream of ours goes down in its samples, so its row is not to move and its sink is not to hear of anything. */
+private fun aHushOnOurOwnSink(backend: AudioBackend, mixer: VolumeMixer) {
+    if (Capability.STREAM_CONTROL !in mixer.capabilities) return
+    val before = mixer.streams().mapTo(HashSet()) { it.id }
+    val heard = mutableListOf<Any>()
+    val group = VolumeGroup("hushed", "Smoke hush")
+    backend.createSink(SinkConfig(applicationName = APP, volumeGroup = group)).use { sink ->
+        sink.onVolumeChanged(heard::add)
+        sink.onMutedChanged(heard::add)
+        val format = AudioFormat(48_000, 2)
+        sink.open(format)
+        val silence = ByteArray(format.sampleRate / 4 * format.bytesPerFrame)
+        sink.write(silence, 0, silence.size)
+        Thread.sleep(500)
+        val row = mixer.streams().firstOrNull { it.id !in before }
+        check("a sink that is to be hushed has a row", row != null)
+        if (row == null) return
+        if (backend.name == "wasapi") check("a session knows the sink that plays in it", OwnStreams.isPlayed(row.id.value))
+        mixer.hush { it.id == row.id }.use {
+            Thread.sleep(300)
+            val now = mixer.streams().firstOrNull { it.id == row.id }
+            check("a hush leaves the row of our own sink alone", now?.muted == false && now.volume == row.volume)
+            check("and its sink hears of nothing", heard.isEmpty())
+        }
+    }
+}
+
+/**
+ * What the JDK plays is a stream of this process that no sink of the library
+ * knows, so it goes down in the mixer the way another application's does, and
+ * is nobody else's to be disturbed.
+ */
+private fun aHushOnWhatTheJdkPlays(mixer: VolumeMixer) {
+    if (Capability.STREAM_CONTROL !in mixer.capabilities) return
+    val before = mixer.streams().mapTo(HashSet()) { it.id }
+    fun play() = runCatching {
+        AudioSystem.getSourceDataLine(javax.sound.sampled.AudioFormat(48_000f, 16, 2, true, false)).apply {
+            open()
+            start()
+            write(ByteArray(48_000), 0, 48_000)
+        }
+    }.getOrNull().also { Thread.sleep(700) }
+    fun isTheJdks(stream: AudioStream) = stream.isOurs && stream.id !in before
+    fun row() = mixer.streams().firstOrNull(::isTheJdks)
+    fun isAt(volume: Float, muted: Boolean) = row()?.let { abs(it.volume - volume) < 0.01f && it.muted == muted } ?: false
+
+    var line = play()
+    val person = VolumeMixers.open("$APP, somebody else")
+    val found = row()
+    if (line == null || person == null || found == null) {
+        println("  (the JDK plays nothing here that a mixer lists, so there is nobody to hush)")
+        line?.close()
+        person?.close()
+        return
+    }
+    try {
+        check("a mixer that has just opened moves it", person.setVolume(found.id, 0.6f) && isAt(0.6f, muted = false))
+        Thread.sleep(1_200)
+        val faded = mixer.hush(fade = Fade(600), which = ::isTheJdks)
+        check("a hush with a fade returns before the stream is down", row()?.muted == false)
+        Thread.sleep(1_000)
+        check("a fade ends in a mute", row()?.muted == true)
+        faded.close()
+        Thread.sleep(1_000)
+        check("a hush gives back what it found", isAt(0.6f, muted = false))
+
+        val hush = mixer.hush(which = ::isTheJdks)
+        check("a hush without a fade has the stream down when it returns", row()?.muted == true)
+        person.setVolume(found.id, 0.3f)
+        Thread.sleep(300)
+        // Not a check, because wine tells no mixer of what another one did.
+        println("  somebody who moved the slider was heard at once: ${isAt(0.3f, muted = false)}, which Windows and Linux owe")
+        hush.close()
+        check("somebody who moves the slider during a hush keeps it", isAt(0.3f, muted = false))
+        person.setVolume(found.id, 1f)
+        Thread.sleep(300)
+
+        val over = mixer.hush(which = ::isTheJdks)
+        line.close()
+        Thread.sleep(500)
+        line = play()
+        check("the next stream of a hushed application is hushed", row()?.muted == true)
+        over.close()
+        Thread.sleep(300)
+        check("and is loud again afterwards", isAt(1f, muted = false))
+    } catch (e: Throwable) {
+        check("a hush ran without throwing (${e.message})", false)
+    } finally {
+        // For the next one that plays through the JDK, where the system remembers.
+        row()?.let {
+            person.setVolume(it.id, 1f)
+            person.setMuted(it.id, false)
+        }
+        person.close()
+        line?.close()
     }
 }
 

@@ -204,6 +204,9 @@ internal class PipeWireSource(
 
     /** Makes the stream, hands it to the graph and publishes it. */
     private fun connect(format: AudioFormat) {
+        // Ahead of the loop lock, which every other stream of the backend needs
+        // for its audio: the answer may take a round trip on another connection.
+        val target = config.captureStream?.let(::serialOf)
         Arena.ofConfined().use { setup ->
             val params = setup.allocate(ValueLayout.ADDRESS, 1)
             val pod = SpaPod.audioFormat(format, SpaAbi.PARAM_ENUM_FORMAT)
@@ -219,7 +222,7 @@ internal class PipeWireSource(
                 val callbacks = events
                 // Made last, because only pw_stream_new_simple takes them off
                 // our hands.
-                val props = properties(setup, format)
+                val props = properties(setup, format, target)
                 val created = lib.handle("pw_stream_new_simple")
                     .invokeExact(loop.loop, name, props, callbacks, MemorySegment.NULL) as MemorySegment
                 if (created.address() == 0L) throw AudioException("pw_stream_new_simple failed")
@@ -522,7 +525,8 @@ internal class PipeWireSource(
         struct
     }
 
-    private fun properties(setup: Arena, format: AudioFormat): MemorySegment {
+    /** [target] is the serial of the stream to record, or null for a device. */
+    private fun properties(setup: Arena, format: AudioFormat, target: Long?): MemorySegment {
         val entries = buildList {
             add(SpaAbi.KEY_MEDIA_TYPE to "Audio")
             // Capture rather than Playback, which is what puts the node on the
@@ -556,8 +560,7 @@ internal class PipeWireSource(
             add(SpaAbi.KEY_APP_PROCESS_ID to ProcessHandle.current().pid().toString())
             add(SpaAbi.KEY_NODE_LATENCY to "${format.framesFor(config.targetNanos)}/${format.sampleRate}")
             add(SpaAbi.KEY_NODE_RATE to "1/${format.sampleRate}")
-            val stream = config.captureStream
-            if (stream != null) {
+            if (target != null) {
                 // The device is ignored beside it, which the contract already
                 // says: the device is then whichever one the target is playing
                 // to, so naming another would be a contradiction rather than a
@@ -567,7 +570,7 @@ internal class PipeWireSource(
                 // to do where the session manager cannot reach it. The check in
                 // serialOf is made before the link is, and a stream can be on
                 // the graph and still be one nothing links to.
-                add(SpaAbi.KEY_TARGET_OBJECT to serialOf(stream).toString())
+                add(SpaAbi.KEY_TARGET_OBJECT to target.toString())
                 add(SpaAbi.KEY_NODE_DONT_FALLBACK to "true")
             } else {
                 config.device?.let { add(SpaAbi.KEY_TARGET_OBJECT to it.value) }

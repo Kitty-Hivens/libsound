@@ -437,10 +437,16 @@ class PipeWireMixerTest {
             "a new device" to { mixer, _ -> mixer.createVirtualSink(name) },
         ).forEach { (what, call) ->
             GraphRelay.toTheServer().use { relay ->
-                checkNotNull(relay.through { PipeWireMixer.openOrNull("$appName relayed") }).use { mixer ->
-                    val row = eventually("our own row") {
-                        mixer.streams().firstOrNull { it.applicationName == appName && it.device != null }
-                    }.id
+                fun rowIn(mixer: VolumeMixer) = eventually("our own row") {
+                    mixer.streams().firstOrNull { it.applicationName == appName && it.device != null }
+                }.id
+                val opened = relay.through {
+                    // The first change opens a connection for all of them, which
+                    // has to go through the relay like the one that listens.
+                    PipeWireMixer.openOrNull("$appName relayed")?.also { it.setVolume(rowIn(it), 1f) shouldBe true }
+                }
+                checkNotNull(opened).use { mixer ->
+                    val row = rowIn(mixer)
                     relay.hold()
                     val underWay = CompletableFuture.supplyAsync { call(mixer, row) }
                     eventually("$what to be asked for") { true.takeIf { relay.hasHeldSomething() } }
@@ -1141,54 +1147,6 @@ class PipeWireMixerTest {
     private fun meterThreads(): Int =
         Thread.getAllStackTraces().keys.count { it.name == "libsound-pipewire-meter" && it.isAlive }
 
-    /**
-     * What a device plays, taken off its monitor by `parec`, which is not this
-     * library.
-     */
-    private class Ear(private val device: DeviceId, name: String) : AutoCloseable {
-
-        /** The loudest of the last tenth of a second, linear, or null until there has been one. */
-        @Volatile
-        private var level: Double? = null
-
-        private val recorder = ProcessBuilder(
-            "parec", "--client-name=$name", "--device=${device.value}.monitor",
-            "--format=s16le", "--rate=48000", "--channels=2", "--latency-msec=20",
-        ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
-
-        private val listening = Thread({ runCatching { listen() } }, "libsound-mixer-ear").apply {
-            isDaemon = true
-            start()
-        }
-
-        fun shouldHear(expected: Double) {
-            val deadline = System.nanoTime() + APPEAR_TIMEOUT_NANOS
-            while (System.nanoTime() < deadline) {
-                if (level?.let { abs(it - expected) < 0.03 } == true) return
-                Thread.sleep(50)
-            }
-            // The server starts a recording once it is linked, so nothing at
-            // all is a different failure from a wrong level.
-            val heard = level ?: throw AssertionError("nothing links the recorder to $device, it was handed no audio")
-            throw AssertionError("$device is heard at $heard and not at $expected")
-        }
-
-        private fun listen() {
-            while (true) {
-                val tenth = recorder.inputStream.readNBytes(TENTH_BYTES)
-                if (tenth.size < TENTH_BYTES) return
-                level = (tenth.indices step 2).maxOf { at ->
-                    abs(((tenth[at + 1].toInt() shl 8) or (tenth[at].toInt() and 0xFF)).toShort().toInt())
-                } / 32_768.0
-            }
-        }
-
-        override fun close() {
-            recorder.destroyForcibly().waitFor()
-            listening.join(JOIN_MILLIS)
-        }
-    }
-
     /** The desktop's own client, for a device or an answer that is not this library's. */
     private fun pactl(vararg words: String): String {
         val process = ProcessBuilder(listOf("pactl") + words).redirectErrorStream(true).start()
@@ -1222,8 +1180,5 @@ class PipeWireMixerTest {
 
         /** Long enough for a blocking write to come back once its sink is closed. */
         const val JOIN_MILLIS = 5_000L
-
-        /** A tenth of a second of 16-bit stereo at 48 kHz. */
-        const val TENTH_BYTES = 19_200
     }
 }

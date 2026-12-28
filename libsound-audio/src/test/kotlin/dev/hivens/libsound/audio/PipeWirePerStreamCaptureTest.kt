@@ -4,6 +4,7 @@ import dev.hivens.libsound.AudioBackend
 import dev.hivens.libsound.AudioException
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
+import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.Capability
 import dev.hivens.libsound.DeviceId
 import dev.hivens.libsound.SinkConfig
@@ -11,6 +12,9 @@ import dev.hivens.libsound.SourceConfig
 import dev.hivens.libsound.StreamId
 import dev.hivens.libsound.VolumeMixer
 import dev.hivens.libsound.audio.pipewire.PipeWireBackend
+import dev.hivens.libsound.audio.pipewire.PipeWireLoop
+import dev.hivens.libsound.audio.pipewire.PipeWireRegistry
+import dev.hivens.libsound.audio.pipewire.PipeWireSource
 import io.kotest.assertions.withClue
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.AfterEach
@@ -145,6 +149,42 @@ class PipeWirePerStreamCaptureTest {
             SourceConfig(applicationName = appName, captureStream = StreamId("source-output:1")),
         )
         runCatching { wrongWay.use { it.open(format) } }.isFailure shouldBe true
+    }
+
+    @Test
+    fun `a stream the mixer lists before this connection has heard of it is recorded`() {
+        // The id comes over the mixer's connection and is checked on another,
+        // which can be behind. Here it is held up until the open has begun.
+        val mixer = checkNotNull(mixer)
+        val quiet = checkNotNull(
+            mixer.createVirtualSink("libsound_pw_behind_${ProcessHandle.current().pid()}"),
+        ) { "the server refused a null sink to play into" }
+        val name = "$appName behind"
+        val opened = CompletableFuture<Throwable?>()
+        checkNotNull(PipeWireRegistry.openOrNull(name)).use { registry ->
+            checkNotNull(PipeWireLoop.startOrNull(name)).use { loop ->
+                val player = registry.loop.locked {
+                    val player = play(checkNotNull(backend), quiet, name, tone(LOUD_AMPLITUDE))
+                    val config = SourceConfig(applicationName = "$appName reader", captureStream = idOf(mixer, name))
+                    thread(name = "libsound-pw-capture-behind", isDaemon = true) {
+                        opened.complete(
+                            runCatching {
+                                PipeWireSource(loop, config, Capabilities.NONE, registry).use { it.open(format) }
+                            }.exceptionOrNull(),
+                        )
+                    }
+                    Thread.sleep(BEHIND_MILLIS)
+                    player
+                }
+                try {
+                    withClue("the open of a stream that is playing") {
+                        opened.get(QUIT_SECONDS, TimeUnit.SECONDS) shouldBe null
+                    }
+                } finally {
+                    player.stop()
+                }
+            }
+        }
     }
 
     @Test
@@ -340,6 +380,9 @@ class PipeWirePerStreamCaptureTest {
 
         /** How long a silent target is listened to, once the tone beside it is known to be playing. */
         const val SILENT_WINDOW_NANOS = 500_000_000L
+
+        /** Long enough for an open that does not wait to have given its answer. */
+        const val BEHIND_MILLIS = 500L
 
         /** How long a reader has to come back once the application it follows is gone. */
         const val QUIT_SECONDS = 10L

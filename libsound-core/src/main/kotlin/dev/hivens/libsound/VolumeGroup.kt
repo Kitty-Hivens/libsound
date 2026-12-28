@@ -45,7 +45,8 @@ package dev.hivens.libsound
  * of WirePlumber file a volume under the role first, and a group turned down
  * would turn down everybody's music or notifications with it. PulseAudio mutes
  * music and video while a call lasts, and that would pass for a mute somebody
- * chose for the group.
+ * chose for the group. The mixers of this library are told it all the same, so
+ * [AudioStream.mediaRole] has it on Linux and [VolumeMixer.hush] finds it.
  *
  * A sink in no group keeps its role. That is why its mute stays in its own
  * samples on Linux and never reaches the mixer, see [AudioSink.setMuted]: one

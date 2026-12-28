@@ -8,6 +8,9 @@ import dev.hivens.libsound.Capability
 import dev.hivens.libsound.PcmEncoding
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.GroupVolumes
+import dev.hivens.libsound.audio.OwnProperties
+import dev.hivens.libsound.audio.OwnStream
+import dev.hivens.libsound.audio.OwnStreams
 import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.identityOfVolume
 import dev.hivens.libsound.audio.ignoringFailure
@@ -49,6 +52,11 @@ internal class PulseSink(
     /** The slider this sink is under, or null where it has a volume of its own. */
     private val slider: PulseSlider? =
         volumes.of(config)?.let { PulseSlider(pulse, it, volumes.handlers(), sinkInputs) }
+
+    /** Where a hush turns this stream down, and the name a mixer finds it by. */
+    private val ownStream = OwnStream()
+
+    private val ownName = OwnStreams.newName()
 
     /**
      * The base set, plus the one entry that is decided per thread at runtime.
@@ -298,8 +306,11 @@ internal class PulseSink(
             // PulseAudio mutes music and video while a call lasts, which would
             // be taken for somebody's choice, told to the application and put on
             // the next stream after the call. And most session managers behind
-            // pipewire-pulse file a volume under the role first.
-            if (slider == null) propSet(setup, proplist, PulseAbi.PROP_MEDIA_ROLE, config.mediaRole.wireName)
+            // pipewire-pulse file a volume under the role first. Such a stream
+            // says what it is for under a name that only our mixers read.
+            val roleKey = if (slider == null) PulseAbi.PROP_MEDIA_ROLE else OwnProperties.MEDIA_ROLE
+            propSet(setup, proplist, roleKey, config.mediaRole.wireName)
+            propSet(setup, proplist, OwnProperties.STREAM_NAME, ownName)
 
             // No stream name where there is a media name, and that is the whole
             // of it. pa_stream_new_with_proplist writes its name argument
@@ -316,6 +327,9 @@ internal class PulseSink(
             }
             val deviceName = config.device?.let { setup.allocateUtf8(it.value) } ?: MemorySegment.NULL
 
+            // Before the server knows the stream, or a mixer that sees it first
+            // would take it for one whose sink has closed.
+            ownStream.plays(ownName)
             pulse.lock()
             try {
                 val fresh = lib.handle("pa_stream_new_with_proplist")
@@ -371,6 +385,7 @@ internal class PulseSink(
                 if (closed.get()) {
                     lib.handle("pa_stream_disconnect").invokeExact(fresh) as Int
                     lib.handle("pa_stream_unref").invokeExact(fresh) as Unit
+                    ownStream.end()
                     throw AudioException("sink is closed")
                 }
                 stream = fresh
@@ -459,6 +474,7 @@ internal class PulseSink(
                     samples, ValueLayout.JAVA_BYTE, 0L, chunk.toInt(),
                 )
                 if (mutedValue) samples.fill(SampleVolume.silenceOf(format.encoding))
+                ownStream.turnDown(samples, chunk, format)
                 val rc = lib.handle("pa_stream_write").invokeExact(
                     current, samples, chunk, MemorySegment.NULL, 0L, PulseAbi.SEEK_RELATIVE,
                 ) as Int
@@ -589,6 +605,7 @@ internal class PulseSink(
         // waiting on a stream we are about to destroy.
         ignoringFailure { pulse.locked { pulse.signal() } }
         disconnectStream()
+        ownStream.end()
         slider?.handlers?.clear()
         if (overflows.get() > 0) {
             log.debug("the server refused audio {} time(s): a producer wrote past what write returned", overflows.get())

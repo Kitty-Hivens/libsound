@@ -53,14 +53,18 @@ class PulseMixerTest {
     fun open() {
         backend = PulseBackend.connectOrNull(appName)
         AudioTestGate.require("pulse", backend != null, "no PulseAudio or PipeWire server")
-        sink = backend!!.createSink(
-            SinkConfig(applicationName = appName, mediaName = trackName, mediaRole = MediaRole.MUSIC),
-        ).also { it.open(format) }
-        // A stream only exists on the server once something has been written.
-        val silence = ByteArray(format.sampleRate / 4 * format.bytesPerFrame)
-        sink!!.write(silence, 0, silence.size)
+        sink = play()
         mixer = VolumeMixers.open("libsound mixer test")
         AudioTestGate.require("pulse", mixer != null, "no mixer available")
+    }
+
+    private fun play(): AudioSink = backend!!.createSink(
+        SinkConfig(applicationName = appName, mediaName = trackName, mediaRole = MediaRole.MUSIC),
+    ).also {
+        it.open(format)
+        // A stream only exists on the server once something has been written.
+        val silence = ByteArray(format.sampleRate / 4 * format.bytesPerFrame)
+        it.write(silence, 0, silence.size)
     }
 
     @AfterEach
@@ -236,22 +240,29 @@ class PulseMixerTest {
 
     @Test
     fun `a stream that has ended is not asked about at every restore`() {
-        // What a server refuses is kept for the next restore, and a stream that
-        // has ended will be refused for ever: its number is not given out again.
+        // It would be refused for ever, since its number is not given out again.
+        // What it is owed is for the next stream of its application.
         val counted = checkNotNull(PulseMixer.openOrNull("libsound mixer ended test") as? PulseMixer)
         try {
             val id = checkNotNull(counted.streams().firstOrNull { it.applicationName == appName }).id
             counted.setVolume(id, 0.4f) shouldBe true
-            // By somebody else, so that the mixer still owes the stream a restore.
-            PulseRow.leaveAtFull(appName)
+            DesktopTools.awaitNoted()
             checkNotNull(sink).close()
             val deadline = System.nanoTime() + 5_000_000_000L
             while (counted.streams().any { it.id == id } && System.nanoTime() < deadline) Thread.sleep(20)
 
             counted.restoreAll()
-            val before = counted.roundTripsSoFar()
+            // The news that the stream has ended costs a question of its own.
+            var before: Long
+            do {
+                before = counted.roundTripsSoFar()
+                Thread.sleep(200)
+            } while (counted.roundTripsSoFar() != before && System.nanoTime() < deadline)
             counted.restoreAll()
             counted.roundTripsSoFar() shouldBe before
+
+            sink = play()
+            PulseRow.playing(appName).shouldBeAt(1f)
         } finally {
             counted.close()
         }
