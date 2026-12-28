@@ -46,7 +46,11 @@ public data class AudioStream(
      * [applicationName] -- "Playback Stream" names no application.
      */
     public val mediaName: String? = null,
-    /** What the stream says it is for, from the same roles our own output can request. */
+    /**
+     * What the stream says it is for, from the same roles our own output can
+     * request. Null for most players, which do not say, and for every row on
+     * Windows, where nothing tells one program what a stream of another is for.
+     */
     public val mediaRole: MediaRole? = null,
     /** The device it is currently playing to. */
     public val device: DeviceId? = null,
@@ -120,15 +124,28 @@ public sealed interface StreamEvent {
  * This is the one surface here that writes state outliving its process. A sound
  * server remembers per-application volume, so a mixer that lowers something and
  * then dies leaves a user with quiet audio and nothing to point at. Every change
- * made through [setVolume] and [setMuted] is therefore recorded, and [close]
- * restores whatever this process changed and did not change back.
+ * made through [setVolume], [setMuted] and [hush] is therefore recorded, and
+ * [close] restores whatever this process changed and did not change back.
  *
- * That is enough for an orderly exit and not enough for a crash. A consumer
- * whose whole feature is temporary -- quiet the music while a video plays --
- * should prefer the media role, which the server enforces and which disappears
- * with the stream that requested it. Direct volume is the mechanism for when the
- * role is not honoured, and [Capability.DUCKS_OTHERS] is how a consumer finds
- * out which situation it is in.
+ * What somebody else has set since stays as they set it, the volume and the mute
+ * each on its own. It is not this process's change any more.
+ *
+ * What the server remembers belongs to the application and not to the stream, so
+ * a player that opens a stream for every track hands the level on to the next.
+ * Until [close], a new stream of an application that is still owed something is
+ * therefore given what the earlier one had, where it starts at exactly what was
+ * set here. That goes on after a [restoreAll] and after a hush has ended.
+ *
+ * Two things stay out of reach. An application with no stream open between the
+ * end of the change and [close] starts its next one at the level set here, since
+ * the server's memory is reached through a stream. And after a crash there is
+ * nobody to put anything back.
+ *
+ * A consumer whose whole feature is temporary, such as quieting the music while
+ * a video plays, looks at the media role first, which the server enforces and
+ * which disappears with the stream that requested it. [Capability.DUCKS_OTHERS]
+ * says whether this desktop does. Where it does not there is [hush], which says
+ * what it does to other people's programs.
  */
 public interface VolumeMixer : AutoCloseable {
 
@@ -165,6 +182,70 @@ public interface VolumeMixer : AutoCloseable {
 
     /** As [setVolume], and answering for the same reasons. */
     public fun setMuted(id: StreamId, muted: Boolean): Boolean
+
+    /**
+     * Turn down every stream that [which] picks, for as long as the returned
+     * [Hush] is open: all music on the desktop while a video plays.
+     *
+     * **This reaches into other people's programs.** Their sliders move in the
+     * system's mixer, or show a mute, and nothing there says who did it. A
+     * program that shows or stores its own volume hears every step, and what
+     * plays goes on in silence, so a listener comes back to another place in the
+     * song. The makers of PulseAudio and of Windows both advise against changing
+     * a volume a person did not ask to have changed, and a sandboxed application
+     * is usually not allowed to. Asking the players to pause, through
+     * [SessionReader.control], does none of this, and a person sees what happened
+     * and can undo it with one key. It is often the better way. This one is for
+     * what has no player behind it, and for turning down where a pause is too
+     * much.
+     *
+     * [to] is a factor from 0 to 1 on what each stream is at, not a volume. The
+     * balance is kept, and so is a volume above 100 percent. At 0 the stream is
+     * muted and its slider goes back to where it was, so a person who unmutes it
+     * has it as it used to be. A stream that is muted already is left alone.
+     *
+     * With a [fade] neither this nor [Hush.close] waits for it. Without one the
+     * streams are down when this returns.
+     *
+     * [which] is asked once for each stream that plays, when the hush begins and
+     * for later streams when they appear, on a thread the library owns.
+     * Recordings are never turned down. Most players name no [MediaRole], so a
+     * predicate over names finds what a role does not.
+     *
+     * - A stream that appears meanwhile is turned down at once and without a
+     *   fade, a few hundredths of a second after it starts.
+     * - Somebody who changes the volume or the mute of a stream keeps it as they
+     *   set it. The hush lets that stream go and does not touch it again. Only a
+     *   volume set in the very moment of a step of a fade can be missed and
+     *   written over, since no server says who set what. The next one is seen.
+     * - Where two hushes hold one stream the deeper one counts, and closing one
+     *   gives back only as much as the other allows.
+     * - The application's own streams are turned down in their samples. Their
+     *   rows in the mixer stay as they are, so a [VolumeGroup] hears nothing of
+     *   it.
+     * - [restoreAll] and [close] end every hush at once, without a fade.
+     *
+     * What cannot be given back is described above, under what a mixer leaves
+     * behind.
+     *
+     * Does nothing where [Capability.STREAM_CONTROL] is absent.
+     *
+     * @throws IllegalArgumentException where [to] is outside 0 to 1.
+     */
+    public fun hush(to: Float = 0f, fade: Fade? = null, which: (AudioStream) -> Boolean): Hush =
+        object : Hush {
+            override fun close() = Unit
+        }
+
+    /**
+     * The same for every stream that says it is for [role].
+     *
+     * Finds the few players that say so, and the application's own sinks with
+     * that [SinkConfig.mediaRole]. Browsers do not say what they play. On Windows
+     * no row has a role, so this finds nobody there.
+     */
+    public fun hush(role: MediaRole, to: Float = 0f, fade: Fade? = null): Hush =
+        hush(to, fade) { it.mediaRole == role }
 
     /**
      * Move a stream to another device. Returns false when either is gone.
@@ -291,6 +372,11 @@ public interface VolumeMixer : AutoCloseable {
      * back on that port and on no other, before the port is left or after it is
      * returned to. One found on a port that is not in use then is kept for a
      * later call, because reaching it would play sound through it.
+     *
+     * A volume or a mute of a stream that somebody else has changed since is
+     * theirs and stays. One of a stream that has ended goes to the application's
+     * next stream, where that starts at the value set here. Every [hush] ends,
+     * without a fade.
      *
      * Everything except [setDefaultDevice], which is a decision rather than a
      * change made on somebody's behalf.
