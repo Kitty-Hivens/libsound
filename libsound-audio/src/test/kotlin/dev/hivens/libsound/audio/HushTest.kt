@@ -698,6 +698,28 @@ class HushTest {
     }
 
     @Test
+    fun `where the server files by role a player is heard again though another with that role has been let go`() {
+        // The one that comes last, and the one that was let go with a stream anew.
+        listOf("a third player", "player").forEach { name ->
+            with(ModelServer(clock, filesByRole = true))
+            val first = server.open("player", MediaRole.MUSIC)
+            val hush = hushAll()
+            clock.pass(5)
+            server.set(first, muted = false)
+            hear()
+            server.close(first)
+            val second = server.open("another player", MediaRole.MUSIC)
+            hear()
+            shouldBeSilenced(second)
+            server.close(second)
+            val last = server.open(name, MediaRole.MUSIC)
+            hear()
+            hush.close()
+            withClue(name) { shouldBeAt(last, 1f, 1f) }
+        }
+    }
+
+    @Test
     fun `where the server files by role a player that starts in the middle of another's fade is not left part of the way`() {
         listOf(true, false).forEach { isOnTheWayDown ->
             with(ModelServer(clock, filesByRole = true))

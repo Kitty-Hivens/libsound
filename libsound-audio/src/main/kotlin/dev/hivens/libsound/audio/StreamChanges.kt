@@ -480,6 +480,11 @@ internal class StreamChanges<L : Any>(
      * Gives [stream] the record of an earlier one that left the server at what
      * this one is at, for the volume, the mute or both.
      *
+     * The server hands on one entry, with the volume and the mute that one stream
+     * was at. So a stream that both can be from goes before two that have one
+     * each. Only where there is none, as after somebody has changed one of the
+     * two, is each looked for by itself.
+     *
      * For the same application a volume is told by its number, as long as nothing
      * else has taken its place in the server's memory. A mute is one of two, so
      * there it is only that memory that tells.
@@ -487,8 +492,6 @@ internal class StreamChanges<L : Any>(
      * What another application starts at may be its own as well, since the server
      * may not file by the role at all. So there it takes both at once, the volume
      * to a hair and the mute, and as the server had them since [stream] appeared.
-     * That holds beside a mute that is told by the application, which says
-     * nothing of where the volume is from.
      * In the middle of a fade that is a step or two behind by the time the server
      * is done with the new stream.
      */
@@ -498,18 +501,18 @@ internal class StreamChanges<L : Any>(
         val (family, strangers) = (streams.values + ended)
             .filter { it !== stream && it.memory.mayBeSharedWith(stream.memory) }
             .partition { it.memory.application == stream.memory.application }
-        val quiet = family.firstOrNull { it.volume.wasLeftAt(level, server::isSame) }
-        val silent = family.filter { it.mute.wasLeftAt(muted) { one, other -> one == other } }
-            .let { muting -> muting.firstOrNull { it === quiet } ?: muting.firstOrNull() }
-        val stranger = strangers.takeIf { quiet == null }
-            ?.firstOrNull { it.wasMarkedAt(level, muted, stream.since, server::isSame) }
-        val volumeOf = quiet ?: stranger
-        val muteOf = silent ?: stranger?.takeIf { source -> source.mute.wasLeftAt(muted) { one, other -> one == other } }
+        val marked = strangers.filter { it.wasMarkedAt(level, muted, stream.since, server::isSame) }
+        fun hasLevel(source: Held<L>) = source.volume.wasLeftAt(level, server::isSame)
+        fun hasMute(source: Held<L>) = source.mute.wasLeftAt(muted) { one, other -> one == other }
+
+        val whole = family.firstOrNull { hasLevel(it) && hasMute(it) } ?: marked.firstOrNull(::hasMute)
+        val volumeOf = whole ?: family.firstOrNull(::hasLevel) ?: marked.firstOrNull()
+        val muteOf = whole ?: family.firstOrNull(::hasMute)
         if (hasNewLevel && volumeOf != null) {
-            stream.volume = volumeOf.volume.handOver(level, isInFamily = volumeOf !== stranger)
+            stream.volume = volumeOf.volume.handOver(level, isInFamily = volumeOf in family)
             stream.applied = volumeOf.applied
         }
-        if (hasNewMute && muteOf != null) stream.mute = muteOf.mute.handOver(muted, isInFamily = muteOf !== stranger)
+        if (hasNewMute && muteOf != null) stream.mute = muteOf.mute.handOver(muted, isInFamily = muteOf in family)
         if (hasNewLevel && volumeOf != null && volumeOf in ended) volumeOf.volume.forget()
         if (hasNewMute && muteOf != null && muteOf in ended) muteOf.mute.forget()
         stream.mark(timer.nanoTime())
