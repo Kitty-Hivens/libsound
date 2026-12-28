@@ -32,6 +32,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   decorator suite asks for that, the contract suite asks for a mute that works,
   and `FakeAudioSink` has `moveSlider` and `pressMute` for a test of what an
   application does about a person at the mixer.
+- `VolumeMixer.hush`, which turns other applications' streams down for a while and
+  gives them back, all music on the desktop while a video plays for one. By a
+  predicate over the streams or by a `MediaRole`, to silence or to a factor of
+  what each is at, and by a `Fade` with a number of steps to choose. The returned
+  `Hush` gives everything back when it is closed. Players that start meanwhile are
+  turned down as well, a person who touches a stream keeps what they set, and the
+  application's own streams are turned down in their samples, where the sliders of
+  its volume groups do not hear of it. On both Linux mixers and on Windows, where
+  no stream says what it is for, so a role finds nobody there. Both methods have a
+  default body that does nothing.
+- `AudioStream.mediaRole` is known on Linux for a sink in a volume group too. Such
+  a sink goes to the server without its role, because of what a server does by it,
+  and tells it to the mixers of this library under a name of their own.
 - `PcmRingBuffer.finish`, for a producer that has stopped for good. The ring takes
   nothing more in and `readFully` goes on for as long as what is buffered can fill
   it, where `close` frees a reader at once whatever the ring holds. A recording on
@@ -70,6 +83,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   stream was not playing any more. It asks the server before it says so now.
 - Capture over libpulse has its volume before it starts, so the first fragments
   are at the level asked for.
+- An application that changes its stream while `VolumeMixer.setVolume` or `setMuted`
+  has turned it down is given its volume back, on all three mixers. The server hands
+  what was set to the next stream, and the restore looked for the one that had
+  ended, so a browser that went on to its next clip stayed quiet for good. An
+  application with no stream open at the time gets it back with its next one, for as
+  long as the mixer is open.
+- `VolumeMixer.restoreAll` and `close` leave a stream where somebody else has put it
+  since. A slider a person had moved in the meantime jumped back up.
+- An application that has stopped answering no longer holds up the Linux mixers. A
+  change of the volume of a frozen program took everything sent after it with it,
+  so the volumes of all the others stayed where they were until it went on. What
+  is owed to such a program itself is sent again before the mixer closes.
 - `VolumeMixer.restoreAll` and `close` put a volume back channel by channel, on
   both Linux mixers. One number was recorded, the loudest channel held to 100
   percent, so a balance came back level and an application raised above 100 came

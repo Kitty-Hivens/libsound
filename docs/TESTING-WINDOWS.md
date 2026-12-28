@@ -52,7 +52,7 @@ hand: play through a sink with a `volumeGroup`, move its row in `sndvol`, press
 the mute under it, and see whether `onVolumeChanged` and `onMutedChanged` report
 it, and whether the slider stays under the pointer while it is dragged.
 
-Three more things about the rows, for which wine is no witness:
+Four more things about the rows, for which wine is no witness:
 
 - Turn the application down in the mixer and mute it, close every sink it has, and
   open one again without ending the program. Are both still as they were left? On
@@ -64,6 +64,10 @@ Three more things about the rows, for which wine is no witness:
 - How do Settings, System, Sound, Volume mixer on Windows 11 draw an application
   with two volume groups: a row for each, with the names they were given, or one
   slider for the program?
+- Does the smoke check print `somebody who moved the slider was heard at once:
+  true`? A person who moves another application's slider during a hush is let have
+  it then and there. Wine says false, because it sends no such event, and the
+  slider is only left alone when the hush ends.
 
 What to look for in the output: anything naming session notification, and any
 `WARN` line at all. A run where the mixer suite passes and says nothing about

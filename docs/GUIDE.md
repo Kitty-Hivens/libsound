@@ -374,7 +374,8 @@ filed under there, and it matches no `.desktop` entry. The role stays behind
 because a server acts on it for everybody: most versions of PipeWire's session
 manager remember one volume for each role, so turning your music down would turn
 down everybody's, and PulseAudio mutes music while a call lasts, which would look
-like a mute somebody chose for your group.
+like a mute somebody chose for your group. The mixers of this library know the
+role all the same.
 
 A sink that names no group has a volume of its own, and `setMuted` works on it
 too. On Windows and on native PipeWire that volume is not the slider in the mixer
@@ -578,7 +579,7 @@ no way to tell that from a bug in your application.
 
 ## Quieting everybody else
 
-The reason this library has a mixer at all. Two mechanisms, and the order
+The reason this library has a mixer at all. Three mechanisms, and the order
 matters.
 
 **Prefer the media role.** It is enforced by the session manager and it vanishes
@@ -596,50 +597,60 @@ return SinkConfig(
 )
 ```
 
-**Fall back to volume, and put it back.** A sound server remembers
-per-application volume across runs of that application, so this is the one
-surface here that writes state outliving your process:
+**Ask the players to pause.** Most music comes from a player that takes the media
+keys, and "Driving everybody else" below shows how to press pause for it. A paused
+player keeps its place in the song, a person sees at once why it is silent, and
+nothing about its volume changes.
+
+**Turn the rest down.** What has no player behind it, or should go on quietly,
+can be turned down for a while and given back:
 
 ```kotlin
-if (Capability.STREAM_CONTROL !in mixer.capabilities) return
-mixer.streams()
-    .filter { !it.isOurs && it.active }
-    .forEach { mixer.setVolume(it.id, it.volume * factor) }
+// Everybody's music and our own. Few players say what they are, so the
+// ones people have here are asked for by name as well.
+val hush = mixer.hush(fade = Fade(millis = 800)) {
+    it.mediaRole == MediaRole.MUSIC || it.applicationName in players
+}
+// Closing the hush brings the music back by the same fade. Closing the
+// mixer does so at once, so it stays open for as long as the player does.
+hush.use { playVideo() }
 ```
 
+This reaches into other people's programs, and the desktop does not say who did
+it: a slider moves or a mute lights up in the system's mixer. Say in your own
+window that you turned the music down, and let a person switch it off. Neither
+the hush nor its `close` waits for the fade.
+
+Without a factor the streams go silent, and `to = 0.2f` leaves a fifth of what
+each of them is at, balance and all. A player that starts meanwhile is turned
+down at once. A person who touches a slider or a mute keeps what they set, and
+the hush does not touch that stream again. The streams of your own application
+are turned down in their samples, so a `VolumeGroup` never hears of it and the
+sliders in your settings stay where they are.
+
+A sound server remembers a volume for each application and hands it to the next
+stream, so a player that changes track in the middle of a hush starts the next
+one quietly. The mixer knows what it wrote and gives such a stream its volume
+back, for as long as the mixer is open. Two things it cannot do. An application
+that opens no stream between the end of the hush and the end of the mixer starts
+its next one as it was left, and so does everybody after a crash. A silenced
+stream is left muted with its slider where it was, so a person can undo that with
+one press.
+
+A volume set by hand with `setVolume` is remembered the same way and goes back
+with everything else:
+
 ```kotlin
-// Undoes every change this process made and has not already undone.
-// close() calls it too, but a feature that ends with the video should
-// not wait for the process to end.
+// Undoes every change this process made and has not already undone, and
+// ends every hush. close() calls it too, but a feature that ends with
+// the video should not wait for the process to end.
 mixer.restoreAll()
 ```
 
-Together, around the thing you were playing:
-
-```kotlin
-val mixer = VolumeMixers.open("Example")
-if (mixer == null) {
-    // macOS has no per-application volume in any public API. The video
-    // still plays, it just plays over the music.
-    playVideo()
-    return
-}
-mixer.use {
-    duckOthers(it, factor = 0.3f)
-    try {
-        playVideo()
-    } finally {
-        stopDucking(it)
-    }
-}
-```
-
-`close` restores whatever is still outstanding, which covers an orderly exit and
-does not cover a crash. That is the honest limit of the mechanism, and the
-reason the role is the first choice wherever the desktop honours it.
-
-Volume and mute are recorded separately, so restoring a volume you lowered will
-not also undo a mute the user set in the meantime.
+Volume and mute are recorded separately, and only what is still as you set it
+goes back, so a restore never undoes what somebody did in the meantime.
+`VolumeMixers.open` answers null on macOS, which has no per-application volume in
+any public API: the video still plays there, over the music.
 
 ## Being a player the desktop knows about
 

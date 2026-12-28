@@ -10,6 +10,7 @@ import dev.hivens.libsound.Capability
 import dev.hivens.libsound.CardId
 import dev.hivens.libsound.ChannelLayout
 import dev.hivens.libsound.DeviceId
+import dev.hivens.libsound.Fade
 import dev.hivens.libsound.LatencyProfile
 import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.PcmEncoding
@@ -148,36 +149,22 @@ internal object AudioSamples {
 
     // -- quieting everyone else while a video plays --------------------------
 
-    fun duckOthers(mixer: VolumeMixer, factor: Float) {
-        if (Capability.STREAM_CONTROL !in mixer.capabilities) return
-        mixer.streams()
-            .filter { !it.isOurs && it.active }
-            .forEach { mixer.setVolume(it.id, it.volume * factor) }
+    fun quietTheMusic(mixer: VolumeMixer, players: Set<String>, playVideo: () -> Unit) {
+        // Everybody's music and our own. Few players say what they are, so the
+        // ones people have here are asked for by name as well.
+        val hush = mixer.hush(fade = Fade(millis = 800)) {
+            it.mediaRole == MediaRole.MUSIC || it.applicationName in players
+        }
+        // Closing the hush brings the music back by the same fade. Closing the
+        // mixer does so at once, so it stays open for as long as the player does.
+        hush.use { playVideo() }
     }
 
-    fun stopDucking(mixer: VolumeMixer) {
-        // Undoes every change this process made and has not already undone.
-        // close() calls it too, but a feature that ends with the video should
-        // not wait for the process to end.
+    fun putEverythingBack(mixer: VolumeMixer) {
+        // Undoes every change this process made and has not already undone, and
+        // ends every hush. close() calls it too, but a feature that ends with
+        // the video should not wait for the process to end.
         mixer.restoreAll()
-    }
-
-    fun duckAroundAVideo(playVideo: () -> Unit) {
-        val mixer = VolumeMixers.open("Example")
-        if (mixer == null) {
-            // macOS has no per-application volume in any public API. The video
-            // still plays, it just plays over the music.
-            playVideo()
-            return
-        }
-        mixer.use {
-            duckOthers(it, factor = 0.3f)
-            try {
-                playVideo()
-            } finally {
-                stopDucking(it)
-            }
-        }
     }
 
     // -- asking for a shorter path -------------------------------------------
