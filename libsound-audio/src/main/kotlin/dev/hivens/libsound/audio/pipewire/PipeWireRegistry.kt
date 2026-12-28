@@ -66,7 +66,8 @@ import kotlin.concurrent.withLock
  * this is not a second one.
  */
 internal class PipeWireRegistry private constructor(
-    private val loop: PipeWireLoop,
+    /** Not private for the test that holds it up, which is what a busy machine does. */
+    internal val loop: PipeWireLoop,
     private val context: MemorySegment,
     private val core: MemorySegment,
     private val registry: MemorySegment,
@@ -421,8 +422,18 @@ internal class PipeWireRegistry private constructor(
      * The serial rather than the global id, because a global id is recycled and
      * a serial is not: an id that has come round again would name a different
      * application and a caller would be handed its audio instead.
+     *
+     * A caller learned of the stream over another connection, and one that has
+     * just begun may be known there before it is here. So a no is given only
+     * after a round trip, which brings in all that the graph had said by then.
+     * That is a wait, so not from a thread of either loop and not under the
+     * lock of one.
      */
-    fun isPlaying(serial: Long): Boolean = playing.containsKey(serial)
+    fun isPlaying(serial: Long): Boolean {
+        if (playing.containsKey(serial)) return true
+        calls.withLock { if (!closed.get()) roundTrip() }
+        return playing.containsKey(serial)
+    }
 
     /**
      * Whether the object a move is written into is bound.

@@ -64,6 +64,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   offers room so that a consumer that asks before it writes meets the exception
   too, and an `open` whose stream the server ends throws at once and with the
   reason, where it took three seconds to say that the stream had not connected.
+- Recording an application on PipeWire the moment it starts to play is not
+  refused. `VolumeMixer` learns of a stream over one connection and the backend
+  checks it on another, and where that one was behind, the open answered that the
+  stream was not playing any more. It asks the server before it says so now.
 - Capture over libpulse has its volume before it starts, so the first fragments
   are at the level asked for.
 - `VolumeMixer.restoreAll` and `close` put a volume back channel by channel, on
