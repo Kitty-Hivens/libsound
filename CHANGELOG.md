@@ -10,6 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   towards zero, which silenced whatever was within a step of silence and took a
   step off every sample once a `LimiterSink` had held anything down, long after it
   let go.
+- `BiquadSink` comes to rest in silence. Its feedback ended on a number too small
+  to be normal and stayed there, and a processor may take many times longer over
+  each of those for as long as the silence lasts.
 
 ## [0.5.0] - 2026-12-28
 

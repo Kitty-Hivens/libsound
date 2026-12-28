@@ -260,6 +260,26 @@ class ProcessingSinkTest {
     }
 
     @Test
+    fun `a filter left with silence comes to rest`() {
+        // Two poles fade for ever, through numbers too small to be normal, and
+        // a processor may take many times longer over each of those.
+        val floats = AudioFormat(48_000, 1, PcmEncoding.F32LE)
+        val seconds = ByteArray(floats.bytesPerFrame * 24_000)
+        BiquadSink(device) { Biquad.lowPass(it.sampleRate, 500.0) }.use { sink ->
+            sink.open(floats)
+            sink.write(float32(1f), 0, 4)
+            repeat(4) {
+                sink.write(seconds, 0, seconds.size)
+                device.consumeAll()
+            }
+        }
+        val heard = ByteBuffer.wrap(device.capturedBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val samples = FloatArray(heard.remaining()).also { heard.get(it) }
+        samples.count { it != 0f && abs(it) < java.lang.Float.MIN_NORMAL } shouldBe 0
+        samples.last() shouldBe 0f
+    }
+
+    @Test
     fun `float samples survive the trip untouched`() {
         val floats = AudioFormat(48_000, 2, PcmEncoding.F32LE)
         val buffer = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
