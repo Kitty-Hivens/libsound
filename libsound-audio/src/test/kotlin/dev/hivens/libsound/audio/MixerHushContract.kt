@@ -218,12 +218,13 @@ abstract class MixerHushContract {
         val before = Player("player")
         before.row.moveChannelsTo(45_000, 45_000)
         before.stop()
+        val left = if (PulseRow.isRemembered()) 45_000 else FULL
         val hush = mixer.hush(which = ::isOfThisRun)
         val player = Player("player")
         player.row.shouldBeMuted(true)
         hush.close()
         player.row.shouldBeMuted(false)
-        player.row.channelsShouldSettleAt(45_000, 45_000)
+        player.row.channelsShouldSettleAt(left, left)
     }
 
     @Test

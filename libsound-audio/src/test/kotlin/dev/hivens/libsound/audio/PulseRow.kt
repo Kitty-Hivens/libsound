@@ -128,11 +128,11 @@ internal class PulseRow private constructor(
          * left at. WirePlumber does behind pipewire-pulse, and on PulseAudio it
          * is a module a server can run without.
          */
-        fun assumeRemembered() {
-            val remembers = "on PipeWire" in pactl("info") ||
-                "module-stream-restore" in pactl("list", "modules", "short")
-            Assumptions.assumeTrue(remembers, "this server does not remember a volume per application")
-        }
+        fun assumeRemembered() =
+            Assumptions.assumeTrue(isRemembered(), "this server does not remember a volume per application")
+
+        fun isRemembered(): Boolean =
+            "on PipeWire" in pactl("info") || "module-stream-restore" in pactl("list", "modules", "short")
 
         /** The volume of every channel in one entry of a `pactl list`. */
         fun levelsIn(entry: String): List<Int> {

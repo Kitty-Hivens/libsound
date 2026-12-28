@@ -63,8 +63,10 @@ abstract class StoppedProgramContract {
 
     @AfterEach
     fun close() {
+        // Skipped, and on a machine that may have none of the tools below.
+        if (!::mixer.isInitialized) return
         players.forEach { it.signal("CONT") }
-        if (::mixer.isInitialized) mixer.close()
+        mixer.close()
         if (players.isNotEmpty()) PulseRow.leaveAtFull(run)
         players.forEach { it.close() }
         PulseRow.pactl("set-sink-volume", device, "$FULL")
