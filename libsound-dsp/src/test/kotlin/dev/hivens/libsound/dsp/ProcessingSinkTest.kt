@@ -220,6 +220,66 @@ class ProcessingSinkTest {
     }
 
     @Test
+    fun `a sample goes to the nearest step an encoding has, not to the one nearer zero`() {
+        // Cut towards zero, everything within a step of silence is silence, and
+        // that is where a quiet passage lives.
+        val quiet = shortArrayOf(1, -1, 3, -3, 5, -5)
+        val scaled = shortArrayOf(1, -1, 2, -2, 4, -4)
+        val cases = mapOf(
+            PcmEncoding.U8 to { steps: ShortArray -> ByteArray(steps.size) { (steps[it] + 128).toByte() } },
+            PcmEncoding.S16LE to { steps: ShortArray -> pcm(*steps) },
+            PcmEncoding.S32LE to { steps: ShortArray -> int32(*IntArray(steps.size) { steps[it].toInt() }) },
+        )
+        cases.forEach { (encoding, bytesOf) ->
+            val device = FakeAudioSink(bufferFrames = 48_000)
+            val bytes = bytesOf(quiet)
+            GainSink(device, gain = 0.75f).use { sink ->
+                sink.open(AudioFormat(48_000, 1, encoding))
+                sink.write(bytes, 0, bytes.size)
+            }
+            withClue(encoding) { device.capturedBytes() shouldBe bytesOf(scaled) }
+        }
+    }
+
+    @Test
+    fun `a limiter that has let go gives the samples back as they were`() {
+        // The release approaches one and stops a hair below it, which is a
+        // whole step off every sample as soon as the result is cut.
+        val quiet = ShortArray(2_000) { if (it % 2 == 0) 1_000 else -1_000 }
+        LimiterSink(device, thresholdDb = -6.0, releaseMs = 5.0).use { sink ->
+            sink.open(format)
+            val loud = ShortArray(200) { 32_767 }
+            sink.write(pcm(*loud), 0, loud.size * 2)
+            val settling = ByteArray(48_000 * 4 / 2)
+            sink.write(settling, 0, settling.size)
+            device.consumeAll()
+            val before = device.capturedBytes().size
+            sink.write(pcm(*quiet), 0, quiet.size * 2)
+            captured().drop(before / 2) shouldBe quiet.toList()
+        }
+    }
+
+    @Test
+    fun `a filter left with silence comes to rest`() {
+        // Two poles fade for ever, through numbers too small to be normal, and
+        // a processor may take many times longer over each of those.
+        val floats = AudioFormat(48_000, 1, PcmEncoding.F32LE)
+        val seconds = ByteArray(floats.bytesPerFrame * 24_000)
+        BiquadSink(device) { Biquad.lowPass(it.sampleRate, 500.0) }.use { sink ->
+            sink.open(floats)
+            sink.write(float32(1f), 0, 4)
+            repeat(4) {
+                sink.write(seconds, 0, seconds.size)
+                device.consumeAll()
+            }
+        }
+        val heard = ByteBuffer.wrap(device.capturedBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val samples = FloatArray(heard.remaining()).also { heard.get(it) }
+        samples.count { it != 0f && abs(it) < java.lang.Float.MIN_NORMAL } shouldBe 0
+        samples.last() shouldBe 0f
+    }
+
+    @Test
     fun `float samples survive the trip untouched`() {
         val floats = AudioFormat(48_000, 2, PcmEncoding.F32LE)
         val buffer = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)

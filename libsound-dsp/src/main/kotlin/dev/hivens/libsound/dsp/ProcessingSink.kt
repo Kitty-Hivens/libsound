@@ -6,6 +6,7 @@ import dev.hivens.libsound.Capabilities
 import dev.hivens.libsound.PcmEncoding
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.round
 
 /**
  * A sink that wraps a sink and changes the samples on the way through.
@@ -155,17 +156,21 @@ public abstract class ProcessingSink(
         // Clamped throughout, because an integer format has no room above full
         // scale and a sample that wrapped turns a loud passage into a click. A
         // consumer that wants the peaks kept puts a limiter above.
+        //
+        // Rounded, because a cut goes towards zero: it silences what is within
+        // a step of silence, and takes a step off every sample a gain of a hair
+        // under one has touched.
         when (format.encoding) {
             PcmEncoding.U8 -> for (index in 0 until samples) {
-                val value = (scratch[index] * 128f).toInt() + 128
+                val value = round(scratch[index] * 128f).toInt() + 128
                 buffer.put(value.coerceIn(0, 255).toByte())
             }
             PcmEncoding.S16LE -> for (index in 0 until samples) {
-                val value = (scratch[index] * 32768f).toInt().coerceIn(-32768, 32767)
+                val value = round(scratch[index] * 32768f).toInt().coerceIn(-32768, 32767)
                 buffer.putShort(value.toShort())
             }
             PcmEncoding.S32LE -> for (index in 0 until samples) {
-                val value = (scratch[index].toDouble() * 2147483648.0).toLong()
+                val value = round(scratch[index].toDouble() * 2147483648.0).toLong()
                 buffer.putInt(value.coerceIn(-2147483648L, 2147483647L).toInt())
             }
             PcmEncoding.F32LE -> for (index in 0 until samples) {

@@ -3,6 +3,7 @@ package dev.hivens.libsound.dsp
 import dev.hivens.libsound.AudioFormat
 import dev.hivens.libsound.AudioSink
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /**
  * Runs a second order filter over everything written through it.
@@ -95,8 +96,9 @@ public class BiquadSink(
             val base = frame * channels
             for (channel in 0 until channels) {
                 val x0 = samples[base + channel]
-                val y0 = filter.b0 * x0 + filter.b1 * inputOne[channel] + filter.b2 * inputTwo[channel] -
+                var y0 = filter.b0 * x0 + filter.b1 * inputOne[channel] + filter.b2 * inputTwo[channel] -
                     filter.a1 * outputOne[channel] - filter.a2 * outputTwo[channel]
+                if (abs(y0) < AT_REST) y0 = 0f
                 inputTwo[channel] = inputOne[channel]
                 inputOne[channel] = x0
                 outputTwo[channel] = outputOne[channel]
@@ -104,5 +106,17 @@ public class BiquadSink(
                 samples[base + channel] = y0
             }
         }
+    }
+
+    private companion object {
+        /**
+         * What the output is silence below, 400 dB under full scale.
+         *
+         * Left to itself the feedback does not reach zero. It ends on a number
+         * too small to be normal, which rounds to itself from then on, and a
+         * processor may take many times longer over each of those for as long as
+         * the silence lasts.
+         */
+        const val AT_REST = 1e-20f
     }
 }
