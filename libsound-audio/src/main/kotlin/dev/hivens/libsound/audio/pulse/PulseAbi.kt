@@ -124,8 +124,17 @@ internal object PulseAbi {
     const val SINK_INPUT_PROPLIST = 344L
     const val SINK_INPUT_CORKED = 352L
 
+    /**
+     * Zero for a stream that goes to the device encoded, whose volume field
+     * holds nothing and which can still be muted.
+     */
+    const val SINK_INPUT_HAS_VOLUME = 356L
+
+    /** Zero where the server refuses to have the volume set. */
+    const val SINK_INPUT_VOLUME_WRITABLE = 360L
+
     /** Only the head is read. The struct is 376 bytes and most of it is not ours. */
-    const val SINK_INPUT_HEAD = 360L
+    const val SINK_INPUT_HEAD = 364L
 
     /** Stream properties a mixer shows, read out of the sink input's proplist. */
     const val PROP_MEDIA_NAME = "media.name"

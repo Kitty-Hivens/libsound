@@ -25,6 +25,10 @@ internal class PulseSilence(private val nanoTime: () -> Long, private val pause:
         firstSeen.remove(handle)
     }
 
+    /** Whether a stream that reads silent may still be one whose volume is not known. */
+    fun isInDoubt(handle: PulseStreamHandle): Boolean =
+        firstSeen[handle].let { it == null || nanoTime() - it < LASTING_NANOS }
+
     /**
      * Returns once [reading] says the stream is not silent, or it has been
      * silent for long enough to mean it, or it is gone, for which [reading]

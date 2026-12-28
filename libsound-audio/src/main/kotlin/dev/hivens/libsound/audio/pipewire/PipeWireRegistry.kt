@@ -7,6 +7,13 @@ import dev.hivens.libsound.MediaRole
 import dev.hivens.libsound.AudioStream
 import dev.hivens.libsound.StreamDirection
 import dev.hivens.libsound.audio.Downcalls
+import dev.hivens.libsound.audio.OwnProperties
+import dev.hivens.libsound.audio.OwnStreams
+import dev.hivens.libsound.audio.StreamAnswer
+import dev.hivens.libsound.audio.StreamChanges
+import dev.hivens.libsound.audio.StreamMemory
+import dev.hivens.libsound.audio.StreamReading
+import dev.hivens.libsound.audio.StreamWrite
 import dev.hivens.libsound.audio.ignoringFailure
 import dev.hivens.libsound.audio.pulse.PulseStreamHandle
 import org.slf4j.LoggerFactory
@@ -181,6 +188,8 @@ internal class PipeWireRegistry private constructor(
          * in the moment it appears is drawn as a paused one.
          */
         val running: Boolean? = null,
+        /** When this connection first heard of it. */
+        val since: Long = System.nanoTime(),
     ) {
         /** Whether a property is set and set to yes, by the spellings the session manager takes. */
         fun says(property: String): Boolean =
@@ -348,24 +357,19 @@ internal class PipeWireRegistry private constructor(
         private set
 
     /**
-     * The proxy a write is waiting on, and whether the graph refused that
-     * write.
+     * The proxies the graph has refused something, by the id an error names
+     * them with.
      *
      * Every method on a proxy is a one-way message. `set_param` returns as soon
      * as its bytes are written, so what it reports is that the request went
      * out, and a refusal arrives afterwards on the core's own error event,
      * naming the proxy it was about. Matching the two up is what lets a setter
-     * answer for the graph rather than for the socket.
+     * answer for the graph rather than for the socket. A setter takes its proxy
+     * out before it writes and looks for it once the graph has answered.
      *
-     * One at a time is enough because [calls] lets one write into the graph at
-     * a time. [NO_PROXY] is safe as the resting value: the ids in an error are
-     * the ones this connection was handed, and they start at zero.
+     * Touched only under the loop lock, like the maps above.
      */
-    @Volatile
-    private var watchedProxy = NO_PROXY
-
-    @Volatile
-    private var proxyRefused = false
+    private val refusedProxies = HashSet<Int>()
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
@@ -532,7 +536,7 @@ internal class PipeWireRegistry private constructor(
             applicationId = properties[SpaAbi.KEY_APP_ID],
             iconName = properties[SpaAbi.KEY_APP_ICON_NAME],
             mediaName = properties[SpaAbi.KEY_MEDIA_NAME],
-            mediaRole = roleOf(properties[SpaAbi.KEY_MEDIA_ROLE]),
+            mediaRole = roleOf(properties[SpaAbi.KEY_MEDIA_ROLE] ?: properties[OwnProperties.MEDIA_ROLE]),
             device = deviceOf(id, direction),
             volume = node.volume ?: 1f,
             muted = node.muted ?: false,
@@ -869,9 +873,9 @@ internal class PipeWireRegistry private constructor(
                 isConnected = false
                 forgetGraph()
             }
-            // A refusal of the write a setter is waiting on, which is how that
+            // Perhaps of the write a setter is waiting on, which is how that
             // setter answers false rather than reporting the request it sent.
-            if (id == watchedProxy) proxyRefused = true
+            if (id != SpaAbi.ID_CORE) refusedProxies += id
             // Only the request the barrier is waiting for ends it. Ending on
             // any core error at all would let an unrelated refusal, on another
             // object, cut the wait short and leave settle satisfied with a
@@ -1058,19 +1062,72 @@ internal class PipeWireRegistry private constructor(
      */
     data class NodeSettings(val channelVolumes: List<Float>?, val muted: Boolean?)
 
-    /** What the graph has said about one of the rows a mixer draws. */
-    fun streamSettings(serial: Long): NodeSettings? =
-        settingsOf { it.isStream && it.serial == serial }
-
-    /** The same, for a device named the way a device list names it. */
+    /** What the graph has said about a device, named the way a device list names it. */
     fun deviceSettings(name: String): NodeSettings? =
-        settingsOf { !it.isStream && it.name == name }
+        nodes.values.firstOrNull { !it.isStream && it.name == name }?.let { NodeSettings(it.channelVolumes, it.muted) }
 
-    private fun settingsOf(match: (GraphNode) -> Boolean): NodeSettings? =
-        nodes.values.firstOrNull(match)?.let { NodeSettings(it.channelVolumes, it.muted) }
+    /** Every row a mixer draws, with what [StreamChanges] has to know about it. */
+    fun streamReadings(ourProcess: Long): List<StreamReading<List<Float>>> = nodes.entries
+        .filter { it.value.isStream && it.value.serial != NO_SERIAL }
+        .mapNotNull { (id, node) ->
+            val stream = row(id, node, ourProcess) ?: return@mapNotNull null
+            StreamReading(
+                stream = stream,
+                level = node.channelVolumes?.takeIf { node.volumeChannels > 0 }
+                    ?.let { perChannel(it, node.volumeChannels).toList() },
+                muted = node.muted,
+                memory = StreamMemory.of(stream.id, stream.direction, node.properties::get),
+                own = node.properties[OwnProperties.STREAM_NAME]?.takeIf(OwnStreams::isOurs),
+                isSettled = isSettled(id, node),
+            )
+        }
 
     /**
-     * Write a volume, a mute, or both onto one node, by the name it is listed
+     * Whether the volume of a stream is its own by now.
+     *
+     * The session manager writes what it remembers for the application into
+     * every new stream, and it does so before it links the stream. One that is
+     * linked to nothing, on a graph with no device, is waited for a while. What
+     * the stream says of itself comes with its first state, and before that it
+     * cannot be told whose it is.
+     */
+    private fun isSettled(id: Int, node: GraphNode): Boolean = node.running != null &&
+        (links.values.any { (output, input) -> output == id || input == id } || System.nanoTime() - node.since > UNLINKED_NANOS)
+
+    /**
+     * Write a volume, a mute or both to one of the rows a mixer draws, by its
+     * serial, and answer what became of it.
+     *
+     * One at a time and never the next behind an unanswered one. The daemon
+     * passes the write on to the process the stream lives in, and reads nothing
+     * more from this connection until that has answered. A stopped one never
+     * does, and what waited behind it would be carried out when it goes on, long
+     * after it was meant.
+     */
+    fun changeStream(serial: Long, write: StreamWrite<List<Float>>): StreamAnswer = calls.withLock {
+        if (closed.get()) return@withLock StreamAnswer.GONE
+        runCatching {
+            loop.locked {
+                val (id, node) = nodes.entries.firstOrNull { it.value.isStream && it.value.serial == serial }
+                    ?: return@locked StreamAnswer.GONE
+                val proxy = nodeProxies[id] ?: return@locked StreamAnswer.GONE
+                val volumes = write.level?.let { perChannel(it, node.volumeChannels) }
+                val proxyId = proxyId(proxy)
+                refusedProxies -= proxyId
+                when {
+                    !setParam(proxy, SpaAbi.PARAM_PROPS, SpaPod.props(channelVolumes = volumes, mute = write.muted)) ->
+                        StreamAnswer.REFUSED
+                    !roundTripLocked() -> StreamAnswer.NONE
+                    proxyId in refusedProxies -> StreamAnswer.REFUSED
+                    else -> StreamAnswer.TAKEN
+                }
+            }
+        }.onFailure { log.debug("changing stream {} threw: {}", serial, it.message) }
+            .getOrDefault(StreamAnswer.REFUSED)
+    }
+
+    /**
+     * Write a volume, a mute, or both onto one device, by the name it is listed
      * under.
      *
      * The other direction of the parameter this already subscribes to. A node
@@ -1085,24 +1142,13 @@ internal class PipeWireRegistry private constructor(
      * hold reads it back.
      */
     fun setDeviceProps(name: String, volume: Float?, muted: Boolean?): Boolean =
-        setProps({ !it.isStream && it.name == name }, volume?.let { listOf(it.coerceIn(0f, 1f)) }, muted)
-
-    /** The same, for one of the rows a mixer draws, named by its serial. */
-    fun setStreamProps(serial: Long, volume: Float?, muted: Boolean?): Boolean =
-        setProps({ it.isStream && it.serial == serial }, volume?.let { listOf(it.coerceIn(0f, 1f)) }, muted)
+        restoreDevice(name, volume?.let { listOf(it.coerceIn(0f, 1f)) }, muted)
 
     /**
      * Give a device back what [deviceSettings] found it at: a volume for each
      * channel, past full where it was, a mute, or both in the one write.
      */
-    fun restoreDevice(name: String, channelVolumes: List<Float>?, muted: Boolean?): Boolean =
-        setProps({ !it.isStream && it.name == name }, channelVolumes, muted)
-
-    /** The volumes alone, for one of the rows a mixer draws, named by its serial. */
-    fun restoreStreamVolumes(serial: Long, channelVolumes: List<Float>): Boolean =
-        setProps({ it.isStream && it.serial == serial }, channelVolumes, null)
-
-    private fun setProps(match: (GraphNode) -> Boolean, volumes: List<Float>?, muted: Boolean?): Boolean =
+    fun restoreDevice(name: String, volumes: List<Float>?, muted: Boolean?): Boolean =
         calls.withLock {
             if (closed.get()) return@withLock false
             // Outside the loop lock rather than inside it, because taking that
@@ -1110,7 +1156,8 @@ internal class PipeWireRegistry private constructor(
             // control that cannot act answers false rather than throwing.
             runCatching {
                 loop.locked {
-                    val entry = nodes.entries.firstOrNull { match(it.value) } ?: return@locked false
+                    val entry = nodes.entries.firstOrNull { !it.value.isStream && it.value.name == name }
+                        ?: return@locked false
                     val proxy = nodeProxies[entry.key] ?: return@locked false
                     val channels = entry.value.volumeChannels
                     if (volumes != null && channels <= 0) return@locked false
@@ -1451,17 +1498,12 @@ internal class PipeWireRegistry private constructor(
      * Both [calls] and the loop lock must be held.
      */
     private fun answered(proxy: MemorySegment, write: () -> Boolean): Boolean {
-        watchedProxy = proxyId(proxy)
-        proxyRefused = false
-        try {
-            if (!write()) return false
-            // A graph that did not answer the sync is one this cannot speak
-            // for, which is the same false a refusal gives.
-            if (!roundTripLocked()) return false
-            return !proxyRefused
-        } finally {
-            watchedProxy = NO_PROXY
-        }
+        val id = proxyId(proxy)
+        refusedProxies -= id
+        if (!write()) return false
+        // A graph that did not answer the sync is one this cannot speak for,
+        // which is the same false a refusal gives.
+        return roundTripLocked() && id !in refusedProxies
     }
 
     /** The id the connection gave a proxy, which is what an error names. */
@@ -1864,9 +1906,6 @@ internal class PipeWireRegistry private constructor(
         /** No sequence outstanding. Real ones are assigned by the protocol and positive. */
         private const val NO_SEQ = -1
 
-        /** No write outstanding. Real proxy ids are handed out by the connection from zero up. */
-        private const val NO_PROXY = -1
-
         /** No serial. Real ones are assigned by the graph and positive. */
         private const val NO_SERIAL = 0L
 
@@ -1882,6 +1921,9 @@ internal class PipeWireRegistry private constructor(
          * request and will not reply to it.
          */
         private const val ROUND_TRIP_SECONDS = 2
+
+        /** How long a stream that is linked to nothing is taken for one that is about to be. */
+        private const val UNLINKED_NANOS = 1_000_000_000L
 
         /** Open a connection of its own and start watching, or null where there is no graph. */
         fun openOrNull(

@@ -11,6 +11,9 @@ import dev.hivens.libsound.audio.realtime.RealtimeThreads
 import dev.hivens.libsound.SinkConfig
 import dev.hivens.libsound.audio.GroupVolume
 import dev.hivens.libsound.audio.GroupVolumes
+import dev.hivens.libsound.audio.OwnProperties
+import dev.hivens.libsound.audio.OwnStream
+import dev.hivens.libsound.audio.OwnStreams
 import dev.hivens.libsound.audio.SampleVolume
 import dev.hivens.libsound.audio.identityOfVolume
 import dev.hivens.libsound.audio.ignoringFailure
@@ -92,6 +95,11 @@ internal class PipeWireSink(
     private val group: GroupVolume? = volumes.of(config)
 
     private val volumeHandlers = volumes.handlers()
+
+    /** Where a hush turns this stream down, and the name a mixer finds it by. */
+    private val ownStream = OwnStream()
+
+    private val ownName = OwnStreams.newName()
 
     /**
      * Which node on the graph this stream became, or [SpaAbi.ID_ANY] before it
@@ -403,6 +411,7 @@ internal class PipeWireSink(
                 // stream to end and has freed the callbacks this one would be
                 // given.
                 requireStillOpening()
+                ownStream.plays(ownName)
                 val name = setup.allocateFrom(config.applicationName)
                 val callbacks = events
                 // Made last, because nothing here frees them:
@@ -818,6 +827,7 @@ internal class PipeWireSink(
         ring?.close()
         stopWatching?.invoke()
         disconnectStream()
+        ownStream.end()
         volumeHandlers.clear()
         openFormat = null
         // The id goes with the stream that had it. Left standing, a read after
@@ -921,7 +931,9 @@ internal class PipeWireSink(
         // The ring makes up a shortfall with zeros, and in unsigned samples a
         // zero is as far from silence as they go.
         if (mutedValue) scratch.fill(silence, 0, wanted) else if (real < wanted) scratch.fill(silence, real, wanted)
-        MemorySegment.copy(scratch, 0, target.reinterpret(wanted.toLong()), ValueLayout.JAVA_BYTE, 0L, wanted)
+        val period = target.reinterpret(wanted.toLong())
+        MemorySegment.copy(scratch, 0, period, ValueLayout.JAVA_BYTE, 0L, wanted)
+        openFormat?.let { ownStream.turnDown(period, wanted.toLong(), it) }
 
         val chunkHead = chunk.reinterpret(SpaAbi.SPA_CHUNK_SIZE)
         chunkHead.set(ValueLayout.JAVA_INT, SpaAbi.SPA_CHUNK_OFFSET, 0)
@@ -1084,8 +1096,14 @@ internal class PipeWireSink(
             // volume under the role before it looks at the application, and
             // every version does for a notification, so the slider of a group
             // would be that of every application that plays the same kind of
-            // sound. Without a role the id below is what it goes by.
-            if (group == null) add(SpaAbi.KEY_MEDIA_ROLE to config.mediaRole.wireName.replaceFirstChar { it.uppercase() })
+            // sound. Without a role the id below is what it goes by, and what
+            // the stream is for goes under a name that only our mixers read.
+            if (group == null) {
+                add(SpaAbi.KEY_MEDIA_ROLE to config.mediaRole.wireName.replaceFirstChar { it.uppercase() })
+            } else {
+                add(OwnProperties.MEDIA_ROLE to config.mediaRole.wireName)
+            }
+            add(OwnProperties.STREAM_NAME to ownName)
             add(SpaAbi.KEY_APP_NAME to config.applicationName)
             // Both of these stay the application, deliberately. node.name is
             // the stable identity a target.object names and the graph's own

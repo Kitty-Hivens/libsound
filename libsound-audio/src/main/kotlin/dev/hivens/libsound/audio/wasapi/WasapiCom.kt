@@ -132,15 +132,33 @@ internal class WasapiCom private constructor(
     }
 
     /** `IMMDevice::GetId`, or null where the endpoint would not say. */
-    fun deviceId(device: MemorySegment): String? = Arena.ofConfined().use { call ->
+    fun deviceId(device: MemorySegment): String? = text(device, WasapiAbi.DEVICE_GET_ID)
+
+    /**
+     * What tells the session behind [control] from every other, which is what a
+     * mixer lists it by, or null where the service would not say.
+     */
+    fun sessionInstance(control: MemorySegment): String? {
+        val control2 = queryInterface(control, WasapiAbi.IID_AUDIO_SESSION_CONTROL2) ?: return null
+        try {
+            return text(control2, WasapiAbi.SESSION_CONTROL2_GET_SESSION_INSTANCE_IDENTIFIER)
+        } finally {
+            release(control2)
+        }
+    }
+
+    /** What the method in [slot] of [iface] answers with a string, or null where it refused. */
+    fun text(iface: MemorySegment, slot: Int): String? = Arena.ofConfined().use { call ->
         val out = call.allocate(ValueLayout.ADDRESS)
-        val hr = method(device, WasapiAbi.DEVICE_GET_ID, WasapiShapes.OUT).invokeExact(device, out) as Int
-        if (hr < 0) return@use null
+        val hr = method(iface, slot, WasapiShapes.OUT).invokeExact(iface, out) as Int
+        if (hr != WasapiAbi.S_OK) return@use null
         val pointer = out.get(ValueLayout.ADDRESS, 0)
-        val id = readWide(pointer)
-        // GetId hands over shell-allocated memory, and the caller owns it.
-        coTaskMemFree(pointer)
-        id
+        try {
+            readWide(pointer)
+        } finally {
+            // The shell allocated it, and the caller owns it.
+            coTaskMemFree(pointer)
+        }
     }
 
     /** Release memory the shell allocated for us -- device ids, mix formats. */
