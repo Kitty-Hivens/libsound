@@ -583,17 +583,19 @@ The reason this library has a mixer at all. Three mechanisms, and the order
 matters.
 
 **Prefer the media role.** It is enforced by the session manager and it vanishes
-with the stream that asked for it:
+with the stream that asked for it. `Capability.DUCKS_OTHERS` says whether this
+desktop acts on it, and few do:
 
 ```kotlin
 // A role is enforced by the session manager and vanishes with the stream
 // that asked for it. Direct volume does neither, which is why it is the
 // fallback rather than the default: a process that lowers something and
 // then crashes leaves a user with quiet audio and nothing to point at.
-val duckingWorks = Capability.DUCKS_OTHERS in backend.capabilities
 return SinkConfig(
     applicationName = "Example",
-    mediaRole = if (duckingWorks) MediaRole.VIDEO else MediaRole.MUSIC,
+    // Also where the desktop does nothing about it. A sink that names no
+    // role is MUSIC, and would go silent with the rest further down.
+    mediaRole = MediaRole.VIDEO,
 )
 ```
 
@@ -606,8 +608,9 @@ nothing about its volume changes.
 can be turned down for a while and given back:
 
 ```kotlin
-// Everybody's music and our own. Few players say what they are, so the
-// ones people have here are asked for by name as well.
+// Everybody's music and our own, and not the video, whose sink says that
+// it is one. Few players say what they are, so the ones people have here
+// are asked for by name as well.
 val hush = mixer.hush(fade = Fade(millis = 800)) {
     it.mediaRole == MediaRole.MUSIC || it.applicationName in players
 }
@@ -624,18 +627,20 @@ the hush nor its `close` waits for the fade.
 Without a factor the streams go silent, and `to = 0.2f` leaves a fifth of what
 each of them is at, balance and all. A player that starts meanwhile is turned
 down at once. A person who touches a slider or a mute keeps what they set, and
-the hush does not touch that stream again. The streams of your own application
-are turned down in their samples, so a `VolumeGroup` never hears of it and the
-sliders in your settings stay where they are.
+the hush leaves that player alone from there, its next tracks included. A program
+that sets its own volume counts as such a person, because the server does not say
+which of the two it was. The sinks of your own application are turned down in
+their samples, so a `VolumeGroup` never hears of it and the sliders in your
+settings stay where they are.
 
 A sound server remembers a volume for each application and hands it to the next
 stream, so a player that changes track in the middle of a hush starts the next
 one quietly. The mixer knows what it wrote and gives such a stream its volume
-back, for as long as the mixer is open. Two things it cannot do. An application
+back, for as long as the mixer is open. Three things it cannot do. An application
 that opens no stream between the end of the hush and the end of the mixer starts
-its next one as it was left, and so does everybody after a crash. A silenced
-stream is left muted with its slider where it was, so a person can undo that with
-one press.
+its next one as it was left. So does everybody after a crash, and after a restart
+of the sound server, since a mixer does not connect again. A silenced stream is
+left muted with its slider where it was, so a person can undo that with one press.
 
 A volume set by hand with `setVolume` is remembered the same way and goes back
 with everything else:

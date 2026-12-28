@@ -37,11 +37,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   predicate over the streams or by a `MediaRole`, to silence or to a factor of
   what each is at, and by a `Fade` with a number of steps to choose. The returned
   `Hush` gives everything back when it is closed. Players that start meanwhile are
-  turned down as well, a person who touches a stream keeps what they set, and the
-  application's own streams are turned down in their samples, where the sliders of
-  its volume groups do not hear of it. On both Linux mixers and on Windows, where
-  no stream says what it is for, so a role finds nobody there. Both methods have a
-  default body that does nothing.
+  turned down as well. A person who touches a stream keeps what they set, and the
+  hush leaves that application alone from there. The sinks of the application
+  itself are turned down in their samples, where the sliders of its volume groups
+  do not hear of it. One that names no role is music, so a player whose video is
+  to be heard over a hush of the music has to say `MediaRole.VIDEO`. On both Linux
+  mixers and on Windows, where no stream says what it is for, so a role finds
+  nobody there. Both methods have a default body that does nothing.
 - `AudioStream.mediaRole` is known on Linux for a sink in a volume group too. Such
   a sink goes to the server without its role, because of what a server does by it,
   and tells it to the mixers of this library under a name of their own.

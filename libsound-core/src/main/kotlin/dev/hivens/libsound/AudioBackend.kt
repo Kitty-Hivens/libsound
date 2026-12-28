@@ -70,6 +70,8 @@ public data class SinkConfig(
      * is how everything else gets quietened without touching anybody's volume.
      * [Capability.DUCKS_OTHERS] says whether this desktop acts on it at all. A
      * stream in a [volumeGroup] may go without it, see [VolumeGroup].
+     *
+     * One that names none counts as music, also for a [VolumeMixer.hush] of it.
      */
     public val mediaRole: MediaRole = MediaRole.MUSIC,
     /**

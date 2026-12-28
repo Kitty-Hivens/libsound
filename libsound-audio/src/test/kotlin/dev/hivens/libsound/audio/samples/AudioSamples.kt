@@ -150,8 +150,9 @@ internal object AudioSamples {
     // -- quieting everyone else while a video plays --------------------------
 
     fun quietTheMusic(mixer: VolumeMixer, players: Set<String>, playVideo: () -> Unit) {
-        // Everybody's music and our own. Few players say what they are, so the
-        // ones people have here are asked for by name as well.
+        // Everybody's music and our own, and not the video, whose sink says that
+        // it is one. Few players say what they are, so the ones people have here
+        // are asked for by name as well.
         val hush = mixer.hush(fade = Fade(millis = 800)) {
             it.mediaRole == MediaRole.MUSIC || it.applicationName in players
         }
@@ -278,15 +279,16 @@ internal object AudioSamples {
 
     // -- preferring the role, where the desktop honours it --------------------
 
-    fun videoSink(backend: AudioBackend): SinkConfig {
+    fun videoSink(): SinkConfig {
         // A role is enforced by the session manager and vanishes with the stream
         // that asked for it. Direct volume does neither, which is why it is the
         // fallback rather than the default: a process that lowers something and
         // then crashes leaves a user with quiet audio and nothing to point at.
-        val duckingWorks = Capability.DUCKS_OTHERS in backend.capabilities
         return SinkConfig(
             applicationName = "Example",
-            mediaRole = if (duckingWorks) MediaRole.VIDEO else MediaRole.MUSIC,
+            // Also where the desktop does nothing about it. A sink that names no
+            // role is MUSIC, and would go silent with the rest further down.
+            mediaRole = MediaRole.VIDEO,
         )
     }
 }

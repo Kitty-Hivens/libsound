@@ -136,10 +136,11 @@ public sealed interface StreamEvent {
  * therefore given what the earlier one had, where it starts at exactly what was
  * set here. That goes on after a [restoreAll] and after a hush has ended.
  *
- * Two things stay out of reach. An application with no stream open between the
+ * Three things stay out of reach. An application with no stream open between the
  * end of the change and [close] starts its next one at the level set here, since
- * the server's memory is reached through a stream. And after a crash there is
- * nobody to put anything back.
+ * the server's memory is reached through a stream. After a crash there is nobody
+ * to put anything back. And a mixer does not connect again, so there is nobody
+ * either once the sound server has been restarted.
  *
  * A consumer whose whole feature is temporary, such as quieting the music while
  * a video plays, looks at the media role first, which the server enforces and
@@ -200,29 +201,42 @@ public interface VolumeMixer : AutoCloseable {
      * much.
      *
      * [to] is a factor from 0 to 1 on what each stream is at, not a volume. The
-     * balance is kept, and so is a volume above 100 percent. At 0 the stream is
-     * muted and its slider goes back to where it was, so a person who unmutes it
-     * has it as it used to be. A stream that is muted already is left alone.
+     * balance is kept, and so is a volume above 100 percent. What is set is a
+     * fortieth of a decibel less, by which a mixer knows its own value again. At
+     * 0 the stream is muted and its slider goes back to where it was, so a person
+     * who unmutes it has it as it used to be. A stream that is muted already is
+     * left alone.
      *
      * With a [fade] neither this nor [Hush.close] waits for it. Without one the
      * streams are down when this returns.
      *
-     * [which] is asked once for each stream that plays, when the hush begins and
-     * for later streams when they appear, on a thread the library owns.
-     * Recordings are never turned down. Most players name no [MediaRole], so a
-     * predicate over names finds what a role does not.
+     * [which] is asked once for each stream that plays. For those there are it is
+     * asked on the calling thread before anything is turned down, and what it
+     * throws comes out of here with nothing changed. For later ones it is asked
+     * on a thread the library owns. Every fade waits for that answer, and a throw
+     * is a no. It may call this mixer. Recordings are never turned down. Most
+     * players name no [MediaRole], so a predicate over names finds what a role
+     * does not.
      *
      * - A stream that appears meanwhile is turned down at once and without a
      *   fade, a few hundredths of a second after it starts.
-     * - Somebody who changes the volume or the mute of a stream keeps it as they
-     *   set it. The hush lets that stream go and does not touch it again. Only a
-     *   volume set in the very moment of a step of a fade can be missed and
-     *   written over, since no server says who set what. The next one is seen.
-     * - Where two hushes hold one stream the deeper one counts, and closing one
-     *   gives back only as much as the other allows.
-     * - The application's own streams are turned down in their samples. Their
-     *   rows in the mixer stay as they are, so a [VolumeGroup] hears nothing of
-     *   it.
+     * - Somebody who changes the volume or the mute of a stream has the last word
+     *   for its application. The hush lets the stream go as they set it, and
+     *   leaves later streams of the application alone. No server says who it was,
+     *   so a program that sets its own volume counts as somebody else too, also
+     *   where it does so right after the hush began.
+     * - In the first second of a stream that appeared during the hush it is the
+     *   other way round. Its application is still setting it up, so what is set
+     *   then is where it goes back to, and it is turned down again. A person who
+     *   unmutes it that early has to do so once more.
+     * - A volume set in the very moment of a step of a fade can be missed and
+     *   written over. The next one is seen.
+     * - Where two hushes hold one stream the deeper one counts, each with the fade
+     *   it was given. Closing one gives back only as much as the other allows.
+     * - The application's own streams, which are the sinks of this library, are
+     *   turned down in their samples. Their rows in the mixer stay as they are, so
+     *   a [VolumeGroup] hears nothing of it. What the application plays by other
+     *   means is turned down like anybody else's.
      * - [restoreAll] and [close] end every hush at once, without a fade.
      *
      * What cannot be given back is described above, under what a mixer leaves
@@ -243,6 +257,10 @@ public interface VolumeMixer : AutoCloseable {
      * Finds the few players that say so, and the application's own sinks with
      * that [SinkConfig.mediaRole]. Browsers do not say what they play. On Windows
      * no row has a role, so this finds nobody there.
+     *
+     * **[MediaRole.MUSIC] is what a sink is that names no role.** So the sink of
+     * the video that the music is to make way for has to say
+     * [MediaRole.VIDEO], or it goes silent with the rest.
      */
     public fun hush(role: MediaRole, to: Float = 0f, fade: Fade? = null): Hush =
         hush(to, fade) { it.mediaRole == role }
